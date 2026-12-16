@@ -1,0 +1,632 @@
+"""Live MetaTFT Set 19 data sync, lookups, comps, comp_details, Team Planner codes, and icon cache."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import re
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import requests
+
+from ..config import CACHE_DIR, ICONS_CHAMP_DIR, ICONS_ITEM_DIR, ensure_dirs
+from .game_constants import (
+    POOL_SIZES,
+    classify_champion_role,
+    normalize_champ_key,
+    normalize_item_key,
+    strip_accents,
+)
+
+HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) HextechTFT/2.1.7"}
+METATFT_COMPS_URL = "https://api-hc.metatft.com/tft-comps-api/comps_data"
+METATFT_COMP_DETAILS_URL = "https://api-hc.metatft.com/tft-comps-api/comp_details"
+METATFT_LOOKUP_URL = "https://data.metatft.com/lookups/TFTSet{season}_latest_{locale}.json"
+CDN_CHAMP_URL = "https://cdn.metatft.com/file/metatft/champions/{asset}.png"
+CDN_ITEM_URL = "https://cdn.metatft.com/file/metatft/items/{asset}.png"
+
+
+@dataclass
+class ChampionInfo:
+    key: str
+    api_name: str
+    asset_name: str
+    name: str
+    en_name: str
+    cost: int
+    pool_size: int
+    traits: List[str] = field(default_factory=list)
+    trait_api_names: List[str] = field(default_factory=list)
+    role: str = "ad"
+    attack_range: int = 1
+    planner_code: str = ""
+    icon_path: Optional[Path] = None
+
+
+@dataclass
+class AugmentInfo:
+    api_name: str
+    name: str
+    en_name: str
+    desc: str
+    traits: List[str] = field(default_factory=list)
+    tier: str = "Gold"
+
+
+@dataclass
+class MetaComp:
+    title: str
+    champs: List[str]
+    play_style: str = "Fast 8"
+    avg_place: str = "#4.20"
+    avg_num: float = 4.20
+    count: int = 0
+    is_trending: bool = False
+    pick_change: float = 0.0
+    items: Dict[str, List[str]] = field(default_factory=dict)
+    cluster_id: str = ""
+    cluster_key: str = ""
+    tft_set: str = "TFTSet19"
+    source: str = "metatft"  # 'metatft' | 'riot_ingame' | 'yaml' | 'code'
+    stars: List[str] = field(default_factory=list)
+    traits: List[str] = field(default_factory=list)
+    early_options: Dict[str, List[Dict[str, Any]]] = field(default_factory=dict)
+    positioning: Dict[str, List[Tuple[int, int]]] = field(default_factory=dict)
+
+    @property
+    def tier(self) -> str:
+        if self.avg_num <= 4.18:
+            return "S"
+        if self.avg_num <= 4.35:
+            return "A"
+        if self.avg_num <= 4.55:
+            return "B"
+        return "C"
+
+
+def cell_id_to_row_col(cell_id: str) -> Optional[Tuple[int, int]]:
+    """Convert MetaTFT cell_1..cell_28 to board (row, col).
+
+    Verified convention:
+        cell_1..cell_7   -> row=3 (backline), col=0..6
+        cell_8..cell_14  -> row=2,            col=0..6
+        cell_15..cell_21 -> row=1,            col=0..6
+        cell_22..cell_28 -> row=0 (front),    col=0..6
+    """
+    m = re.match(r"cell_(\d+)", str(cell_id))
+    if not m:
+        return None
+    idx = int(m.group(1))
+    if not (1 <= idx <= 28):
+        return None
+    zero = idx - 1
+    row = 3 - (zero // 7)
+    col = zero % 7
+    return (row, col)
+
+
+def parse_metatft_positioning(positioning_raw: Dict[str, Any]) -> Dict[str, List[Tuple[int, int]]]:
+    """Parse MetaTFT comp_details['positioning'] into {champ_key: [(r, c), ...]}."""
+    units_map = positioning_raw.get("units", {}) if isinstance(positioning_raw, dict) else {}
+    out: Dict[str, List[Tuple[int, int]]] = {}
+    for unit_api, udata in units_map.items():
+        ck = normalize_champ_key(unit_api)
+        if not ck:
+            continue
+        pos_list = udata.get("positions", []) if isinstance(udata, dict) else []
+        sorted_pos = sorted(pos_list, key=lambda x: x.get("count", 0), reverse=True)
+        coords: List[Tuple[int, int]] = []
+        for entry in sorted_pos:
+            rc = cell_id_to_row_col(entry.get("cell", ""))
+            if rc and rc not in coords:
+                coords.append(rc)
+        if coords:
+            out[ck] = coords
+    return out
+
+
+def assign_unique_board_slots(
+    pos_map: Dict[str, List[Tuple[int, int]]],
+    champs: List[str],
+    mirror_side: bool = False,
+) -> Dict[Tuple[int, int], str]:
+    """Assign non-overlapping #1 hex cells for a comp's champions."""
+    used: set[Tuple[int, int]] = set()
+    assigned: Dict[Tuple[int, int], str] = {}
+    for ck in champs:
+        candidates = pos_map.get(ck, [])
+        chosen: Optional[Tuple[int, int]] = None
+        for r, c in candidates:
+            mc = (6 - c) if mirror_side else c
+            if (r, mc) not in used:
+                chosen = (r, mc)
+                break
+        if chosen is None:
+            # Fallback empty slot
+            for r in range(4):
+                for c in range(7):
+                    if (r, c) not in used:
+                        chosen = (r, c)
+                        break
+                if chosen:
+                    break
+        if chosen:
+            used.add(chosen)
+            assigned[chosen] = ck
+    return assigned
+
+
+def _clean_desc(desc: str) -> str:
+    if not desc:
+        return ""
+    s = re.sub(r"<[^>]+>", "", desc)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+class MetaTFTDatabase:
+    """Manages Set 19 champions, traits, items, augments, meta comps, and icon cache."""
+
+    def __init__(self, season: str = "19", lang: str = "vi") -> None:
+        ensure_dirs()
+        self.season = season
+        self.lang = lang
+        self.champions: Dict[str, ChampionInfo] = {}
+        self.code_to_champ: Dict[str, str] = {}
+        self.traits_map: Dict[str, str] = {}  # apiName -> display name
+        self.all_traits_vi: List[str] = []
+        self.items_map: Dict[str, Dict[str, Any]] = {}
+        self.augments: List[AugmentInfo] = []
+        self.comps: List[MetaComp] = []
+        self.cluster_id: str = ""
+        self.tft_set: str = f"TFTSet{season}"
+        self._comp_details_cache: Dict[str, Dict[str, Any]] = {}
+        self._session = requests.Session()
+        self._session.headers.update(HEADERS)
+
+    # ---- Cache paths ----
+    def _lookup_cache_path(self) -> Path:
+        locale = "vi_vn" if self.lang == "vi" else "en_us"
+        return CACHE_DIR / f"lookup_s{self.season}_{locale}.json"
+
+    def _comps_cache_path(self) -> Path:
+        return CACHE_DIR / f"comps_s{self.season}.json"
+
+    # ---- Load / Sync ----
+    def load_or_sync(self, force_online: bool = False) -> Tuple[bool, str]:
+        """Load local cache or fetch fresh MetaTFT lookups & comps."""
+        lookup_ok = self._load_lookups(force_online=force_online)
+        comps_ok = self._load_comps(force_online=force_online)
+        if lookup_ok and comps_ok:
+            return True, f"Mùa {self.season}: {len(self.champions)} tướng, {len(self.comps)} đội hình MetaTFT, {len(self.augments)} lõi."
+        if lookup_ok:
+            return True, f"Đã nạp {len(self.champions)} tướng (chưa đồng bộ được danh sách MetaTFT)."
+        return False, "Không thể tải dữ liệu MetaTFT — kiểm tra kết nối mạng."
+
+    def _load_lookups(self, force_online: bool = False) -> bool:
+        cache_p = self._lookup_cache_path()
+        raw: Optional[Dict[str, Any]] = None
+        if not force_online and cache_p.exists():
+            try:
+                raw = json.loads(cache_p.read_text(encoding="utf-8"))
+            except Exception:
+                raw = None
+
+        if raw is None:
+            locale = "vi_vn" if self.lang == "vi" else "en_us"
+            url = METATFT_LOOKUP_URL.format(season=self.season, locale=locale)
+            try:
+                r = self._session.get(url, timeout=15)
+                r.raise_for_status()
+                raw = r.json()
+                cache_p.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+            except Exception:
+                if cache_p.exists():
+                    try:
+                        raw = json.loads(cache_p.read_text(encoding="utf-8"))
+                    except Exception:
+                        return False
+                else:
+                    return False
+
+        self._parse_lookups(raw)
+        return len(self.champions) > 0
+
+    def _parse_lookups(self, raw: Dict[str, Any]) -> None:
+        self.champions.clear()
+        self.code_to_champ.clear()
+        self.traits_map.clear()
+        self.items_map.clear()
+        self.augments.clear()
+
+        # Traits
+        trait_names_set: set[str] = set()
+        for t in raw.get("traits", []):
+            api = t.get("apiName", "")
+            name = t.get("name", api)
+            if api:
+                self.traits_map[api] = name
+                # Also index without trailing season digits
+                short_api = re.sub(r"\d+$", "", api)
+                self.traits_map.setdefault(short_api, name)
+            if name:
+                trait_names_set.add(name)
+        self.all_traits_vi = sorted(trait_names_set)
+
+        # Units (keep shop units with cost >= 1)
+        for u in raw.get("units", []):
+            cost = int(u.get("cost") or 0)
+            traits = u.get("traits") or []
+            if cost < 1 or not traits:
+                continue
+            api_name = u.get("apiName") or u.get("characterName") or ""
+            asset_names = u.get("assetNames") or []
+            asset = (asset_names[0] if asset_names else api_name).lower()
+            ck = normalize_champ_key(api_name or asset)
+            if not ck:
+                continue
+            # Prefer shopUnit=True if duplicates exist
+            if ck in self.champions and not u.get("shopUnit", False):
+                continue
+            stats = u.get("stats") or {}
+            atk_range = int(stats.get("range") or 1)
+            role = classify_champion_role(u.get("role") or "", traits, atk_range)
+            code = str(u.get("code") or "").lower().strip()
+            icon_p = ICONS_CHAMP_DIR / f"{ck}.png"
+            info = ChampionInfo(
+                key=ck,
+                api_name=api_name,
+                asset_name=asset,
+                name=u.get("name") or u.get("en_name") or ck.title(),
+                en_name=u.get("en_name") or u.get("name") or ck.title(),
+                cost=cost,
+                pool_size=int(u.get("poolCount") or POOL_SIZES.get(cost, 9)),
+                traits=list(traits),
+                trait_api_names=list(u.get("traitApiNames") or []),
+                role=role,
+                attack_range=atk_range,
+                planner_code=code,
+                icon_path=icon_p if icon_p.exists() else None,
+            )
+            self.champions[ck] = info
+            if code:
+                self.code_to_champ[code] = ck
+
+        # Items
+        for it in raw.get("items", []):
+            api = it.get("apiName", "")
+            ik = normalize_item_key(api)
+            if not ik:
+                continue
+            self.items_map[ik] = {
+                "apiName": api,
+                "key": ik,
+                "name": it.get("name") or it.get("en_name") or ik,
+                "en_name": it.get("en_name") or it.get("name") or ik,
+                "desc": _clean_desc(it.get("desc") or ""),
+                "composition": [normalize_item_key(c) for c in (it.get("composition") or [])],
+                "asset": api.lower(),
+            }
+
+        # Augments
+        for aug in raw.get("augments", []):
+            api = aug.get("apiName", "")
+            name = aug.get("name") or aug.get("en_name") or api
+            en_name = aug.get("en_name") or name
+            if not name:
+                continue
+            tier = "Gold"
+            al = api.lower()
+            if "prismatic" in al or al.endswith("3") or "iii" in en_name.lower():
+                tier = "Prismatic"
+            elif "silver" in al or al.endswith("1") or " i" in en_name.lower():
+                tier = "Silver"
+            self.augments.append(
+                AugmentInfo(
+                    api_name=api,
+                    name=name,
+                    en_name=en_name,
+                    desc=_clean_desc(aug.get("desc") or ""),
+                    traits=[self.traits_map.get(t, t) for t in (aug.get("associatedTraits") or [])],
+                    tier=tier,
+                )
+            )
+
+    def _load_comps(self, force_online: bool = False) -> bool:
+        cache_p = self._comps_cache_path()
+        raw: Optional[Dict[str, Any]] = None
+        if not force_online and cache_p.exists():
+            age_s = time.time() - cache_p.stat().st_mtime
+            if age_s < 3600 * 6:
+                try:
+                    raw = json.loads(cache_p.read_text(encoding="utf-8"))
+                except Exception:
+                    raw = None
+
+        if raw is None:
+            try:
+                r = self._session.get(METATFT_COMPS_URL, timeout=15)
+                r.raise_for_status()
+                raw = r.json()
+                cache_p.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+            except Exception:
+                if cache_p.exists():
+                    try:
+                        raw = json.loads(cache_p.read_text(encoding="utf-8"))
+                    except Exception:
+                        return False
+                else:
+                    return False
+
+        self._parse_comps(raw)
+        return len(self.comps) > 0
+
+    def _parse_comps(self, raw: Dict[str, Any]) -> None:
+        self.comps.clear()
+        data = (raw.get("results") or {}).get("data") or {}
+        self.cluster_id = str(data.get("cluster_id") or "")
+        self.tft_set = str(data.get("tft_set") or f"TFTSet{self.season}")
+        cluster_details = data.get("cluster_details") or {}
+
+        parsed: List[MetaComp] = []
+        for ckey, entry in cluster_details.items():
+            units_str = entry.get("units_string") or ""
+            champs: List[str] = []
+            for part in units_str.split(","):
+                ck = normalize_champ_key(part.strip())
+                if ck and ck not in champs:
+                    champs.append(ck)
+            if not champs:
+                continue
+
+            # Build readable comp title from entry['name']
+            title_parts: List[str] = []
+            for item in (entry.get("name") or [])[:2]:
+                nm = item.get("name", "")
+                if item.get("type") == "trait":
+                    title_parts.append(self.traits_map.get(nm, normalize_champ_key(nm).title()))
+                else:
+                    ck = normalize_champ_key(nm)
+                    ch = self.champions.get(ck)
+                    title_parts.append(ch.name if ch else ck.title())
+            title = " ".join(p for p in title_parts if p).strip() or f"Comp {ckey}"
+
+            overall = entry.get("overall") or {}
+            avg_num = float(overall.get("avg") or 4.5)
+            count = int(overall.get("count") or 0)
+
+            # Determine play style from stars / unit costs
+            stars_keys = [normalize_champ_key(s) for s in (entry.get("stars") or []) if normalize_champ_key(s)]
+            costs = [self.champions[c].cost for c in champs if c in self.champions]
+            high_cost = sum(1 for c in costs if c >= 4)
+            star_costs = [self.champions[c].cost for c in stars_keys[:3] if c in self.champions]
+            if any(c == 1 for c in star_costs[:2]):
+                play_style = "lvl 5"
+            elif any(c == 2 for c in star_costs[:2]):
+                play_style = "lvl 6"
+            elif any(c == 3 for c in star_costs[:2]) and high_cost <= 2:
+                play_style = "lvl 7"
+            elif sum(1 for c in costs if c >= 5) >= 3:
+                play_style = "Fast 9"
+            else:
+                play_style = "Fast 8"
+
+            # BIS items per carry
+            items_map: Dict[str, List[str]] = {}
+            for b in entry.get("builds") or []:
+                uk = normalize_champ_key(b.get("unit", ""))
+                bnames = [normalize_item_key(x) for x in (b.get("buildName") or []) if x]
+                if uk and bnames and uk not in items_map:
+                    items_map[uk] = bnames[:3]
+
+            # Traits list
+            traits_str = entry.get("traits_string") or ""
+            comp_traits: List[str] = []
+            for tp in traits_str.split(","):
+                t_clean = re.sub(r"_\d+$", "", tp.strip())
+                t_name = self.traits_map.get(t_clean)
+                if t_name and t_name not in comp_traits:
+                    comp_traits.append(t_name)
+
+            pick_change = float(entry.get("pick_change") or 0.0)
+            parsed.append(
+                MetaComp(
+                    title=title,
+                    champs=champs,
+                    play_style=play_style,
+                    avg_place=f"#{avg_num:.2f}",
+                    avg_num=avg_num,
+                    count=count,
+                    is_trending=pick_change >= 0.008 or (count >= 25000 and avg_num <= 4.18),
+                    pick_change=pick_change,
+                    items=items_map,
+                    cluster_id=self.cluster_id,
+                    cluster_key=str(ckey),
+                    tft_set=self.tft_set,
+                    source="metatft",
+                    stars=stars_keys[:4],
+                    traits=comp_traits,
+                )
+            )
+
+        parsed.sort(key=lambda c: (c.avg_num, -c.count))
+        self.comps = parsed
+
+    def fetch_comp_details(self, comp: MetaComp) -> Tuple[Dict[str, List[Tuple[int, int]]], Dict[str, List[Dict[str, Any]]]]:
+        """Fetch live MetaTFT positioning & early-game lines (Lv 4/5/6/7) for a comp."""
+        if not comp.cluster_key or not comp.cluster_id:
+            return comp.positioning, comp.early_options
+        cache_key = f"{comp.cluster_id}_{comp.cluster_key}"
+        if cache_key in self._comp_details_cache:
+            res = self._comp_details_cache[cache_key]
+        else:
+            cache_file = CACHE_DIR / f"detail_{cache_key}.json"
+            res = None
+            if cache_file.exists() and (time.time() - cache_file.stat().st_mtime) < 3600 * 12:
+                try:
+                    res = json.loads(cache_file.read_text(encoding="utf-8"))
+                except Exception:
+                    res = None
+            if res is None:
+                try:
+                    url = f"{METATFT_COMP_DETAILS_URL}?comp={comp.cluster_key}&cluster_id={comp.cluster_id}"
+                    r = self._session.get(url, timeout=12)
+                    r.raise_for_status()
+                    res = (r.json() or {}).get("results") or {}
+                    cache_file.write_text(json.dumps(res, ensure_ascii=False), encoding="utf-8")
+                except Exception:
+                    return comp.positioning, comp.early_options
+            self._comp_details_cache[cache_key] = res
+
+        pos = parse_metatft_positioning(res.get("positioning") or {})
+        early_raw = res.get("early_options") or {}
+        early_clean: Dict[str, List[Dict[str, Any]]] = {}
+        for lvl_str in ("4", "5", "6", "7"):
+            opts = early_raw.get(lvl_str) or []
+            filtered = [o for o in opts if int(o.get("count") or 0) >= 80] or opts[:3]
+            filtered.sort(key=lambda o: float(o.get("avg") or 5.0))
+            lvl_lines = []
+            for o in filtered[:3]:
+                ulist = [normalize_champ_key(x) for x in str(o.get("unit_list") or "").split("&") if x]
+                if ulist:
+                    lvl_lines.append({
+                        "champs": ulist,
+                        "avg": float(o.get("avg") or 4.5),
+                        "win": float(o.get("win") or 0.0),
+                        "count": int(o.get("count") or 0),
+                    })
+            if lvl_lines:
+                early_clean[lvl_str] = lvl_lines
+
+        comp.positioning = pos
+        comp.early_options = early_clean
+        return pos, early_clean
+
+    def match_closest_meta_comp(self, champs: List[str]) -> Optional[MetaComp]:
+        """Find the closest MetaTFT comp for an arbitrary custom/in-game champion list."""
+        cset = {normalize_champ_key(c) for c in champs if c}
+        if not cset or not self.comps:
+            return None
+        best: Optional[MetaComp] = None
+        best_score = 0.0
+        for comp in self.comps:
+            mset = set(comp.champs)
+            overlap = len(cset & mset)
+            if overlap == 0:
+                continue
+            jaccard = overlap / max(1, len(cset | mset))
+            score = overlap * 1.5 + jaccard * 4.0 - (comp.avg_num - 4.0) * 0.4
+            if score > best_score:
+                best_score = score
+                best = comp
+        return best
+
+    # ---- Team Planner Code Decoder / Encoder ----
+    def decode_team_code(self, code_str: str) -> List[str]:
+        """Decode Riot TFT Team Planner code (e.g. '023e93ea...TFTSet19') or comma-separated names."""
+        s = (code_str or "").strip()
+        if not s:
+            return []
+        # Riot Team Planner format: starts with '02', 3-hex-char unit codes, optional 'TFTSetXX' suffix
+        if s.startswith("02") and len(s) >= 14:
+            body = re.sub(r"TFTSet\d+.*$", "", s, flags=re.I)[2:]
+            body = re.sub(r"[^0-9a-fA-F]", "", body).lower()
+            found: List[str] = []
+            for i in range(0, len(body) - 2, 3):
+                chunk = body[i : i + 3]
+                if chunk == "000":
+                    continue
+                ck = self.code_to_champ.get(chunk)
+                if ck and ck not in found:
+                    found.append(ck)
+            if found:
+                return found
+
+        # Fallback: comma / newline / space separated champion names
+        tokens = re.split(r"[,;\n/|]+", s)
+        matched: List[str] = []
+        for tok in tokens:
+            t_norm = strip_accents(tok).lower().strip()
+            t_clean = re.sub(r"[^a-z0-9]", "", t_norm)
+            if not t_clean:
+                continue
+            if t_clean in self.champions:
+                if t_clean not in matched:
+                    matched.append(t_clean)
+                continue
+            for ck, info in self.champions.items():
+                if t_clean == re.sub(r"[^a-z0-9]", "", strip_accents(info.name).lower()):
+                    if ck not in matched:
+                        matched.append(ck)
+                    break
+        return matched
+
+    def encode_team_code(self, champs: List[str]) -> str:
+        """Encode up to 10 champions into Riot TFT Team Planner code."""
+        chunks: List[str] = []
+        for ck in champs[:10]:
+            info = self.champions.get(ck)
+            if info and info.planner_code and len(info.planner_code) == 3:
+                chunks.append(info.planner_code.lower())
+        while len(chunks) < 10:
+            chunks.append("000")
+        return "02" + "".join(chunks) + f"TFTSet{self.season}"
+
+    # ---- Icon Cache Downloader ----
+    def prefetch_icons(self, max_workers: int = 8) -> int:
+        """Download missing champion & core item icons from MetaTFT public CDN in parallel."""
+        tasks: List[Tuple[str, Path]] = []
+        for ck, info in self.champions.items():
+            dst = ICONS_CHAMP_DIR / f"{ck}.png"
+            if dst.exists() and dst.stat().st_size > 200:
+                info.icon_path = dst
+                continue
+            if info.asset_name:
+                tasks.append((CDN_CHAMP_URL.format(asset=info.asset_name), dst))
+
+        # Core craftable & component items
+        for ik, it in self.items_map.items():
+            dst = ICONS_ITEM_DIR / f"{ik}.png"
+            if dst.exists() and dst.stat().st_size > 200:
+                continue
+            asset = it.get("asset", "")
+            if asset:
+                tasks.append((CDN_ITEM_URL.format(asset=asset), dst))
+
+        if not tasks:
+            return 0
+
+        downloaded = 0
+
+        def _dl(item: Tuple[str, Path]) -> bool:
+            url, dst = item
+            try:
+                r = self._session.get(url, timeout=8)
+                if r.status_code == 200 and len(r.content) > 200:
+                    dst.write_bytes(r.content)
+                    return True
+            except Exception:
+                pass
+            return False
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            for ok in pool.map(_dl, tasks):
+                if ok:
+                    downloaded += 1
+
+        for ck, info in self.champions.items():
+            dst = ICONS_CHAMP_DIR / f"{ck}.png"
+            if dst.exists() and dst.stat().st_size > 200:
+                info.icon_path = dst
+        return downloaded
+
+    def get_champ_icon_path(self, ck: str) -> Optional[Path]:
+        p = ICONS_CHAMP_DIR / f"{ck}.png"
+        return p if p.exists() and p.stat().st_size > 200 else None
+
+    def get_item_icon_path(self, ik: str) -> Optional[Path]:
+        p = ICONS_ITEM_DIR / f"{normalize_item_key(ik)}.png"
+        return p if p.exists() and p.stat().st_size > 200 else None

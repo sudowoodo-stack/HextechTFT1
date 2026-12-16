@@ -1,0 +1,502 @@
+"""Top-Edge Collapsible Liquid Glass Overlay (910x268, 60fps Y-slide + 40Hz hover + Pin + Live Roll Odds + Early Line)."""
+
+from __future__ import annotations
+
+from typing import Callable, Dict, List, Optional, Tuple
+
+from PySide6.QtCore import QPoint, QRect, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QCursor, QGuiApplication, QLinearGradient, QPainter, QPen, QPixmap
+from PySide6.QtWidgets import (
+    QComboBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..config import BotConfig
+from ..data.metatft_sync import MetaComp, MetaTFTDatabase
+from ..engine.bot_runner import BotRunner
+from ..theme import COST_COLORS, apply_win32_acrylic_blur, make_svg_icon
+
+
+class FloatingLiquidOverlay(QWidget):
+    """Frameless Apple Liquid Glass floating overlay tucked at top edge of screen."""
+
+    comp_selected_signal = Signal(object)  # MetaComp
+
+    def __init__(
+        self,
+        cfg: BotConfig,
+        db: MetaTFTDatabase,
+        runner: BotRunner,
+        on_open_board: Callable[[], None],
+        on_open_artifacts: Callable[[], None],
+        on_open_quick_settings: Callable[[], None],
+    ) -> None:
+        super().__init__(None)
+        self.cfg = cfg
+        self.db = db
+        self.runner = runner
+        self.on_open_board = on_open_board
+        self.on_open_artifacts = on_open_artifacts
+        self.on_open_quick_settings = on_open_quick_settings
+
+        self.pinned: bool = cfg.overlay_pinned
+        self.expanded: bool = self.pinned
+        self.all_teams: List[MetaComp] = []
+        self.target_champs: List[str] = []
+        self.active_comp: Optional[MetaComp] = None
+        self.manual_owned: set[str] = set()
+        self.early_lvl: int = 5
+
+        self._dragging = False
+        self._drag_offset = QPoint()
+        self._current_y: float = 0.0
+        self._target_y: float = 0.0
+
+        self.setWindowTitle("HextechTFT")
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.resize(cfg.overlay_w, cfg.overlay_h)
+
+        # Position centered horizontally at top of primary screen
+        scr = QGuiApplication.primaryScreen().geometry()
+        x = cfg.overlay_x if cfg.overlay_x >= 0 else (scr.x() + (scr.width() - self.width()) // 2)
+        self._target_y = float(scr.y()) if self.pinned else float(scr.y() - self.height() + 14)
+        self._current_y = self._target_y
+        self.move(x, int(self._current_y))
+
+        self._build_ui()
+
+        # 40Hz hover detector + 60fps Y-slide animator
+        self._hover_timer = QTimer(self)
+        self._hover_timer.setInterval(25)
+        self._hover_timer.timeout.connect(self._poll_cursor_hover)
+        self._hover_timer.start()
+
+        self._anim_timer = QTimer(self)
+        self._anim_timer.setInterval(16)
+        self._anim_timer.timeout.connect(self._step_slide_animation)
+        self._anim_timer.start()
+
+        self.runner.s_tier_signal.connect(self._on_s_tier_suggestions)
+
+    def showEvent(self, ev) -> None:
+        super().showEvent(ev)
+        apply_win32_acrylic_blur(int(self.winId()))
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 10, 14, 16)
+        root.setSpacing(6)
+
+        # Row 1: Quick action buttons
+        r1 = QHBoxLayout()
+        r1.setSpacing(5)
+
+        self.btn_auto = self._pill_btn(f"TẮT ({self.cfg.hotkey_auto.upper()})", "#38BDF8")
+        self.btn_auto.clicked.connect(self.runner.toggle_auto)
+        r1.addWidget(self.btn_auto)
+
+        self.btn_xa = self._pill_btn(f"XẢ ({self.cfg.hotkey_xa.upper()})", "#FB923C")
+        self.btn_xa.clicked.connect(self.runner.toggle_xa)
+        r1.addWidget(self.btn_xa)
+
+        self.btn_roll = self._pill_btn(f"ROLL ({self.cfg.hotkey_roll.upper()})", "#34D399")
+        self.btn_roll.clicked.connect(self.runner.toggle_roll)
+        r1.addWidget(self.btn_roll)
+
+        self.gold_lbl = QLabel("Vàng: --")
+        self.gold_lbl.setStyleSheet(
+            "color: #FDE68A; font-weight: 800; background: rgba(245,208,138,0.16);"
+            " border: 1px solid rgba(245,208,138,0.45); border-radius: 11px; padding: 2px 10px; font-size: 11px;"
+        )
+        r1.addWidget(self.gold_lbl)
+
+        btn_flip = self._pill_btn(f"⇄ ĐẢO ({self.cfg.hotkey_dao.upper()})", "#E2E8F0")
+        btn_flip.setToolTip("Đảo vị trí đội hình bàn cờ trái ⇄ phải (F10)")
+        btn_flip.clicked.connect(self.runner.trigger_mirror_board)
+        r1.addWidget(btn_flip)
+
+        btn_board = self._pill_btn("⬡ SA BÀN", "#7DD3FC")
+        btn_board.clicked.connect(self.on_open_board)
+        r1.addWidget(btn_board)
+
+        btn_art = self._pill_btn("👑 CỔ VẬT", "#FDE68A")
+        btn_art.clicked.connect(self.on_open_artifacts)
+        r1.addWidget(btn_art)
+
+        btn_scout = self._pill_btn(f"🔭 SCOUT ({self.cfg.hotkey_scout.upper()})", "#A5F3FC")
+        btn_scout.clicked.connect(self.runner.trigger_scout_7)
+        r1.addWidget(btn_scout)
+
+        self.btn_orb = self._pill_btn("✨ NHẶT ĐỒ", "#C4B5FD")
+        self.btn_orb.clicked.connect(self.runner.toggle_orb_pickup)
+        r1.addWidget(self.btn_orb)
+
+        self.btn_qwen = self._pill_btn("🧠 QWEN", "#F9A8D4")
+        self.btn_qwen.clicked.connect(self.runner.toggle_qwen)
+        r1.addWidget(self.btn_qwen)
+
+        self.btn_flex = self._pill_btn("🎯 FLEX", "#6EE7B7")
+        self.btn_flex.clicked.connect(self.runner.toggle_flex)
+        r1.addWidget(self.btn_flex)
+
+        r1.addStretch()
+
+        btn_qs = self._pill_btn("⚙", "#CBD5E1")
+        btn_qs.setToolTip("Cài đặt nhanh")
+        btn_qs.setFixedWidth(28)
+        btn_qs.clicked.connect(self.on_open_quick_settings)
+        r1.addWidget(btn_qs)
+
+        self.btn_pin = self._pill_btn("📌", "#FDE68A" if self.pinned else "#94A3B8")
+        self.btn_pin.setFixedWidth(28)
+        self.btn_pin.setToolTip("Ghim Overlay luôn mở (Tắt = Tự trượt xuống khi di chuột lên mép trên cùng)")
+        self.btn_pin.clicked.connect(self._toggle_pin)
+        r1.addWidget(self.btn_pin)
+        root.addLayout(r1)
+
+        # Row 2: Comp Switcher + Meta stats + Roll Odds 5-slot
+        r2 = QHBoxLayout()
+        r2.setSpacing(6)
+
+        btn_prev = self._pill_btn("◀", "#CBD5E1")
+        btn_prev.setFixedWidth(26)
+        btn_prev.setToolTip("Team trước (F12)")
+        btn_prev.clicked.connect(lambda: self.runner.hotkey_action_signal.emit("prev_team"))
+        r2.addWidget(btn_prev)
+
+        self.comp_cb = QComboBox()
+        self.comp_cb.setFixedHeight(25)
+        self.comp_cb.setMinimumWidth(190)
+        self.comp_cb.addItem("Chọn đội hình...")
+        self.comp_cb.currentIndexChanged.connect(self._on_combo_pick)
+        r2.addWidget(self.comp_cb)
+
+        btn_next = self._pill_btn("▶", "#CBD5E1")
+        btn_next.setFixedWidth(26)
+        btn_next.setToolTip("Team sau (PageDown)")
+        btn_next.clicked.connect(lambda: self.runner.hotkey_action_signal.emit("next_team"))
+        r2.addWidget(btn_next)
+
+        self.meta_lbl = QLabel("META • Chọn đội hình để xem thống kê")
+        self.meta_lbl.setStyleSheet(
+            "background: rgba(14,116,144,0.38); color: #ECFEFF; border: 1px solid rgba(56,189,248,0.45);"
+            " border-radius: 9px; padding: 2px 9px; font-size: 10px; font-weight: 700;"
+        )
+        r2.addWidget(self.meta_lbl)
+
+        self.odds_lbl = QLabel("Tỉ lệ Roll (5 ô): chọn tướng để tính xác suất")
+        self.odds_lbl.setStyleSheet(
+            "background: rgba(30,58,138,0.42); color: #E0F2FE; border: 1px solid rgba(56,189,248,0.35);"
+            " border-radius: 9px; padding: 2px 9px; font-size: 10px; font-weight: 700;"
+        )
+        r2.addWidget(self.odds_lbl, 1)
+        root.addLayout(r2)
+
+        # Row 3: Early-Game GIỮ MÁU Line (Lv4-7) + S-Tier 1-Click Suggestions
+        r3 = QHBoxLayout()
+        r3.setSpacing(6)
+        self.btn_early_lvl = self._pill_btn(f"GIỮ MÁU L{self.early_lvl}", "#6EE7B7")
+        self.btn_early_lvl.clicked.connect(self._cycle_early_level)
+        r3.addWidget(self.btn_early_lvl)
+
+        self.early_lbl = QLabel("Chọn bài để tải line giữ máu MetaTFT")
+        self.early_lbl.setStyleSheet("font-size: 10px; color: #CBD5E1; font-weight: 600;")
+        r3.addWidget(self.early_lbl, 1)
+
+        self.s_tier_wrap = QHBoxLayout()
+        self.s_tier_wrap.setSpacing(4)
+        r3.addLayout(self.s_tier_wrap)
+        root.addLayout(r3)
+
+        # Row 4: Target Champions Avatar Strip (scrollable horizontal)
+        strip_scroll = QScrollArea()
+        strip_scroll.setFixedHeight(84)
+        strip_scroll.setWidgetResizable(True)
+        strip_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        strip_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        strip_scroll.viewport().setStyleSheet("background: transparent;")
+        strip_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.strip_host = QWidget()
+        self.strip_host.setStyleSheet("background: transparent;")
+        self.strip_lay = QHBoxLayout(self.strip_host)
+        self.strip_lay.setContentsMargins(0, 2, 0, 2)
+        self.strip_lay.setSpacing(6)
+        self.strip_lay.addStretch()
+        strip_scroll.setWidget(self.strip_host)
+        root.addWidget(strip_scroll)
+
+        # Bottom hint bar
+        hint = QLabel("Rê chuột lên mép trên cùng để mở • Kéo ngang để dời • Bấm 📌 Ghim để giữ mở")
+        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        hint.setStyleSheet("font-size: 9px; color: rgba(148, 163, 184, 0.78);")
+        root.addWidget(hint)
+
+    @staticmethod
+    def _pill_btn(text: str, color: str) -> QPushButton:
+        b = QPushButton(text)
+        b.setFixedHeight(24)
+        b.setStyleSheet(
+            f"QPushButton {{ background: rgba(255,255,255,0.08); color: {color}; border: 1px solid rgba(255,255,255,0.16);"
+            " border-top: 1px solid rgba(255,255,255,0.28); border-radius: 10px; font-weight: 700; font-size: 10px; padding: 1px 8px; }"
+            "QPushButton:hover { background: rgba(56,189,248,0.28); color: #FFFFFF; border-color: rgba(56,189,248,0.72); }"
+        )
+        return b
+
+    # ---- Paint Liquid Glass Backdrop + Bottom Specular Handle ----
+    def paintEvent(self, _ev) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(1, 0, self.width() - 2, self.height() - 2)
+
+        grad = QLinearGradient(0, 0, 0, self.height())
+        grad.setColorAt(0.0, QColor(10, 18, 34, 232))
+        grad.setColorAt(1.0, QColor(6, 11, 22, 240))
+        p.setBrush(grad)
+        p.setPen(QPen(QColor(125, 211, 252, 95), 1.2))
+        p.drawRoundedRect(r, 16, 16)
+
+        # Top specular highlight
+        p.setPen(QPen(QColor(255, 255, 255, 60), 1.0))
+        p.drawLine(18, 1, self.width() - 18, 1)
+
+        # Glowing bottom drag handle pill (visible even when tucked at top edge!)
+        hw = 96
+        hx = (self.width() - hw) / 2.0
+        hy = self.height() - 8.0
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(56, 189, 248, 210))
+        p.drawRoundedRect(QRectF(hx, hy, hw, 4.0), 2.0, 2.0)
+
+    # ---- Hover & 60fps Slide Animation ----
+    def _current_screen_rect(self) -> QRect:
+        scr = QGuiApplication.screenAt(self.geometry().center()) or QGuiApplication.primaryScreen()
+        return scr.geometry()
+
+    def _poll_cursor_hover(self) -> None:
+        if not self.isVisible() or self._dragging:
+            return
+        scr = self._current_screen_rect()
+        if self.pinned:
+            self.expanded = True
+            self._target_y = float(scr.y())
+            return
+
+        pos = QCursor.pos()
+        in_x = self.x() - 20 <= pos.x() <= self.x() + self.width() + 20
+        if not self.expanded:
+            if in_x and pos.y() <= scr.y() + 18:
+                self.expanded = True
+        else:
+            # Stay expanded while cursor is inside overlay bounds (+24px cushion)
+            if not (in_x and pos.y() <= scr.y() + self.height() + 24):
+                self.expanded = False
+
+        self._target_y = float(scr.y()) if self.expanded else float(scr.y() - self.height() + 14)
+
+    def _step_slide_animation(self) -> None:
+        if not self.isVisible() or self._dragging:
+            return
+        diff = self._target_y - self._current_y
+        if abs(diff) < 0.8:
+            if self.y() != int(round(self._target_y)):
+                self._current_y = self._target_y
+                self.move(self.x(), int(round(self._current_y)))
+            return
+        self._current_y += diff * 0.24
+        self.move(self.x(), int(round(self._current_y)))
+
+    def _toggle_pin(self) -> None:
+        self.pinned = not self.pinned
+        self.cfg.overlay_pinned = self.pinned
+        self.cfg.save()
+        self.btn_pin.setStyleSheet(
+            f"QPushButton {{ background: {'rgba(245,158,11,0.32)' if self.pinned else 'rgba(255,255,255,0.08)'};"
+            f" color: {'#FDE68A' if self.pinned else '#94A3B8'}; border: 1px solid rgba(255,255,255,0.20);"
+            " border-radius: 10px; font-weight: 700; font-size: 10px; }}"
+        )
+
+    # Horizontal drag support
+    def mousePressEvent(self, ev) -> None:
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
+            self._drag_offset = ev.globalPosition().toPoint() - self.pos()
+
+    def mouseMoveEvent(self, ev) -> None:
+        if self._dragging:
+            nx = ev.globalPosition().toPoint().x() - self._drag_offset.x()
+            self.move(nx, self.y())
+
+    def mouseReleaseEvent(self, ev) -> None:
+        if self._dragging:
+            self._dragging = False
+            self.cfg.overlay_x = self.x()
+            self.cfg.save()
+
+    # ---- Data Updates ----
+    def set_teams_list(self, teams: List[MetaComp]) -> None:
+        self.all_teams = teams
+        self.comp_cb.blockSignals(True)
+        self.comp_cb.clear()
+        self.comp_cb.addItem("Chọn đội hình...")
+        for c in teams:
+            self.comp_cb.addItem(f"[{c.tier}] {c.title} ({c.avg_place})")
+        self.comp_cb.blockSignals(False)
+
+    def _on_combo_pick(self, idx: int) -> None:
+        if idx > 0 and idx - 1 < len(self.all_teams):
+            self.comp_selected_signal.emit(self.all_teams[idx - 1])
+
+    def update_targets(self, targets: List[str], comp: Optional[MetaComp]) -> None:
+        self.target_champs = list(targets)
+        self.active_comp = comp
+        if comp:
+            self.meta_lbl.setText(f"META • {comp.title} • {comp.play_style} • {comp.avg_place}")
+            for i, t in enumerate(self.all_teams):
+                if t.title == comp.title:
+                    self.comp_cb.blockSignals(True)
+                    self.comp_cb.setCurrentIndex(i + 1)
+                    self.comp_cb.blockSignals(False)
+                    break
+            self._render_early_line()
+        else:
+            self.meta_lbl.setText("META • Đội hình tự chọn")
+            self.early_lbl.setText("Chọn bài MetaTFT để xem line giữ máu Lv4-7")
+        odds = self.runner.live_pool.calc_targets_roll_odds(max(6, self.runner.current_level), self.target_champs)
+        if self.target_champs:
+            self.odds_lbl.setText(f"Tỉ lệ Roll 5 ô (Lv{max(6, self.runner.current_level)}): {odds['hit_any_pct']:.1f}% ra mục tiêu")
+        self.refresh_target_strip()
+
+    def update_active_comp(self, comp: MetaComp) -> None:
+        self.active_comp = comp
+        self._render_early_line()
+
+    def _cycle_early_level(self) -> None:
+        self.early_lvl = {4: 5, 5: 6, 6: 7, 7: 4}.get(self.early_lvl, 5)
+        self.btn_early_lvl.setText(f"GIỮ MÁU L{self.early_lvl}")
+        self._render_early_line()
+
+    def _render_early_line(self) -> None:
+        if not self.active_comp or not self.active_comp.early_options:
+            self.early_lbl.setText("Đang tải line giữ máu MetaTFT...")
+            return
+        opts = self.active_comp.early_options.get(str(self.early_lvl))
+        if not opts:
+            self.early_lbl.setText(f"Chưa có dữ liệu giữ máu Lv{self.early_lvl}")
+            return
+        best = opts[0]
+        names = [self.db.champions[c].name if c in self.db.champions else c.title() for c in best["champs"]]
+        self.early_lbl.setText(f"Lv{self.early_lvl} (Avg #{best['avg']:.2f}): {' + '.join(names)}")
+
+    def _on_s_tier_suggestions(self, top3: list) -> None:
+        while self.s_tier_wrap.count():
+            it = self.s_tier_wrap.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+        if not top3:
+            return
+        lbl = QLabel("S-Tier:")
+        lbl.setStyleSheet("font-size: 9px; font-weight: 800; color: #FDE68A;")
+        self.s_tier_wrap.addWidget(lbl)
+        for comp, _sc, reason in top3[:2]:
+            b = self._pill_btn(comp.title[:16], "#FDE68A")
+            b.setToolTip(f"Bấm 1 click để chuyển sang bài S-Tier: {comp.title} ({reason})")
+            b.clicked.connect(lambda _c, cp=comp: self.comp_selected_signal.emit(cp))
+            self.s_tier_wrap.addWidget(b)
+
+    def refresh_target_strip(self) -> None:
+        while self.strip_lay.count():
+            it = self.strip_lay.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+
+        for ck in self.target_champs[:12]:
+            ch = self.db.champions.get(ck)
+            cost = ch.cost if ch else 1
+            cc = COST_COLORS.get(cost, "#94A3B8")
+            pinfo = self.runner.live_pool.get_pool_info(ck)
+            owned = pinfo["own_copies"] > 0 or ck in self.manual_owned
+
+            box = QFrame()
+            box.setObjectName("mini_champ_box")
+            box.setFixedSize(64, 76)
+            box.setCursor(Qt.CursorShape.PointingHandCursor)
+            box.setStyleSheet(
+                f"QFrame#mini_champ_box {{ background: {'rgba(16,185,129,0.22)' if owned else 'rgba(15,23,42,0.72)'};"
+                f" border: 1.5px solid {'#34D399' if owned else cc}; border-radius: 9px; }}"
+            )
+            bl = QVBoxLayout(box)
+            bl.setContentsMargins(3, 4, 3, 3)
+            bl.setSpacing(1)
+
+            av = QLabel()
+            av.setFixedSize(44, 44)
+            av.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            av.setStyleSheet("border: none; background: transparent;")
+            ip = self.db.get_champ_icon_path(ck)
+            if ip and ip.exists():
+                av.setPixmap(QPixmap(str(ip)).scaled(42, 42, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation))
+            else:
+                av.setText((ch.name[:2] if ch else ck[:2]).upper())
+                av.setStyleSheet(f"color: {cc}; font-weight: 900; font-size: 12px; border: none; background: transparent;")
+            bl.addWidget(av, alignment=Qt.AlignmentFlag.AlignCenter)
+
+            nm = QLabel((ch.name if ch else ck.title())[:8])
+            nm.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            nm.setStyleSheet("font-size: 8px; font-weight: 700; color: #F1F5F9; border: none; background: transparent;")
+            bl.addWidget(nm)
+
+            cnt = QLabel(f"{pinfo['own_copies']}/{pinfo['remaining']}")
+            cnt.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            cnt.setStyleSheet("font-size: 8px; font-weight: 800; color: #7DD3FC; border: none; background: transparent;")
+            bl.addWidget(cnt)
+
+            box.setToolTip(
+                f"{ch.name if ch else ck.title()} ({cost}g)\n"
+                f"Sở hữu: {pinfo['own_copies']}/9 • Còn lại bể chung: {pinfo['remaining']}/{pinfo['total']}\n"
+                "Bấm để đánh dấu đã có"
+            )
+            box.mousePressEvent = lambda _e, k=ck: self._toggle_manual_owned(k)
+            self.strip_lay.addWidget(box)
+
+        self.strip_lay.addStretch()
+
+    def _toggle_manual_owned(self, ck: str) -> None:
+        if ck in self.manual_owned:
+            self.manual_owned.remove(ck)
+        else:
+            self.manual_owned.add(ck)
+        self.refresh_target_strip()
+
+    def update_status(self, st: dict) -> None:
+        g = st.get("gold")
+        self.gold_lbl.setText(f"Vàng: {g if g is not None else '--'}")
+        self.btn_auto.setText(f"{'BẬT' if st.get('auto') else 'TẮT'} ({self.cfg.hotkey_auto.upper()})")
+        self.btn_xa.setText(f"{'DỪNG XẢ' if st.get('xa') else 'XẢ'} ({self.cfg.hotkey_xa.upper()})")
+        self.btn_roll.setText(f"{'ROLL: BẬT' if st.get('roll') else 'ROLL'} ({self.cfg.hotkey_roll.upper()})")
+        self.btn_orb.setText("NHẶT: BẬT" if st.get("orb") else "✨ NHẶT ĐỒ")
+        self.btn_qwen.setText("QWEN: BẬT" if st.get("qwen") else "🧠 QWEN")
+        self.btn_flex.setText("FLEX: BẬT" if st.get("flex") else "🎯 FLEX")
+
+    def update_pool_summary(self, summary: dict) -> None:
+        odds = summary.get("roll_odds") or {}
+        hit_pct = odds.get("hit_any_pct", 0.0)
+        zeros = odds.get("zero_odds_champs") or []
+        if not self.target_champs:
+            self.odds_lbl.setText("Tỉ lệ Roll (5 ô): chọn tướng để tính xác suất")
+        elif hit_pct <= 0.0 and zeros:
+            self.odds_lbl.setText(f"⚠️ Lv{self.runner.current_level}: 0% ra mục tiêu (nên lên cấp!)")
+        else:
+            win_pct = summary.get("overall_win_chance", 50.0)
+            self.odds_lbl.setText(f"Roll 5 ô: {hit_pct:.1f}% • Win: {win_pct:.0f}% • {summary.get('coach_action', '')[:44]}")
+        self.refresh_target_strip()

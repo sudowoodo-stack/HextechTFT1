@@ -1,0 +1,250 @@
+"""End-to-end automated verification + UI visual snapshot generator for Hextech TFT."""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+from hextech.config import BotConfig, ensure_dirs
+from hextech.data.game_constants import (
+    calc_roll_odds,
+    normalize_champ_key,
+    normalize_item_key,
+    win_chance_logistic,
+)
+from hextech.data.metatft_sync import MetaTFTDatabase, cell_id_to_row_col
+from hextech.engine.game_state import TFTGameStateTracker
+from hextech.engine.llm_advisor import extract_first_json, validate_round_plan
+from hextech.engine.planners import (
+    ArtifactAdvisor,
+    AugmentAdvisor,
+    AugmentDirectives,
+    DynamicCompSelector,
+    ItemCraftPlanner,
+    LevelingPlanner,
+    RollPlanner,
+    Scout7Analyzer,
+    build_counter_positioning,
+    plan_carousel_orbit,
+)
+from hextech.vision.auto_roi import TFTAutoROI
+from hextech.vision.live_pool import LobbyPlayer, TFTLivePoolTracker
+from hextech.vision.ocr import TFTOcrEngine
+
+
+def test_normalizers_and_math() -> None:
+    assert normalize_champ_key("DA_19_Ahri") == "ahri"
+    assert normalize_champ_key("DA_Seraphine19_Indie") == "seraphine"
+    assert normalize_champ_key("DA_KSante19") == "ksante"
+    assert normalize_champ_key("4_Leona.png") == "leona"
+    assert normalize_item_key("DA_GuinsoosRageblade") == "guinsoosrageblade"
+    assert normalize_item_key("DA_Component_GiantsBelt") == "giantsbelt"
+    assert normalize_item_key("TFT_Item_InfinityEdge") == "infinityedge"
+
+    assert cell_id_to_row_col("cell_1") == (3, 0)
+    assert cell_id_to_row_col("cell_7") == (3, 6)
+    assert cell_id_to_row_col("cell_22") == (0, 0)
+    assert cell_id_to_row_col("cell_28") == (0, 6)
+
+    assert calc_roll_odds(level=3, target_cost=4, remaining_copies=10) == 0.0
+    assert calc_roll_odds(level=8, target_cost=4, remaining_copies=10, total_same_cost_pool=120) > 5.0
+    assert 65.0 < win_chance_logistic(125.0, 100.0) < 85.0
+    print("[PASS] normalizers, positioning cells, roll odds, win chance")
+
+
+def test_auto_roi_and_ocr() -> None:
+    roi = TFTAutoROI()
+    g = roi.compute_rois(0, 0, 1920, 1080)
+    assert len(g["shop_slots"]) == 5
+    assert len(g["board_hexes"]) == 28
+    assert len(g["bench_slots"]) == 9
+    assert len(g["item_slots"]) == 10
+    assert len(g["augment_cards"]) == 3
+
+    # Verify synthetic gold OCR reads exact integer
+    ocr = TFTOcrEngine()
+    assert len(ocr.digit_templates) == 10
+    canvas = Image.new("RGB", (80, 40), (14, 22, 36))
+    draw = ImageDraw.Draw(canvas)
+    try:
+        font = ImageFont.truetype("segoeuib.ttf", 26)
+    except Exception:
+        font = ImageFont.load_default()
+    draw.text((16, 4), "52", fill=(255, 255, 255), font=font)
+    bgr = cv2.cvtColor(np.asarray(canvas), cv2.COLOR_RGB2BGR)
+    gold_val = ocr.read_gold(bgr)
+    assert gold_val == 52, f"Expected gold 52, got {gold_val}"
+    assert ocr._normalize_level_suffix("S") == 5
+    assert ocr._normalize_level_suffix("l0") == 10
+    assert ocr._normalize_level_suffix("B") == 8
+    print(f"[PASS] Auto-ROI (28 hexes, 9 bench, 10 items) & Gold OCR -> {gold_val}")
+
+
+def test_game_state_and_llm_guard() -> None:
+    st = TFTGameStateTracker()
+    st.update_hud(stage="3-2", hp=78, gold=54, level=6)
+    st.record_buy("ahri")
+    st.record_buy("ahri")
+    st.record_buy("ahri")
+    # 3x 1-star must auto-merge into 1x 2-star
+    ahris = [u for u in st.bench.values() if u.key == "ahri"]
+    assert len(ahris) == 1 and ahris[0].star == 2
+
+    prompt = st.build_vietnamese_round_prompt()
+    assert "Vòng 3-2" in prompt and "Vàng 54" in prompt
+
+    raw_llm = '<think>need level</think>```json\n{"action":"level","carry":"ahri","sell":["fake_unit"],"in":["ahri"],"out":[],"mirror_side":true,"note":"ok"}\n```'
+    parsed = extract_first_json(raw_llm)
+    assert parsed is not None
+    clean = validate_round_plan(parsed, st.to_dict())
+    assert clean["action"] == "level"
+    assert clean["carry"] == "ahri"
+    assert clean["sell"] == []  # hallucinated unit stripped!
+    assert clean["in"] == ["ahri"]
+    print("[PASS] TFTGameStateTracker star merge + Qwen3 anti-hallucination guard")
+
+
+def test_live_metatft_and_planners() -> MetaTFTDatabase:
+    db = MetaTFTDatabase(season="19", lang="vi")
+    ok, msg = db.load_or_sync(force_online=False)
+    assert ok, f"MetaTFT load failed: {msg}"
+    assert len(db.champions) >= 60, f"Too few champs: {len(db.champions)}"
+    assert len(db.comps) >= 20, f"Too few comps: {len(db.comps)}"
+    assert len(db.augments) >= 100, f"Too few augments: {len(db.augments)}"
+
+    # Team Planner code round-trip
+    sample_comp = db.comps[0]
+    code = db.encode_team_code(sample_comp.champs[:6])
+    decoded = db.decode_team_code(code)
+    assert len(decoded) >= 4, f"Code decode failed: {code} -> {decoded}"
+
+    # Fetch live positioning & early options for first comp
+    pos, early = db.fetch_comp_details(sample_comp)
+    assert len(pos) > 0, "Expected MetaTFT positioning data"
+    layout = build_counter_positioning(sample_comp, db, mirror_side=True, enemy_side="left")
+    assert len(layout) >= 4
+
+    # Planners
+    aug_adv = AugmentAdvisor(db)
+    aug_res = aug_adv.score_choices(["Vay Tạm Ứng", "Thăng Hoa", "Kim Long Lấp Lánh"], sample_comp, "2-1")
+    assert len(aug_res["choices"]) == 3
+
+    directives = AugmentDirectives.from_augments(["Quỹ Phòng Hộ", "Thông Thoáng", "Tân Binh"])
+    assert directives.interest_cap == 100 and directives.bench_mode == "clear" and directives.bonus_team_size == 1
+
+    should_xp, _ = LevelingPlanner.should_buy_xp("4-2", level=7, gold=44, hp=70, play_style="Fast 8")
+    assert should_xp is True
+    should_roll, _ = RollPlanner.should_roll("4-2", level=8, gold=36, hp=40, play_style="Fast 8")
+    assert should_roll is True
+
+    icp = ItemCraftPlanner(db)
+    craft = icp.get_item_craft_advice(
+        [{"slot": 0, "key": "bfsword"}, {"slot": 1, "key": "sparringgloves"}, {"slot": 2, "key": "recurvebow"}, {"slot": 3, "key": "needlesslylargerod"}],
+        sample_comp,
+        owned_board_champs=sample_comp.champs[:3],
+    )
+    assert len(craft) >= 1
+    carousel_top = icp.rank_carousel_priorities(sample_comp, ["bfsword"])
+    assert len(carousel_top) == 4
+
+    arts = ArtifactAdvisor(db).recommend(sample_comp.champs)
+    assert len(arts) >= 3
+
+    # Live pool & scout simulation
+    pool = TFTLivePoolTracker(db)
+    pool.players = [
+        LobbyPlayer(name="Me", hp=82, level=8, alive=True, is_me=True, power=145.0, units=[{"key": c, "tier": 2, "items": []} for c in sample_comp.champs[:5]]),
+        LobbyPlayer(name="Enemy1", hp=74, level=8, alive=True, is_me=False, power=120.0, win_chance=68.0, next_opp_prob=33, units=[{"key": c, "tier": 2, "items": []} for c in sample_comp.champs[:3]]),
+    ]
+    scout = Scout7Analyzer(db).analyze_from_live_pool(pool.players, sample_comp, "left")
+    assert scout["contested_count"] == 1
+    top3 = DynamicCompSelector(db).suggest_top_s_tier(["bfsword", "recurvebow"], sample_comp.champs[:2])
+    assert len(top3) >= 1
+
+    phase, wp = plan_carousel_orbit((960, 780), (960, 320), (960, 540), [(960, 540)], scale=1.0)
+    assert phase == "orbit"
+    print(f"[PASS] Live MetaTFT ({len(db.champions)} champs, {len(db.comps)} comps, {len(db.augments)} augs) + All Planners")
+    return db
+
+
+def render_ui_snapshots(db: MetaTFTDatabase) -> None:
+    """Render MainWindow, FloatingOverlay, MetaCompPickerDialog, and TacticalBoardDialog to PNGs."""
+    # Prefetch icons so champion portraits render crisply!
+    dl = db.prefetch_icons(max_workers=12)
+    print(f"[INFO] Prefetched {dl} new CDN icons")
+
+    from PySide6.QtWidgets import QApplication
+    from hextech.engine.bot_runner import BotRunner
+    from hextech.theme import LIQUID_GLASS_QSS
+    from hextech.ui.board_panel import TacticalBoardDialog
+    from hextech.ui.dialogs import MetaCompPickerDialog
+    from hextech.ui.floating_overlay import FloatingLiquidOverlay
+    from hextech.ui.hud_overlays import HUDManager
+    from hextech.ui.main_window import HextechMainWindow
+
+    app = QApplication.instance() or QApplication([])
+    app.setStyleSheet(LIQUID_GLASS_QSS)
+    cfg = BotConfig.load()
+    runner = BotRunner(cfg, db)
+    win = HextechMainWindow(cfg, db, runner)
+    hud = HUDManager(cfg, runner)
+    overlay = FloatingLiquidOverlay(cfg, db, runner, win.open_board_panel, win.open_artifact_advisor, win.open_quick_settings)
+    win.attach_overlays(overlay, hud)
+
+    # Populate UI synchronously with live Set 19 data & pick first meta comp
+    win._on_sync_done(True, f"MetaTFT Mùa 19: {len(db.champions)} tướng, {len(db.comps)} đội hình.")
+    win._on_riot_status({"riot_id": "Little Goblin #1103", "client": "TFT Standalone", "phase": "Lobby", "status_text": "🟢 Sảnh chờ (TFT Standalone)"})
+    win.apply_comp(db.comps[0])
+    app.processEvents()
+
+    snap_dir = Path(r"C:\Users\IW\.gemini\antigravity\brain\bec7c950-23d8-41df-8aad-20745ae09466\scratch\ui_verify")
+    snap_dir.mkdir(parents=True, exist_ok=True)
+
+    win.show()
+    app.processEvents()
+    win.grab().save(str(snap_dir / "clone_main_window.png"))
+
+    overlay.pinned = True
+    overlay.expanded = True
+    overlay.show()
+    app.processEvents()
+    overlay.grab().save(str(snap_dir / "clone_floating_overlay.png"))
+
+    picker = MetaCompPickerDialog(db, win.all_teams, win.active_comp)
+    picker.show()
+    app.processEvents()
+    picker.grab().save(str(snap_dir / "clone_comp_picker.png"))
+    picker.close()
+
+    board = TacticalBoardDialog(lambda: [(0, 2), (0, 4), (3, 0), (3, 6)], lambda: None)
+    board.canvas.set_occupied([(0, 2), (0, 4), (3, 0), (3, 6)])
+    board.canvas.set_ghost_map(
+        {rc: (db.champions[ck].name if ck in db.champions else ck) for rc, ck in build_counter_positioning(db.comps[0], db).items()}
+    )
+    board.show()
+    app.processEvents()
+    board.grab().save(str(snap_dir / "clone_board_panel.png"))
+    board.close()
+
+    overlay.close()
+    hud.close_all()
+    win.close()
+    print(f"[PASS] Rendered 4 UI verification screenshots to {snap_dir}")
+
+
+if __name__ == "__main__":
+    ensure_dirs()
+    test_normalizers_and_math()
+    test_auto_roi_and_ocr()
+    test_game_state_and_llm_guard()
+    database = test_live_metatft_and_planners()
+    render_ui_snapshots(database)
+    print("\nALL TESTS PASSED SUCCESSFULLY!")

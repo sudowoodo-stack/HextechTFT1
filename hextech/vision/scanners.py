@@ -1,0 +1,392 @@
+"""High-speed OpenCV scanners: Shop 5-slot portraits, Green/Red HP bars, Items, Orbs, Combat, Accept."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import cv2
+import numpy as np
+
+from ..config import CUSTOM_TEMPLATES_DIR, ICONS_CHAMP_DIR, ICONS_ITEM_DIR
+from ..data.game_constants import BASE_COMPONENTS_VI, ITEM_VI_NAMES, normalize_champ_key, normalize_item_key
+
+
+class ShopTemplateScanner:
+    """Fast grayscale + center-crop OpenCV template matcher for the 5 TFT Shop cards."""
+
+    def __init__(self) -> None:
+        self._templates: Dict[str, np.ndarray] = {}  # champ_key -> grayscale core template
+
+    def load_templates(self, dirs: Optional[List[Path]] = None) -> int:
+        search_dirs = dirs or [CUSTOM_TEMPLATES_DIR, ICONS_CHAMP_DIR]
+        loaded = 0
+        for d in search_dirs:
+            if not d.exists():
+                continue
+            for p in d.glob("*.png"):
+                ck = normalize_champ_key(p.stem)
+                if not ck:
+                    continue
+                # Custom user-captured templates override CDN icons
+                if ck in self._templates and d == ICONS_CHAMP_DIR:
+                    continue
+                img = cv2.imread(str(p), cv2.IMREAD_GRAYSCALE)
+                if img is None or img.size == 0:
+                    continue
+                h, w = img.shape[:2]
+                # Center-crop core (removes 5-cost foil border noise)
+                y0, y1 = int(h * 0.14), int(h * 0.82)
+                x0, x1 = int(w * 0.14), int(w * 0.86)
+                core = img[y0:y1, x0:x1]
+                if core.size > 0:
+                    self._templates[ck] = core
+                    loaded += 1
+        return loaded
+
+    @property
+    def template_count(self) -> int:
+        return len(self._templates)
+
+    @staticmethod
+    def is_slot_empty(slot_bgr: np.ndarray) -> bool:
+        """Detect an already-purchased dark low-contrast empty shop slot."""
+        if slot_bgr is None or slot_bgr.size == 0:
+            return True
+        gray = cv2.cvtColor(slot_bgr, cv2.COLOR_BGR2GRAY)
+        return float(gray.std()) < 16.0 and float(gray.mean()) < 48.0
+
+    def scan_shop(
+        self,
+        shop_bgr: np.ndarray,
+        target_keys: Optional[List[str]] = None,
+        threshold: float = 0.72,
+    ) -> List[Optional[Tuple[str, float]]]:
+        """Scan 5 shop slots and return list[5] of (champ_key, score) or None."""
+        if shop_bgr is None or shop_bgr.size == 0:
+            return [None] * 5
+        sh, sw = shop_bgr.shape[:2]
+        slot_w = sw / 5.0
+        candidates = target_keys if target_keys else list(self._templates.keys())
+        results: List[Optional[Tuple[str, float]]] = []
+
+        for i in range(5):
+            x0 = int(round(i * slot_w))
+            x1 = int(round((i + 1) * slot_w))
+            slot_bgr = shop_bgr[:, x0:x1]
+            if self.is_slot_empty(slot_bgr):
+                results.append(None)
+                continue
+            slot_gray = cv2.cvtColor(slot_bgr, cv2.COLOR_BGR2GRAY)
+            # Portrait region occupies upper ~74% of card
+            portrait_gray = slot_gray[: int(sh * 0.76), :]
+            ph, pw = portrait_gray.shape[:2]
+            if ph < 16 or pw < 16:
+                results.append(None)
+                continue
+
+            best_k: Optional[str] = None
+            best_s = threshold
+            # Resize templates once to portrait proportions (~68% of slot height)
+            target_h = max(16, int(ph * 0.72))
+            for ck in candidates:
+                tmpl = self._templates.get(ck)
+                if tmpl is None:
+                    continue
+                th, tw = tmpl.shape[:2]
+                scale = target_h / max(1, th)
+                rw = max(12, int(round(tw * scale)))
+                rh = max(12, int(round(th * scale)))
+                if rh >= ph or rw >= pw:
+                    continue
+                resized = cv2.resize(tmpl, (rw, rh), interpolation=cv2.INTER_AREA)
+                res = cv2.matchTemplate(portrait_gray, resized, cv2.TM_CCOEFF_NORMED)
+                _, max_val, _, _ = cv2.minMaxLoc(res)
+                if max_val > best_s:
+                    best_s = float(max_val)
+                    best_k = ck
+
+            results.append((best_k, round(best_s, 3)) if best_k else None)
+        return results
+
+
+class BoardVisionScanner:
+    """Sub-5ms HSV scanners for Ally/Enemy HP bars, Combat state, Item counts, Loot Orbs, and Accept Button."""
+
+    @staticmethod
+    def detect_green_hp_bars(
+        img_bgr: np.ndarray,
+        origin_x: int = 0,
+        origin_y: int = 0,
+        scale: float = 1.0,
+    ) -> List[Tuple[int, int, int, int]]:
+        """Detect ally green HP bars (<3ms) with black border validation to reject grass terrain."""
+        if img_bgr is None or img_bgr.size == 0:
+            return []
+        hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+        # Ally HP green band: H 46..72, S >= 112, V >= 102 (excludes teal arena floor H >= 74)
+        mask = cv2.inRange(
+            hsv,
+            np.array([46, 112, 102], dtype=np.uint8),
+            np.array([72, 255, 255], dtype=np.uint8),
+        )
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        bars: List[Tuple[int, int, int, int]] = []
+        v_chan = hsv[:, :, 2]
+        ih, iw = img_bgr.shape[:2]
+        min_w = max(18, int(26 * scale))
+        max_w = int(120 * scale)
+        min_h = max(2, int(2.5 * scale))
+        max_h = max(10, int(13 * scale))
+
+        for cnt in contours:
+            x, y, w, h = cv2.boundingRect(cnt)
+            if not (min_w <= w <= max_w and min_h <= h <= max_h):
+                continue
+            if w / max(1, h) < 2.6:
+                continue
+            # Validate dark border immediately above or below HP bar
+            top_y = max(0, y - 2)
+            bot_y = min(ih - 1, y + h + 1)
+            top_dark = float(v_chan[top_y, x : x + w].mean()) < 105.0
+            bot_dark = float(v_chan[bot_y, x : x + w].mean()) < 105.0
+            if not (top_dark or bot_dark):
+                continue
+            bars.append((origin_x + x + w // 2, origin_y + y + h // 2, w, h))
+        return bars
+
+    @staticmethod
+    def detect_red_hp_bars(
+        img_bgr: np.ndarray,
+        origin_x: int = 0,
+        origin_y: int = 0,
+        scale: float = 1.0,
+    ) -> List[Tuple[int, int, int, int]]:
+        """Detect enemy red HP bars (<2ms) with strict fill & aspect filters."""
+        if img_bgr is None or img_bgr.size == 0:
+            return []
+        hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+        m1 = cv2.inRange(hsv, np.array([0, 140, 120], dtype=np.uint8), np.array([8, 255, 255], dtype=np.uint8))
+        m2 = cv2.inRange(hsv, np.array([172, 140, 120], dtype=np.uint8), np.array([180, 255, 255], dtype=np.uint8))
+        mask = cv2.bitwise_or(m1, m2)
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        bars: List[Tuple[int, int, int, int]] = []
+        min_w = max(18, int(24 * scale))
+        max_h = max(9, int(11 * scale))
+
+        for cnt in contours:
+            x, y, w, h = cv2.boundingRect(cnt)
+            if w < min_w or h < 2 or h > max_h:
+                continue
+            if w / max(1, h) < 3.0:
+                continue
+            fill = cv2.contourArea(cnt) / max(1.0, float(w * h))
+            if fill < 0.55:
+                continue
+            bars.append((origin_x + x + w // 2, origin_y + y + h // 2, w, h))
+        return bars
+
+    @staticmethod
+    def count_items_under_bar(
+        img_bgr: np.ndarray,
+        bar_cx_rel: int,
+        bar_cy_rel: int,
+        scale: float = 1.0,
+    ) -> int:
+        """Count equipped item icons (0..3) directly below a unit's HP bar (<0.1ms)."""
+        ih, iw = img_bgr.shape[:2]
+        y0 = int(bar_cy_rel + 8 * scale)
+        y1 = int(bar_cy_rel + 24 * scale)
+        x0 = int(bar_cx_rel - 28 * scale)
+        x1 = int(bar_cx_rel + 28 * scale)
+        if y0 < 0 or y1 > ih or x0 < 0 or x1 > iw or y1 <= y0 or x1 <= x0:
+            return 0
+        strip = img_bgr[y0:y1, x0:x1]
+        hsv = cv2.cvtColor(strip, cv2.COLOR_BGR2HSV)
+        # Item icons have vivid saturation & bright square borders compared to board floor
+        sat_mask = (hsv[:, :, 1] > 95) & (hsv[:, :, 2] > 95)
+        w = strip.shape[1]
+        third = max(1, w // 3)
+        count = 0
+        for i in range(3):
+            cell = sat_mask[:, i * third : (i + 1) * third]
+            if cell.size > 0 and float(cell.mean()) > 0.28:
+                count += 1
+        return min(3, count)
+
+    @staticmethod
+    def map_bars_to_hexes(
+        bars: List[Tuple[int, int, int, int]],
+        board_hexes: Dict[Tuple[int, int], Tuple[int, int]],
+        scale: float = 1.0,
+    ) -> List[Tuple[int, int]]:
+        """Map detected ally HP bars to the nearest occupied (row, col) board hexes."""
+        occupied: List[Tuple[int, int]] = []
+        # A unit's HP bar hovers ~85..120px above its hex foot center at 1080p
+        y_foot_offset = 98.0 * scale
+        max_dist = 78.0 * scale
+        for bx, by, _bw, _bh in bars:
+            foot_y = by + y_foot_offset
+            best_rc: Optional[Tuple[int, int]] = None
+            best_d = max_dist
+            for rc, (hx, hy) in board_hexes.items():
+                d = ((bx - hx) ** 2 + (foot_y - hy) ** 2) ** 0.5
+                if d < best_d:
+                    best_d = d
+                    best_rc = rc
+            if best_rc is not None and best_rc not in occupied:
+                occupied.append(best_rc)
+        return occupied
+
+    @staticmethod
+    def compute_carry_side(hex_item_counts: Dict[Tuple[int, int], int]) -> Tuple[str, Optional[Tuple[int, int]], int]:
+        """Determine dominant carry side ('left' | 'right' | 'center') prioritizing 2-3 item carries."""
+        if not hex_item_counts:
+            return "center", None, 0
+        left_w = 0.0
+        right_w = 0.0
+        best_hex: Optional[Tuple[int, int]] = None
+        best_items = -1
+        best_score = -1.0
+        for (r, c), items in hex_item_counts.items():
+            item_w = {3: 12.0, 2: 6.5, 1: 2.2}.get(items, 0.6)
+            row_mul = 2.2 if r >= 2 else 1.0
+            score = item_w * row_mul
+            if score > best_score:
+                best_score = score
+                best_hex = (r, c)
+                best_items = items
+            if c <= 2:
+                left_w += score
+            elif c >= 4:
+                right_w += score
+        if left_w > right_w * 1.25:
+            return "left", best_hex, max(0, best_items)
+        if right_w > left_w * 1.25:
+            return "right", best_hex, max(0, best_items)
+        return "center", best_hex, max(0, best_items)
+
+    @staticmethod
+    def detect_loot_orbs(
+        img_bgr: np.ndarray,
+        origin_x: int = 0,
+        origin_y: int = 0,
+        scale: float = 1.0,
+    ) -> List[Tuple[int, int, str]]:
+        """Detect Silver/Blue/Gold loot orbs & gold coins on the arena (<4ms)."""
+        if img_bgr is None or img_bgr.size == 0:
+            return []
+        hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+        orb_specs = [
+            ("gold", np.array([18, 165, 185], np.uint8), np.array([34, 255, 255], np.uint8)),
+            ("blue", np.array([96, 155, 175], np.uint8), np.array([118, 255, 255], np.uint8)),
+            ("silver", np.array([0, 0, 225], np.uint8), np.array([180, 38, 255], np.uint8)),
+        ]
+        found: List[Tuple[float, int, int, str]] = []
+        min_area = 160 * (scale ** 2)
+        max_area = 2400 * (scale ** 2)
+        for color_name, lo, hi in orb_specs:
+            mask = cv2.inRange(hsv, lo, hi)
+            cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            for c in cnts:
+                area = cv2.contourArea(c)
+                if not (min_area <= area <= max_area):
+                    continue
+                x, y, w, h = cv2.boundingRect(c)
+                aspect = w / max(1.0, float(h))
+                if 0.65 <= aspect <= 1.55:
+                    found.append((area, origin_x + x + w // 2, origin_y + y + h // 2, color_name))
+        found.sort(key=lambda t: t[0], reverse=True)
+        return [(x, y, col) for _, x, y, col in found[:8]]
+
+    @staticmethod
+    def detect_accept_button(
+        img_bgr: np.ndarray,
+        origin_x: int = 0,
+        origin_y: int = 0,
+    ) -> Optional[Tuple[int, int]]:
+        """Detect TFT Standalone AFK Check teal/gold 'ACCEPT' button without OCR."""
+        if img_bgr is None or img_bgr.size == 0:
+            return None
+        ih, iw = img_bgr.shape[:2]
+        # Focus on lower-center modal band (x: 35%..65%, y: 55%..78%)
+        x0, x1 = int(iw * 0.35), int(iw * 0.65)
+        y0, y1 = int(ih * 0.55), int(ih * 0.78)
+        crop = img_bgr[y0:y1, x0:x1]
+        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+        # Teal Hextech Accept button glow
+        mask = cv2.inRange(hsv, np.array([80, 120, 130], np.uint8), np.array([102, 255, 255], np.uint8))
+        cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        best = None
+        best_area = 0.0
+        for c in cnts:
+            area = cv2.contourArea(c)
+            if area < 900:
+                continue
+            x, y, w, h = cv2.boundingRect(c)
+            if w / max(1, h) >= 1.8 and area > best_area:
+                best_area = area
+                best = (origin_x + x0 + x + w // 2, origin_y + y0 + y + h // 2)
+        return best
+
+
+class ItemBenchScanner:
+    """Scans the 10 left-side item bench slots using 28x28 normalized BGR core matching (<4ms)."""
+
+    def __init__(self) -> None:
+        self._templates: Dict[str, np.ndarray] = {}
+
+    def load_icons(self) -> int:
+        if not ICONS_ITEM_DIR.exists():
+            return 0
+        count = 0
+        for p in ICONS_ITEM_DIR.glob("*.png"):
+            ik = normalize_item_key(p.stem)
+            if not ik:
+                continue
+            img = cv2.imread(str(p), cv2.IMREAD_COLOR)
+            if img is None or img.size == 0:
+                continue
+            h, w = img.shape[:2]
+            core = img[int(h * 0.14) : int(h * 0.86), int(w * 0.14) : int(w * 0.86)]
+            if core.size > 0:
+                self._templates[ik] = cv2.resize(core, (28, 28), interpolation=cv2.INTER_AREA)
+                count += 1
+        return count
+
+    def scan_slots(self, win_bgr: np.ndarray, win_left: int, win_top: int, item_slots: List[List[int]]) -> List[Dict]:
+        """Scan 10 item bench slots and return list of detected items."""
+        if win_bgr is None or win_bgr.size == 0 or not self._templates:
+            return []
+        ih, iw = win_bgr.shape[:2]
+        detected: List[Dict] = []
+        for idx, rect in enumerate(item_slots):
+            rx = rect[0] - win_left
+            ry = rect[1] - win_top
+            rw, rh = rect[2], rect[3]
+            if rx < 0 or ry < 0 or rx + rw > iw or ry + rh > ih:
+                continue
+            crop = win_bgr[ry : ry + rh, rx : rx + rw]
+            if float(crop.std()) < 18.0:
+                continue
+            core = crop[int(rh * 0.14) : int(rh * 0.86), int(rw * 0.14) : int(rw * 0.86)]
+            if core.size == 0:
+                continue
+            norm = cv2.resize(core, (28, 28), interpolation=cv2.INTER_AREA)
+            best_k = ""
+            best_s = 0.64
+            for ik, tmpl in self._templates.items():
+                res = cv2.matchTemplate(norm, tmpl, cv2.TM_CCOEFF_NORMED)
+                score = float(res[0, 0])
+                if score > best_s:
+                    best_s = score
+                    best_k = ik
+            if best_k:
+                detected.append({
+                    "slot": idx,
+                    "key": best_k,
+                    "name_vi": ITEM_VI_NAMES.get(best_k, best_k),
+                    "is_component": best_k in BASE_COMPONENTS_VI,
+                    "score": round(best_s, 3),
+                })
+        return detected

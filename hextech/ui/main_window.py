@@ -1,0 +1,1242 @@
+"""Main Desktop Window ('Hextech TFT - MÙA 19') faithfully matching the Hextech TFT Liquid Glass layout."""
+
+from __future__ import annotations
+
+import threading
+import time
+from typing import Dict, List, Optional, Set
+
+from PySide6.QtCore import QEasingCurve, QPropertyAnimation, Property, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtWidgets import (
+    QComboBox,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QSlider,
+    QSpinBox,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..config import BotConfig, tr
+from ..data.game_constants import ITEM_VI_NAMES, normalize_item_key, strip_accents
+from ..data.metatft_sync import ChampionInfo, MetaComp, MetaTFTDatabase
+from ..engine.bot_runner import BotRunner
+from ..sound import SoundManager
+from ..theme import COST_COLORS, LIQUID_GLASS_QSS, make_svg_icon
+from .board_panel import TacticalBoardDialog
+from .dialogs import (
+    ArtifactAdvisorDialog,
+    GuideDialog,
+    MetaCompPickerDialog,
+    QuickSettingsDialog,
+    ROISelectorOverlay,
+    SettingsDialog,
+)
+
+# Subtle dark-tinted background & bright name tint per champion cost tier (matches screenshot)
+CARD_BG_TINTS: Dict[int, str] = {
+    1: "rgba(30, 41, 59, 0.55)",
+    2: "rgba(10, 46, 36, 0.65)",
+    3: "rgba(14, 34, 64, 0.68)",
+    4: "rgba(46, 20, 68, 0.65)",
+    5: "rgba(62, 42, 12, 0.65)",
+    6: "rgba(68, 20, 42, 0.65)",
+    7: "rgba(66, 54, 14, 0.72)",
+}
+CARD_BORDER_TINTS: Dict[int, str] = {
+    1: "rgba(148, 163, 184, 0.25)",
+    2: "rgba(34, 197, 94, 0.34)",
+    3: "rgba(56, 189, 248, 0.34)",
+    4: "rgba(192, 132, 252, 0.36)",
+    5: "rgba(245, 158, 11, 0.40)",
+    6: "rgba(251, 113, 133, 0.42)",
+    7: "rgba(253, 224, 71, 0.48)",
+}
+CARD_TEXT_TINTS: Dict[int, str] = {
+    1: "#CBD5E1",
+    2: "#86EFAC",
+    3: "#93C5FD",
+    4: "#E9D5FF",
+    5: "#FDE68A",
+    6: "#FDA4AF",
+    7: "#FEF08A",
+}
+
+
+class PillToggleSwitch(QWidget):
+    """Smooth animated cyan/dark capsule toggle switch with On/Off status label."""
+
+    toggled = Signal(bool)
+
+    def __init__(self, checked: bool = False, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._checked = checked
+        self._knob_pos = 1.0 if checked else 0.0
+        self.setFixedSize(72, 24)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        self._anim = QPropertyAnimation(self, b"knobPos", self)
+        self._anim.setDuration(150)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+    def get_knob_pos(self) -> float:
+        return self._knob_pos
+
+    def set_knob_pos(self, val: float) -> None:
+        self._knob_pos = float(val)
+        self.update()
+
+    knobPos = Property(float, get_knob_pos, set_knob_pos)
+
+    def isChecked(self) -> bool:
+        return self._checked
+
+    def setChecked(self, checked: bool, animate: bool = False) -> None:
+        if self._checked == checked:
+            return
+        self._checked = checked
+        if animate:
+            self._anim.stop()
+            self._anim.setStartValue(self._knob_pos)
+            self._anim.setEndValue(1.0 if checked else 0.0)
+            self._anim.start()
+        else:
+            self._knob_pos = 1.0 if checked else 0.0
+            self.update()
+
+    def mousePressEvent(self, ev) -> None:
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self.setChecked(not self._checked, animate=True)
+            self.toggled.emit(self._checked)
+
+    def paintEvent(self, _ev) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        track_w, track_h = 40.0, 20.0
+        ty = (self.height() - track_h) / 2.0
+        track_rect = QRectF(1.0, ty, track_w, track_h)
+
+        if self._checked:
+            p.setBrush(QColor("#2DD4BF"))
+            p.setPen(QPen(QColor("#5EEAD4"), 1.0))
+        else:
+            p.setBrush(QColor(15, 23, 42, 180))
+            p.setPen(QPen(QColor(148, 163, 184, 140), 1.2))
+        p.drawRoundedRect(track_rect, track_h / 2.0, track_h / 2.0)
+
+        # Circular thumb
+        r = 7.0
+        kx = 1.0 + 3.0 + r + self._knob_pos * (track_w - 6.0 - 2 * r)
+        ky = ty + track_h / 2.0
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#0B1424") if self._checked else QColor("#CBD5E1"))
+        p.drawEllipse(QRectF(kx - r, ky - r, r * 2, r * 2))
+
+        # On / Off label
+        p.setFont(QFont("Segoe UI", 9, QFont.Weight.DemiBold))
+        p.setPen(QColor("#E2E8F0") if self._checked else QColor("#94A3B8"))
+        p.drawText(QRectF(track_w + 8, 0, self.width() - track_w - 8, self.height()), Qt.AlignmentFlag.AlignVCenter, "On" if self._checked else "Off")
+
+
+class ToggleRow(QWidget):
+    """Label on left + PillToggleSwitch on right."""
+
+    def __init__(self, label: str, checked: bool = False, tooltip: str = "", parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 1, 0, 1)
+        lay.setSpacing(6)
+        self.lbl = QLabel(label)
+        self.lbl.setStyleSheet("font-size: 12px; color: #CBD5E1; font-weight: 500;")
+        self.switch = PillToggleSwitch(checked)
+        lay.addWidget(self.lbl, 1)
+        lay.addWidget(self.switch)
+        if tooltip:
+            self.setToolTip(tooltip)
+
+
+class ChampionCard(QFrame):
+    """Large 6-column tinted Hextech champion card matching the screenshot 1-to-1."""
+
+    toggled = Signal(str, bool)
+
+    def __init__(
+        self,
+        info: ChampionInfo,
+        db: MetaTFTDatabase,
+        sound: SoundManager,
+        selected: bool = False,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("champ_card")
+        self.info = info
+        self.db = db
+        self.sound = sound
+        self.selected = selected
+        self.setFixedSize(124, 144)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(9, 9, 9, 8)
+        lay.setSpacing(6)
+
+        port_wrap = QWidget()
+        port_wrap.setFixedSize(104, 96)
+        self.img_lbl = QLabel(port_wrap)
+        self.img_lbl.setGeometry(4, 2, 94, 92)
+        self.img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.refresh_pixmap()
+
+        # Top-right circular blue/white checkmark badge (identical to screenshot!)
+        self.check_badge = QLabel("✓", port_wrap)
+        self.check_badge.setGeometry(84, 0, 20, 20)
+        self.check_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.check_badge.setStyleSheet(
+            "background-color: #38BDF8; color: #FFFFFF; font-size: 11px; font-weight: 900;"
+            " border-radius: 10px; border: 2px solid #FFFFFF;"
+        )
+        self.check_badge.setVisible(selected)
+
+        # Subtle bottom-left live pool counter (only pops out cleanly)
+        self.pool_badge = QLabel("", port_wrap)
+        self.pool_badge.setGeometry(6, 76, 36, 16)
+        self.pool_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.pool_badge.setVisible(False)
+        lay.addWidget(port_wrap, alignment=Qt.AlignmentFlag.AlignCenter)
+
+        self.name_lbl = QLabel(info.name.upper())
+        self.name_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        name_color = CARD_TEXT_TINTS.get(info.cost, "#E2E8F0")
+        self.name_lbl.setStyleSheet(f"font-size: 10px; font-weight: 800; color: {name_color}; letter-spacing: 0.3px;")
+        lay.addWidget(self.name_lbl)
+
+        self.setToolTip(
+            f"<b>{info.name}</b> ({info.cost}g • Bể {info.pool_size})<br/>"
+            f"Tộc/Hệ: {', '.join(info.traits)}<br/>"
+            f"Vai trò: {info.role.upper()}"
+        )
+        self._apply_style()
+
+    def refresh_pixmap(self) -> None:
+        cc = COST_COLORS.get(self.info.cost, "#94A3B8")
+        p = self.db.get_champ_icon_path(self.info.key)
+        if p and p.exists():
+            px = QPixmap(str(p))
+            if not px.isNull():
+                scaled = px.scaled(92, 92, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
+                # Center crop to 92x92 square with rounded corners
+                x0 = max(0, (scaled.width() - 92) // 2)
+                y0 = max(0, (scaled.height() - 92) // 2)
+                sq = scaled.copy(x0, y0, 92, 92)
+                rounded = QPixmap(92, 92)
+                rounded.fill(Qt.GlobalColor.transparent)
+                painter = QPainter(rounded)
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                path = QPainterPath()
+                path.addRoundedRect(QRectF(0, 0, 92, 92), 8, 8)
+                painter.setClipPath(path)
+                painter.drawPixmap(0, 0, sq)
+                painter.end()
+                self.img_lbl.setPixmap(rounded)
+                self.img_lbl.setStyleSheet("border: none; background: transparent;")
+                return
+
+        px = QPixmap(92, 92)
+        px.fill(QColor("#111D33"))
+        painter = QPainter(px)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QColor(cc))
+        painter.setFont(QFont("Segoe UI", 16, QFont.Weight.Bold))
+        painter.drawText(px.rect(), Qt.AlignmentFlag.AlignCenter, self.info.name[:3].upper())
+        painter.end()
+        self.img_lbl.setPixmap(px)
+
+    def set_selected(self, sel: bool) -> None:
+        if self.selected == sel:
+            return
+        self.selected = sel
+        self.check_badge.setVisible(sel)
+        self._apply_style()
+
+    def set_pool_remaining(self, rem: int, own: int = 0) -> None:
+        if own > 0:
+            self.pool_badge.setText(f"{own}/{rem}")
+            self.pool_badge.setStyleSheet(
+                "background: rgba(16,185,129,0.92); color: #042F2E; font-size: 9px; font-weight: 900; border-radius: 5px;"
+            )
+            self.pool_badge.setVisible(True)
+        else:
+            self.pool_badge.setVisible(False)
+
+    def _apply_style(self) -> None:
+        bg = CARD_BG_TINTS.get(self.info.cost, "rgba(30,41,59,0.55)")
+        bd = CARD_BORDER_TINTS.get(self.info.cost, "rgba(255,255,255,0.14)")
+        cc = COST_COLORS.get(self.info.cost, "#38BDF8")
+        if self.selected:
+            self.setStyleSheet(
+                f"QFrame#champ_card {{ background: {bg}; border: 2.5px solid #38BDF8; border-radius: 12px; }}"
+                "QFrame#champ_card:hover { border-color: #7DD3FC; }"
+            )
+        else:
+            self.setStyleSheet(
+                f"QFrame#champ_card {{ background: {bg}; border: 1px solid {bd}; border-radius: 12px; }}"
+                f"QFrame#champ_card:hover {{ border: 1.5px solid {cc}; background: rgba(255,255,255,0.08); }}"
+            )
+
+    def enterEvent(self, ev) -> None:
+        self.sound.play("hover")
+        super().enterEvent(ev)
+
+    def mousePressEvent(self, ev) -> None:
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self.selected = not self.selected
+            self.check_badge.setVisible(self.selected)
+            self._apply_style()
+            self.sound.play("select" if self.selected else "deselect")
+            self.toggled.emit(self.info.key, self.selected)
+
+
+class HextechMainWindow(QMainWindow):
+    """Primary desktop window matching Hextech TFT - MÙA 19 1-to-1."""
+
+    icons_ready_signal = Signal(int)
+    sync_done_signal = Signal(bool, str)
+    comp_details_ready_signal = Signal(object)
+
+    def __init__(self, cfg: BotConfig, db: MetaTFTDatabase, runner: BotRunner) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.db = db
+        self.runner = runner
+        self.sound = SoundManager(enabled=cfg.sound_enabled)
+
+        self.selected_champs: Set[str] = set()
+        self.all_teams: List[MetaComp] = []
+        self.active_comp: Optional[MetaComp] = None
+        self.active_team_idx: int = -1
+        self.cost_filter: int = 0
+        self._cards: Dict[str, ChampionCard] = {}
+        self._roi_overlay: Optional[ROISelectorOverlay] = None
+        self.board_dialog: Optional[TacticalBoardDialog] = None
+        self.floating_overlay = None
+        self.hud_manager = None
+
+        self.setWindowTitle(tr(cfg.language, "app_title", season=cfg.season))
+        self.setWindowIcon(make_svg_icon("hex", "#38BDF8", 24))
+        self.resize(1176, 842)
+        self.setStyleSheet(LIQUID_GLASS_QSS)
+
+        self._build_ui()
+        self._connect_signals()
+
+    def attach_overlays(self, floating_overlay, hud_manager) -> None:
+        self.floating_overlay = floating_overlay
+        self.hud_manager = hud_manager
+
+    # ---- Layout ----
+    def _build_ui(self) -> None:
+        central = QWidget()
+        self.setCentralWidget(central)
+        main_lay = QHBoxLayout(central)
+        main_lay.setContentsMargins(0, 0, 0, 0)
+        main_lay.setSpacing(0)
+
+        main_lay.addWidget(self._build_sidebar())
+        main_lay.addWidget(self._build_content_area(), 1)
+
+    def _build_sidebar(self) -> QWidget:
+        panel = QFrame()
+        panel.setObjectName("sidebar")
+        panel.setFixedWidth(322)
+        lay = QVBoxLayout(panel)
+        lay.setContentsMargins(14, 14, 14, 14)
+        lay.setSpacing(10)
+
+        # Card 1: Edition / Status Card (open clean-room edition — replaces key timer card cleanly)
+        ed_card = QFrame()
+        ed_card.setObjectName("glass_card")
+        el = QVBoxLayout(ed_card)
+        el.setContentsMargins(14, 12, 14, 12)
+        el.setSpacing(3)
+        ed_tag = QLabel("HEXTECH TFT  •  OPEN EDITION")
+        ed_tag.setStyleSheet("font-size: 10px; font-weight: 800; color: #38BDF8; letter-spacing: 0.8px;")
+        ed_main = QLabel(f"MÙA {self.cfg.season}  •  ĐẦY ĐỦ TÍNH NĂNG")
+        ed_main.setStyleSheet("font-size: 15px; font-weight: 900; color: #F8FAFC;")
+        ed_sub = QLabel("Tự nhận Auto-ROI • Bể 8 nhà Live • Qwen3 AI")
+        ed_sub.setStyleSheet("font-size: 10px; color: #64748B;")
+        el.addWidget(ed_tag)
+        el.addWidget(ed_main)
+        el.addWidget(ed_sub)
+        lay.addWidget(ed_card)
+
+        # Card 2: Riot Client Status + Auto Accept / Auto Match Toggle Switches
+        riot_card = QFrame()
+        riot_card.setObjectName("glass_card")
+        rl = QVBoxLayout(riot_card)
+        rl.setContentsMargins(14, 11, 14, 11)
+        rl.setSpacing(7)
+        self.riot_id_lbl = QLabel(tr(self.cfg.language, "riot_checking"))
+        self.riot_id_lbl.setStyleSheet("font-size: 12px; font-weight: 700; color: #F8FAFC;")
+        self.riot_phase_lbl = QLabel(tr(self.cfg.language, "riot_offline"))
+        self.riot_phase_lbl.setStyleSheet("font-size: 11px; font-weight: 600; color: #38BDF8;")
+        rl.addWidget(self.riot_id_lbl)
+        rl.addWidget(self.riot_phase_lbl)
+
+        self.row_auto_accept = ToggleRow(tr(self.cfg.language, "auto_accept"), self.cfg.auto_accept)
+        self.row_auto_accept.switch.toggled.connect(self._on_auto_accept_toggle)
+        rl.addWidget(self.row_auto_accept)
+
+        self.row_auto_match = ToggleRow(tr(self.cfg.language, "auto_match"), self.cfg.auto_match_toggle)
+        self.row_auto_match.switch.toggled.connect(self._on_auto_match_toggle)
+        rl.addWidget(self.row_auto_match)
+        lay.addWidget(riot_card)
+
+        # Pill 3: Gold / ECO Status Pill
+        status_pill = QFrame()
+        status_pill.setStyleSheet(
+            "QFrame { background: rgba(15, 23, 42, 0.72); border: 1px solid rgba(56, 189, 248, 0.24);"
+            " border-radius: 10px; }"
+        )
+        sp_lay = QHBoxLayout(status_pill)
+        sp_lay.setContentsMargins(10, 8, 10, 8)
+        self.status_lbl = QLabel(f"VÀNG --  •  ECO {self.cfg.eco_threshold}")
+        self.status_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.status_lbl.setStyleSheet("font-size: 11px; font-weight: 800; color: #E2E8F0; letter-spacing: 0.6px;")
+        sp_lay.addWidget(self.status_lbl)
+        lay.addWidget(status_pill)
+
+        # Card 4: Season / Resolution / ECO / Roll Delay Slider
+        param_card = QFrame()
+        param_card.setObjectName("glass_card")
+        pl = QVBoxLayout(param_card)
+        pl.setContentsMargins(14, 12, 14, 12)
+        pl.setSpacing(10)
+
+        r_season = QHBoxLayout()
+        lbl_s = QLabel(tr(self.cfg.language, "season"))
+        lbl_s.setFixedWidth(90)
+        self.season_cb = QComboBox()
+        self.season_cb.addItems(["19", "18"])
+        self.season_cb.setCurrentText(self.cfg.season)
+        self.season_cb.currentTextChanged.connect(self._on_season_changed)
+        r_season.addWidget(lbl_s)
+        r_season.addWidget(self.season_cb, 1)
+        pl.addLayout(r_season)
+
+        r_res = QHBoxLayout()
+        lbl_r = QLabel(tr(self.cfg.language, "resolution"))
+        lbl_r.setFixedWidth(90)
+        self.res_cb = QComboBox()
+        self.res_cb.addItems(["1920x1080", "2560x1440", "1600x900", "1366x768", "3440x1440"])
+        self.res_cb.setCurrentText(self.cfg.resolution)
+        self.res_cb.currentTextChanged.connect(self._on_res_changed)
+        r_res.addWidget(lbl_r)
+        r_res.addWidget(self.res_cb, 1)
+        pl.addLayout(r_res)
+
+        r_eco = QHBoxLayout()
+        r_eco.addWidget(QLabel(tr(self.cfg.language, "eco")), 1)
+        self.eco_spin = QSpinBox()
+        self.eco_spin.setRange(0, 100)
+        self.eco_spin.setSingleStep(10)
+        self.eco_spin.setValue(self.cfg.eco_threshold)
+        self.eco_spin.setFixedWidth(68)
+        self.eco_spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.eco_spin.valueChanged.connect(self._on_eco_changed)
+        r_eco.addWidget(self.eco_spin)
+        pl.addLayout(r_eco)
+
+        r_spd = QHBoxLayout()
+        r_spd.addWidget(QLabel(tr(self.cfg.language, "roll_speed")), 1)
+        self.roll_spd_val = QLabel(f"{self.cfg.roll_delay_ms / 1000:.2f} s")
+        self.roll_spd_val.setStyleSheet("font-size: 12px; font-weight: 700; color: #E2E8F0;")
+        r_spd.addWidget(self.roll_spd_val)
+        pl.addLayout(r_spd)
+
+        self.roll_slider = QSlider(Qt.Orientation.Horizontal)
+        self.roll_slider.setRange(120, 800)
+        self.roll_slider.setValue(self.cfg.roll_delay_ms)
+        self.roll_slider.valueChanged.connect(self._on_roll_delay_changed)
+        pl.addWidget(self.roll_slider)
+        lay.addWidget(param_card)
+
+        # Card 5: 3 Pill Toggle Switches (matches screenshot exact order!)
+        tog_card = QFrame()
+        tog_card.setObjectName("glass_card")
+        tl = QVBoxLayout(tog_card)
+        tl.setContentsMargins(14, 10, 14, 10)
+        tl.setSpacing(8)
+
+        self.row_auto_roll = ToggleRow(f"Tự đổi shop [{self.cfg.hotkey_roll.upper()}]", self.cfg.auto_roll_eco)
+        self.row_auto_roll.switch.toggled.connect(self._on_auto_roll_chk)
+        tl.addWidget(self.row_auto_roll)
+
+        self.row_overlay = ToggleRow(f"Hiện bảng HUD [{self.cfg.hotkey_overlay.upper()}]", self.cfg.show_overlay_on_start)
+        self.row_overlay.switch.toggled.connect(self._on_overlay_chk)
+        tl.addWidget(self.row_overlay)
+
+        self.row_auto_roi = ToggleRow("Tự nhận Shop & Vàng (TFT)", self.cfg.auto_roi_standalone)
+        self.row_auto_roi.switch.toggled.connect(self._on_auto_roi_chk)
+        tl.addWidget(self.row_auto_roi)
+        lay.addWidget(tog_card)
+
+        lay.addStretch()
+
+        # Big Full-Width Action Buttons (identical cyan gradient + dark glass Xả Vàng)
+        self.btn_auto = QPushButton(f"  BẮT ĐẦU AUTO  [{self.cfg.hotkey_auto.upper()}]")
+        self.btn_auto.setIcon(make_svg_icon("play", "#061222", 15))
+        self.btn_auto.setObjectName("primary_btn")
+        self.btn_auto.setMinimumHeight(44)
+        self.btn_auto.clicked.connect(self.runner.toggle_auto)
+        lay.addWidget(self.btn_auto)
+
+        self.btn_xa = QPushButton(f"  XẢ VÀNG  [{self.cfg.hotkey_xa.upper()}]")
+        self.btn_xa.setIcon(make_svg_icon("bolt", "#7DD3FC", 15))
+        self.btn_xa.setMinimumHeight(40)
+        self.btn_xa.setStyleSheet(
+            "QPushButton { background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.16);"
+            " border-top: 1px solid rgba(255,255,255,0.28); border-radius: 13px; color: #F8FAFC; font-weight: 800; font-size: 12px; }"
+            "QPushButton:hover { background: rgba(56,189,248,0.20); border-color: rgba(56,189,248,0.65); }"
+        )
+        self.btn_xa.clicked.connect(self.runner.toggle_xa)
+        lay.addWidget(self.btn_xa)
+
+        # Bottom 3-Button Row: HƯỚNG DẪN | CÀI ĐẶT | VI
+        foot = QHBoxLayout()
+        foot.setSpacing(7)
+        btn_guide = QPushButton("HƯỚNG DẪN")
+        btn_guide.setIcon(make_svg_icon("book", "#7DD3FC", 14))
+        btn_guide.setMinimumHeight(34)
+        btn_guide.clicked.connect(self.open_guide)
+
+        btn_set = QPushButton("CÀI ĐẶT")
+        btn_set.setIcon(make_svg_icon("settings", "#7DD3FC", 14))
+        btn_set.setMinimumHeight(34)
+        btn_set.clicked.connect(self.open_settings)
+
+        btn_lang = QPushButton(self.cfg.language.upper())
+        btn_lang.setFixedSize(56, 34)
+        btn_lang.clicked.connect(self._switch_lang)
+        foot.addWidget(btn_guide, 1)
+        foot.addWidget(btn_set, 1)
+        foot.addWidget(btn_lang)
+        lay.addLayout(foot)
+
+        return panel
+
+    def _build_content_area(self) -> QWidget:
+        content = QWidget()
+        lay = QVBoxLayout(content)
+        lay.setContentsMargins(20, 16, 18, 12)
+        lay.setSpacing(10)
+
+        # Title Row
+        hdr_row = QHBoxLayout()
+        hdr = QLabel(tr(self.cfg.language, "target_comp"))
+        hdr.setStyleSheet("font-size: 18px; font-weight: 900; color: #F8FAFC; letter-spacing: 0.6px;")
+        hdr_row.addWidget(hdr)
+
+        self.sel_count_lbl = QLabel("0 tướng")
+        self.sel_count_lbl.setStyleSheet(
+            "background: rgba(56,189,248,0.16); color: #7DD3FC; border-radius: 9px; padding: 2px 10px; font-size: 11px; font-weight: 700;"
+        )
+        hdr_row.addWidget(self.sel_count_lbl)
+        hdr_row.addStretch()
+
+        # Quick tools pills tucked cleanly on top-right
+        for txt, cb in [
+            ("⬡ Sa bàn", self.open_board_panel),
+            ("👑 Cổ vật", self.open_artifact_advisor),
+            (f"🔭 Scout", self.runner.trigger_scout_7),
+            ("📋 Copy mã", self._copy_team_code),
+        ]:
+            b = QPushButton(txt)
+            b.setFixedHeight(27)
+            b.setStyleSheet("padding: 2px 10px; font-size: 11px; border-radius: 9px;")
+            b.clicked.connect(cb)
+            hdr_row.addWidget(b)
+        lay.addLayout(hdr_row)
+
+        # Row 1: Search | NHẬP MÃ | ĐỒNG BỘ ĐỘI HÌNH (cyan) | CẤU HÌNH GAME | BỎ CHỌN
+        row1 = QHBoxLayout()
+        row1.setSpacing(8)
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("Tìm tướng hoặc mã...")
+        self.search_edit.setFixedHeight(36)
+        self.search_edit.textChanged.connect(self._rebuild_grid)
+        row1.addWidget(self.search_edit, 2)
+
+        btn_import = QPushButton("⬇ NHẬP MÃ")
+        btn_import.setFixedHeight(36)
+        btn_import.clicked.connect(self._import_code)
+        row1.addWidget(btn_import)
+
+        btn_sync = QPushButton("↻ ĐỒNG BỘ ĐỘI HÌNH")
+        btn_sync.setObjectName("primary_btn")
+        btn_sync.setFixedHeight(36)
+        btn_sync.clicked.connect(self.sync_all_teams)
+        row1.addWidget(btn_sync)
+
+        btn_cfg = QPushButton("🎮 CẤU HÌNH GAME")
+        btn_cfg.setFixedHeight(36)
+        btn_cfg.clicked.connect(self._sync_game_cfg)
+        row1.addWidget(btn_cfg)
+
+        btn_clr = QPushButton("🗑 BỎ CHỌN")
+        btn_clr.setFixedHeight(36)
+        btn_clr.clicked.connect(self.clear_selection)
+        row1.addWidget(btn_clr)
+        lay.addLayout(row1)
+
+        # Row 2: Đội hình: [Wide Dropdown] [CHỌN ĐỘI HÌNH (cyan)]
+        row2 = QHBoxLayout()
+        row2.setSpacing(8)
+        lbl_comp = QLabel("Đội hình:")
+        lbl_comp.setStyleSheet("color: #38BDF8; font-weight: 700; font-size: 12px;")
+        row2.addWidget(lbl_comp)
+
+        self.comp_cb = QComboBox()
+        self.comp_cb.setFixedHeight(36)
+        self.comp_cb.currentIndexChanged.connect(self._on_comp_combo_changed)
+        row2.addWidget(self.comp_cb, 1)
+
+        btn_pick = QPushButton("⊞ CHỌN ĐỘI HÌNH")
+        btn_pick.setObjectName("primary_btn")
+        btn_pick.setFixedHeight(36)
+        btn_pick.setMinimumWidth(148)
+        btn_pick.clicked.connect(self.open_comp_picker)
+        row2.addWidget(btn_pick)
+        lay.addLayout(row2)
+
+        # Row 3: Lọc bậc: [Tất cả] (1) (2) (3) (4) (5) (7) | Tộc/Hệ: [Dropdown] [+ Chọn hệ]
+        row3 = QHBoxLayout()
+        row3.setSpacing(6)
+        lbl_cost = QLabel("Lọc bậc:")
+        lbl_cost.setStyleSheet("color: #94A3B8; font-size: 12px; font-weight: 600;")
+        row3.addWidget(lbl_cost)
+
+        self._cost_btns: Dict[int, QPushButton] = {}
+        for cost, txt in [(0, "Tất cả"), (1, "1"), (2, "2"), (3, "3"), (4, "4"), (5, "5"), (7, "7")]:
+            b = QPushButton(txt)
+            b.setCheckable(True)
+            b.setChecked(cost == 0)
+            b.setFixedHeight(28)
+            if cost != 0:
+                b.setFixedWidth(34)
+            else:
+                b.setFixedWidth(64)
+            b.clicked.connect(lambda _c, cv=cost: self._set_cost_filter(cv))
+            self._cost_btns[cost] = b
+            row3.addWidget(b)
+        self._style_cost_pills()
+
+        row3.addSpacing(8)
+        lbl_tr = QLabel("Tộc/Hệ:")
+        lbl_tr.setStyleSheet("color: #94A3B8; font-size: 12px; font-weight: 600;")
+        row3.addWidget(lbl_tr)
+
+        self.trait_cb = QComboBox()
+        self.trait_cb.setFixedHeight(30)
+        self.trait_cb.setMinimumWidth(148)
+        self.trait_cb.addItem(tr(self.cfg.language, "all_traits"))
+        self.trait_cb.currentIndexChanged.connect(self._rebuild_grid)
+        row3.addWidget(self.trait_cb, 1)
+
+        btn_pick_trait = QPushButton("+ Chọn hệ")
+        btn_pick_trait.setFixedHeight(30)
+        btn_pick_trait.clicked.connect(self._select_current_trait)
+        row3.addWidget(btn_pick_trait)
+        lay.addLayout(row3)
+
+        # Main Champion Scroll Grid (open dark canvas with crisp 6-column tinted cards)
+        self.grid_scroll = QScrollArea()
+        self.grid_scroll.setWidgetResizable(True)
+        self.grid_host = QWidget()
+        self.grid_host.setStyleSheet("background: transparent;")
+        self.grid_host_lay = QVBoxLayout(self.grid_host)
+        self.grid_host_lay.setContentsMargins(0, 4, 6, 8)
+        self.grid_host_lay.setSpacing(12)
+        self.grid_scroll.setWidget(self.grid_host)
+        lay.addWidget(self.grid_scroll, 1)
+
+        # Compact collapsible status / log bar at very bottom
+        log_hdr = QHBoxLayout()
+        self.last_log_lbl = QLabel("Hệ thống đã sẵn sàng.")
+        self.last_log_lbl.setStyleSheet("font-size: 11px; color: #94A3B8;")
+        log_hdr.addWidget(self.last_log_lbl, 1)
+
+        self.btn_toggle_log = QPushButton("Nhật ký ▲")
+        self.btn_toggle_log.setFixedHeight(22)
+        self.btn_toggle_log.setStyleSheet("padding: 1px 8px; font-size: 10px; border-radius: 7px;")
+        self.btn_toggle_log.clicked.connect(self._toggle_log_console)
+        log_hdr.addWidget(self.btn_toggle_log)
+        lay.addLayout(log_hdr)
+
+        self.log_console = QTextEdit()
+        self.log_console.setObjectName("log_console")
+        self.log_console.setReadOnly(True)
+        self.log_console.setFixedHeight(96)
+        self.log_console.setVisible(False)
+        lay.addWidget(self.log_console)
+
+        return content
+
+    def _toggle_log_console(self) -> None:
+        vis = not self.log_console.isVisible()
+        self.log_console.setVisible(vis)
+        self.btn_toggle_log.setText("Nhật ký ▼" if vis else "Nhật ký ▲")
+
+    def _style_cost_pills(self) -> None:
+        for c, b in self._cost_btns.items():
+            if b.isChecked():
+                b.setStyleSheet(
+                    "QPushButton { background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 #2DD4BF, stop:1 #38BDF8);"
+                    " color: #05131F; border: none; border-radius: 14px; font-weight: 800; font-size: 11px; padding: 0px; }"
+                )
+            else:
+                b.setStyleSheet(
+                    "QPushButton { background: rgba(255,255,255,0.06); color: #CBD5E1; border: 1px solid rgba(255,255,255,0.12);"
+                    " border-radius: 14px; font-weight: 700; font-size: 11px; padding: 0px; }"
+                    "QPushButton:hover { border-color: rgba(56,189,248,0.65); color: #FFFFFF; }"
+                )
+
+    # ---- Signals & Data Loading ----
+    def _connect_signals(self) -> None:
+        self.runner.log_signal.connect(self.append_log)
+        self.runner.status_signal.connect(self._on_status_update)
+        self.runner.riot_status_signal.connect(self._on_riot_status)
+        self.runner.pool_hud_signal.connect(self._on_pool_hud_update)
+        self.runner.board_scan_signal.connect(self._on_board_scanned)
+        self.runner.ghost_board_signal.connect(self._on_ghost_board_update)
+        self.runner.hotkey_action_signal.connect(self._on_hotkey_ui_action)
+        self.icons_ready_signal.connect(self._on_icons_downloaded)
+        self.sync_done_signal.connect(self._on_sync_done)
+        self.comp_details_ready_signal.connect(self._on_comp_details_ready)
+
+    def initialize_data_async(self) -> None:
+        self.append_log(f"🌐 Đang đồng bộ MetaTFT Mùa {self.cfg.season} & Đội hình trong game...")
+
+        def _worker() -> None:
+            ok, msg = self.db.load_or_sync(force_online=False)
+            self.sync_done_signal.emit(ok, msg)
+            if ok:
+                dl = self.db.prefetch_icons(max_workers=8)
+                self.runner.reload_vision_templates()
+                self.icons_ready_signal.emit(dl)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def sync_all_teams(self) -> None:
+        self.append_log(f"🔄 Đang đồng bộ mới MetaTFT Mùa {self.cfg.season} + Riot Team Planner...")
+
+        def _worker() -> None:
+            ok, msg = self.db.load_or_sync(force_online=True)
+            self.sync_done_signal.emit(ok, msg)
+            if ok:
+                dl = self.db.prefetch_icons(max_workers=8)
+                self.runner.reload_vision_templates()
+                self.icons_ready_signal.emit(dl)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_sync_done(self, ok: bool, msg: str) -> None:
+        self.append_log(f"{'✅' if ok else '⚠️'} {msg}")
+        self.runner.augment_advisor.rebuild_index()
+
+        self.trait_cb.blockSignals(True)
+        self.trait_cb.clear()
+        self.trait_cb.addItem(tr(self.cfg.language, "all_traits"))
+        for t in self.db.all_traits_vi:
+            self.trait_cb.addItem(t)
+        self.trait_cb.blockSignals(False)
+
+        ingame = self.runner.riot.sync_ingame_team_plans(self.cfg.custom_yaml_path)
+        for ig in ingame:
+            closest = self.db.match_closest_meta_comp(ig.champs)
+            if closest:
+                ig.items = dict(closest.items)
+                ig.avg_place = closest.avg_place
+                ig.play_style = closest.play_style
+                ig.cluster_id = closest.cluster_id
+                ig.cluster_key = closest.cluster_key
+        self.all_teams = ingame + list(self.db.comps)
+
+        self._populate_comp_dropdown()
+        self._rebuild_grid()
+
+        if self.floating_overlay:
+            self.floating_overlay.set_teams_list(self.all_teams)
+
+    def _on_icons_downloaded(self, count: int) -> None:
+        if count > 0:
+            self.append_log(f"🖼️ Đã tải {count} ảnh tướng & trang bị Set {self.cfg.season}.")
+        for card in self._cards.values():
+            card.refresh_pixmap()
+        if self.floating_overlay:
+            self.floating_overlay.refresh_target_strip()
+
+    def _populate_comp_dropdown(self) -> None:
+        self.comp_cb.blockSignals(True)
+        self.comp_cb.clear()
+        self.comp_cb.addItem(tr(self.cfg.language, "select_comp_placeholder"))
+        for comp in self.all_teams:
+            self.comp_cb.addItem(f"{comp.title} ({len(comp.champs)} tướng)  •  {comp.avg_place}")
+        self.comp_cb.blockSignals(False)
+
+    # ---- Champion Grid ----
+    def _set_cost_filter(self, cost: int) -> None:
+        self.cost_filter = cost
+        for c, b in self._cost_btns.items():
+            b.setChecked(c == cost)
+        self._style_cost_pills()
+        self._rebuild_grid()
+
+    def _rebuild_grid(self) -> None:
+        while self.grid_host_lay.count():
+            item = self.grid_host_lay.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        self._cards.clear()
+
+        if not self.db.champions:
+            lbl = QLabel("⏳ Đang nạp danh sách tướng MetaTFT...")
+            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lbl.setStyleSheet("padding: 40px; color: #94A3B8;")
+            self.grid_host_lay.addWidget(lbl)
+            return
+
+        q = strip_accents(self.search_edit.text().strip()).lower()
+        trait_sel = self.trait_cb.currentText() if self.trait_cb.currentIndex() > 0 else ""
+
+        grouped: Dict[int, List[ChampionInfo]] = {}
+        for info in sorted(self.db.champions.values(), key=lambda c: (c.cost, c.name)):
+            tier_bucket = info.cost if info.cost in (1, 2, 3, 4, 5, 7) else (5 if info.cost == 6 else 1)
+            if self.cost_filter and tier_bucket != self.cost_filter:
+                continue
+            if trait_sel and trait_sel not in info.traits:
+                continue
+            if q and not q.startswith("02"):
+                hay = strip_accents(f"{info.name} {info.en_name} {' '.join(info.traits)}").lower()
+                if q not in hay:
+                    continue
+            grouped.setdefault(tier_bucket, []).append(info)
+
+        cols = 6
+        for tier in sorted(grouped.keys()):
+            champs = grouped[tier]
+            sec = QWidget()
+            sl = QVBoxLayout(sec)
+            sl.setContentsMargins(0, 2, 0, 6)
+            sl.setSpacing(8)
+
+            shdr = QHBoxLayout()
+            cc = COST_COLORS.get(tier, "#38BDF8")
+            t_lbl = QLabel(f"TƯỚNG BẬC {tier}")
+            t_lbl.setStyleSheet(f"font-size: 12px; font-weight: 900; color: {cc}; letter-spacing: 0.6px;")
+            shdr.addWidget(t_lbl)
+            shdr.addStretch()
+
+            sel_btn = QPushButton("Chọn hết")
+            sel_btn.setFixedHeight(22)
+            sel_btn.setStyleSheet("padding: 1px 9px; font-size: 10px; border-radius: 7px;")
+            sel_btn.clicked.connect(lambda _c, clist=champs: self._toggle_group(clist))
+            shdr.addWidget(sel_btn)
+            sl.addLayout(shdr)
+
+            grid = QGridLayout()
+            grid.setSpacing(10)
+            grid.setAlignment(Qt.AlignmentFlag.AlignLeft)
+            for idx, info in enumerate(champs):
+                card = ChampionCard(info, self.db, self.sound, selected=(info.key in self.selected_champs))
+                card.toggled.connect(self._on_champ_toggled)
+                grid.addWidget(card, idx // cols, idx % cols)
+                self._cards[info.key] = card
+            sl.addLayout(grid)
+            self.grid_host_lay.addWidget(sec)
+
+        self.grid_host_lay.addStretch()
+
+    def _on_champ_toggled(self, ck: str, is_sel: bool) -> None:
+        if is_sel:
+            self.selected_champs.add(ck)
+        else:
+            self.selected_champs.discard(ck)
+        self._sync_selection_to_runner()
+
+    def _toggle_group(self, champs: List[ChampionInfo]) -> None:
+        keys = [c.key for c in champs]
+        all_sel = all(k in self.selected_champs for k in keys)
+        for k in keys:
+            if all_sel:
+                self.selected_champs.discard(k)
+            else:
+                self.selected_champs.add(k)
+            if k in self._cards:
+                self._cards[k].set_selected(not all_sel)
+        self._sync_selection_to_runner()
+
+    def _select_current_trait(self) -> None:
+        if self.trait_cb.currentIndex() <= 0:
+            self.append_log("ℹ️ Hãy chọn 1 Tộc/Hệ ở ô lọc trước khi bấm + Chọn hệ.")
+            return
+        trait = self.trait_cb.currentText()
+        added = 0
+        for ck, info in self.db.champions.items():
+            if trait in info.traits:
+                self.selected_champs.add(ck)
+                if ck in self._cards:
+                    self._cards[ck].set_selected(True)
+                added += 1
+        self._sync_selection_to_runner()
+        self.append_log(f"✅ Đã chọn {added} tướng thuộc hệ [{trait}].")
+
+    def clear_selection(self) -> None:
+        self.selected_champs.clear()
+        self.active_comp = None
+        for card in self._cards.values():
+            card.set_selected(False)
+        self.comp_cb.blockSignals(True)
+        self.comp_cb.setCurrentIndex(0)
+        self.comp_cb.blockSignals(False)
+        self._sync_selection_to_runner()
+
+    def apply_comp(self, comp: MetaComp) -> None:
+        self.active_comp = comp
+        self.selected_champs = {c for c in comp.champs if c in self.db.champions} or set(comp.champs)
+        for ck, card in self._cards.items():
+            card.set_selected(ck in self.selected_champs)
+
+        for idx, t in enumerate(self.all_teams):
+            if t.title == comp.title:
+                self.active_team_idx = idx
+                self.comp_cb.blockSignals(True)
+                self.comp_cb.setCurrentIndex(idx + 1)
+                self.comp_cb.blockSignals(False)
+                break
+
+        self._sync_selection_to_runner()
+        self.append_log(f"🎯 Đã chọn đội hình: {comp.title} ({len(self.selected_champs)} tướng • {comp.play_style} • {comp.avg_place})")
+
+        def _fetch_det() -> None:
+            self.db.fetch_comp_details(comp)
+            self.comp_details_ready_signal.emit(comp)
+
+        threading.Thread(target=_fetch_det, daemon=True).start()
+
+    def _on_comp_details_ready(self, comp: MetaComp) -> None:
+        if self.active_comp is comp:
+            self.runner.refresh_ghost_board()
+            if self.floating_overlay:
+                self.floating_overlay.update_active_comp(comp)
+
+    def _sync_selection_to_runner(self) -> None:
+        sorted_targets = sorted(
+            self.selected_champs,
+            key=lambda k: (self.db.champions[k].cost if k in self.db.champions else 9, k),
+        )
+        self.sel_count_lbl.setText(f"{len(sorted_targets)} tướng")
+        self.runner.set_targets(sorted_targets, self.active_comp)
+        if self.floating_overlay:
+            self.floating_overlay.update_targets(sorted_targets, self.active_comp)
+
+    def _on_comp_combo_changed(self, idx: int) -> None:
+        if idx <= 0 or idx - 1 >= len(self.all_teams):
+            return
+        self.apply_comp(self.all_teams[idx - 1])
+
+    def _import_code(self) -> None:
+        raw = self.search_edit.text().strip() or QGuiApplication.clipboard().text().strip()
+        champs = self.db.decode_team_code(raw)
+        if not champs:
+            self.append_log("❌ Mã không hợp lệ hoặc không tìm thấy tướng nào khớp!")
+            return
+        matched = self.db.match_closest_meta_comp(champs)
+        custom = MetaComp(
+            title=f"Mã Đội Hình ({len(champs)} tướng)",
+            champs=champs,
+            play_style=matched.play_style if matched else "Custom",
+            avg_place=matched.avg_place if matched else "—",
+            items=dict(matched.items) if matched else {},
+            cluster_id=matched.cluster_id if matched else "",
+            cluster_key=matched.cluster_key if matched else "",
+            source="code",
+        )
+        self.search_edit.clear()
+        self.apply_comp(custom)
+
+    def _copy_team_code(self) -> None:
+        if not self.selected_champs:
+            self.append_log("⚠️ Chưa chọn tướng để xuất mã Team Planner.")
+            return
+        code = self.db.encode_team_code(list(self.selected_champs))
+        QGuiApplication.clipboard().setText(code)
+        self.append_log(f"📋 Đã copy mã Team Planner: {code}")
+
+    def _sync_game_cfg(self) -> None:
+        res = self.runner.riot.read_game_resolution()
+        if res:
+            self.res_cb.setCurrentText(res)
+            self.append_log(f"🎮 Đã đồng bộ cấu hình game: {res}")
+        else:
+            win = self.runner.roi.find_tft_window()
+            self.append_log(f"🎯 Đã căn độ phân giải theo cửa sổ TFT: {win['width']}x{win['height']}")
+
+    # ---- Sidebar Callbacks ----
+    def _on_auto_accept_toggle(self, checked: bool) -> None:
+        self.cfg.auto_accept = checked
+        self.cfg.save()
+
+    def _on_auto_match_toggle(self, checked: bool) -> None:
+        self.cfg.auto_match_toggle = checked
+        self.cfg.save()
+
+    def _on_season_changed(self, s: str) -> None:
+        self.cfg.season = s
+        self.db.season = s
+        self.cfg.save()
+        self.setWindowTitle(tr(self.cfg.language, "app_title", season=s))
+        self.initialize_data_async()
+
+    def _on_res_changed(self, r: str) -> None:
+        self.cfg.resolution = r
+        self.cfg.save()
+
+    def _on_eco_changed(self, val: int) -> None:
+        self.cfg.eco_threshold = val
+        self.cfg.save()
+        self.runner._emit_status()
+
+    def _on_roll_delay_changed(self, val: int) -> None:
+        self.cfg.roll_delay_ms = val
+        self.roll_spd_val.setText(f"{val / 1000:.2f} s")
+        self.cfg.save()
+
+    def _on_auto_roll_chk(self, checked: bool) -> None:
+        if self.runner.auto_roll != checked:
+            self.runner.toggle_roll()
+
+    def _on_overlay_chk(self, checked: bool) -> None:
+        self.cfg.show_overlay_on_start = checked
+        self.cfg.save()
+        if self.floating_overlay:
+            self.floating_overlay.setVisible(checked)
+
+    def _on_auto_roi_chk(self, checked: bool) -> None:
+        self.cfg.auto_roi_standalone = checked
+        self.cfg.save()
+        self.append_log(
+            "🎯 Đã bật Tự nhận Shop & Vàng (không cần kẻ F7/F8)."
+            if checked
+            else "✂️ Đã chuyển sang chế độ vùng kẻ tay (F7/F8)."
+        )
+
+    def _switch_lang(self) -> None:
+        self.cfg.language = "en" if self.cfg.language == "vi" else "vi"
+        self.cfg.save()
+        QMessageBox.information(self, "Language", "Đã đổi ngôn ngữ! Khởi động lại Tool để áp dụng.")
+
+    # ---- Dialog Openers ----
+    def open_comp_picker(self) -> None:
+        def _sync_cb() -> List[MetaComp]:
+            self.db.load_or_sync(force_online=True)
+            self._on_sync_done(True, f"MetaTFT Mùa {self.cfg.season}: {len(self.db.comps)} đội hình.")
+            return self.all_teams
+
+        dlg = MetaCompPickerDialog(self.db, self.all_teams, self.active_comp, on_sync=_sync_cb, parent=self)
+        dlg.comp_selected.connect(self.apply_comp)
+        dlg.exec()
+
+    def open_artifact_advisor(self) -> None:
+        title = self.active_comp.title if self.active_comp else "Đội hình đang chọn"
+        recs = self.runner.artifact_advisor.recommend(list(self.selected_champs))
+        ArtifactAdvisorDialog(title, recs, parent=self).exec()
+
+    def open_board_panel(self) -> None:
+        if self.board_dialog is None:
+            self.board_dialog = TacticalBoardDialog(
+                on_scan=self.runner.scan_board_now,
+                on_mirror=self.runner.trigger_mirror_board,
+                initial_nudge=(self.cfg.board_nudge_x, self.cfg.board_nudge_y),
+                parent=None,
+            )
+            self.board_dialog.nudge_changed.connect(self._on_board_nudge)
+            self.board_dialog.grid_overlay_toggled.connect(self._on_grid_overlay_toggle)
+        self.board_dialog.show()
+        self.board_dialog.raise_()
+        self.runner.refresh_ghost_board()
+
+    def _on_board_nudge(self, dx: int, dy: int) -> None:
+        self.cfg.board_nudge_x = dx
+        self.cfg.board_nudge_y = dy
+        self.cfg.save()
+        self.runner.roi.set_nudge(dx, dy)
+        if self.hud_manager:
+            self.hud_manager.refresh_board_grid()
+
+    def _on_grid_overlay_toggle(self, visible: bool) -> None:
+        if self.hud_manager:
+            self.hud_manager.set_board_grid_visible(visible)
+        if visible:
+            self.runner.refresh_ghost_board()
+
+    def open_settings(self) -> None:
+        if self.runner.auto_running:
+            self.append_log("⚠️ TẮT AUTO trước khi mở Cài Đặt!")
+            return
+        dlg = SettingsDialog(self.cfg, on_roi_action=self._start_roi_capture, parent=self)
+        if dlg.exec():
+            self.sound.enabled = self.cfg.sound_enabled
+            self.runner.register_hotkeys()
+            self.btn_auto.setText(f"  BẮT ĐẦU AUTO  [{self.cfg.hotkey_auto.upper()}]")
+            self.btn_xa.setText(f"  XẢ VÀNG  [{self.cfg.hotkey_xa.upper()}]")
+
+    def open_quick_settings(self) -> None:
+        dlg = QuickSettingsDialog(
+            self.cfg,
+            on_roll_delay_changed=lambda v: self.roll_slider.setValue(v),
+            on_open_full_settings=self.open_settings,
+            parent=None,
+        )
+        dlg.exec()
+        self.runner.register_hotkeys()
+
+    def open_guide(self) -> None:
+        GuideDialog(self.cfg, parent=self).exec()
+
+    # ---- ROI Selector ----
+    def _start_roi_capture(self, mode: str) -> None:
+        hints = {
+            "roi_shop": "✂️ Kéo chuột bao trọn 5 ô tướng trong Cửa Hàng (F7)",
+            "roi_gold": "✂️ Kéo chuột sát quanh ô Số Vàng (F8)",
+            "roi_board": "✂️ Kéo từ TÂM ô góc TRÁI TRÊN tới TÂM ô góc PHẢI DƯỚI của Sa Bàn (F11)",
+            "capture_tpl": "📸 Kéo chuột cắt ảnh khuôn mặt tướng để lưu mẫu nhận diện (F6)",
+        }
+        self._roi_overlay = ROISelectorOverlay(mode, hints.get(mode, "Kéo chọn vùng"))
+        self._roi_overlay.region_selected.connect(self._on_roi_captured)
+        self._roi_overlay.show()
+
+    def _on_roi_captured(self, mode: str, rect: List[int]) -> None:
+        if mode == "roi_shop":
+            self.cfg.vung_cua_hang = rect
+            self.cfg.auto_roi_standalone = False
+            self.row_auto_roi.switch.setChecked(False)
+            self.cfg.save()
+            self.append_log(f"✅ Đã lưu vùng Cửa Hàng kẻ tay (F7): {rect}")
+        elif mode == "roi_gold":
+            self.cfg.vung_vang = rect
+            self.cfg.auto_roi_standalone = False
+            self.row_auto_roi.switch.setChecked(False)
+            self.cfg.save()
+            self.append_log(f"✅ Đã lưu vùng Số Vàng kẻ tay (F8): {rect}")
+        elif mode == "roi_board":
+            self.cfg.start_x = rect[0]
+            self.cfg.start_y = rect[1]
+            self.cfg.hex_w = max(40, int(rect[2] / 6.0))
+            self.cfg.hex_h = max(40, int(rect[3] / 3.0))
+            self.cfg.auto_roi_standalone = False
+            self.row_auto_roi.switch.setChecked(False)
+            self.cfg.save()
+            self.append_log(f"✅ Đã lưu tọa độ Sa Bàn tay (F11): X={self.cfg.start_x}, Y={self.cfg.start_y}")
+        elif mode == "capture_tpl":
+            n_c, _ = self.runner.reload_vision_templates()
+            self.append_log(f"✅ Đã lưu ảnh mẫu tướng mới (tổng {n_c} mẫu trong RAM).")
+
+    # ---- Runtime Signal Slots ----
+    def _on_status_update(self, st: dict) -> None:
+        g_str = str(st["gold"]) if st["gold"] is not None else "--"
+        if st.get("lmb_held"):
+            self.status_lbl.setText(f"✋ NHƯỜNG CHUỘT • VÀNG {g_str}")
+        elif st.get("xa"):
+            self.status_lbl.setText(f"🔥 XẢ VÀNG  •  VÀNG {g_str}  •  LV {st['level']}")
+        elif st.get("auto"):
+            self.status_lbl.setText(f"🟢 AUTO BẬT  •  VÀNG {g_str}  •  ECO {st['eco']}")
+        else:
+            self.status_lbl.setText(f"VÀNG {g_str}  •  ECO {st['eco']}")
+
+        if st.get("auto"):
+            self.btn_auto.setObjectName("danger_btn")
+            self.btn_auto.setText(f"  DỪNG AUTO  [{self.cfg.hotkey_auto.upper()}]")
+            self.btn_auto.setIcon(make_svg_icon("stop", "#FFFFFF", 14))
+        else:
+            self.btn_auto.setObjectName("primary_btn")
+            self.btn_auto.setText(f"  BẮT ĐẦU AUTO  [{self.cfg.hotkey_auto.upper()}]")
+            self.btn_auto.setIcon(make_svg_icon("play", "#061222", 15))
+        self.btn_auto.style().unpolish(self.btn_auto)
+        self.btn_auto.style().polish(self.btn_auto)
+
+        if st.get("xa"):
+            self.btn_xa.setObjectName("amber_btn")
+            self.btn_xa.setStyleSheet("")
+            self.btn_xa.setText(f"  DỪNG XẢ  [{self.cfg.hotkey_xa.upper()}]")
+        else:
+            self.btn_xa.setObjectName("")
+            self.btn_xa.setStyleSheet(
+                "QPushButton { background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.16);"
+                " border-top: 1px solid rgba(255,255,255,0.28); border-radius: 13px; color: #F8FAFC; font-weight: 800; font-size: 12px; }"
+                "QPushButton:hover { background: rgba(56,189,248,0.20); border-color: rgba(56,189,248,0.65); }"
+            )
+            self.btn_xa.setText(f"  XẢ VÀNG  [{self.cfg.hotkey_xa.upper()}]")
+
+        self.row_auto_roll.switch.setChecked(bool(st.get("roll", False)))
+        if self.floating_overlay:
+            self.floating_overlay.update_status(st)
+
+    def _on_riot_status(self, info: dict) -> None:
+        self.riot_id_lbl.setText(f"👤 {info.get('riot_id', 'Chưa mở')}")
+        self.riot_phase_lbl.setText(info.get("status_text", ""))
+
+    def _on_pool_hud_update(self, summary: dict) -> None:
+        for ck, card in self._cards.items():
+            pinfo = self.runner.live_pool.get_pool_info(ck)
+            card.set_pool_remaining(pinfo["remaining"], pinfo["own_copies"])
+        if self.floating_overlay:
+            self.floating_overlay.update_pool_summary(summary)
+
+    def _on_board_scanned(self, hexes: list) -> None:
+        if self.board_dialog:
+            self.board_dialog.canvas.set_occupied(hexes)
+
+    def _on_ghost_board_update(self, ghost_map: dict) -> None:
+        if self.board_dialog:
+            self.board_dialog.canvas.set_ghost_map(ghost_map)
+        if self.hud_manager:
+            self.hud_manager.set_ghost_board(ghost_map)
+
+    def _on_hotkey_ui_action(self, action: str) -> None:
+        if action == "toggle_overlay":
+            if self.floating_overlay:
+                vis = not self.floating_overlay.isVisible()
+                self.floating_overlay.setVisible(vis)
+                self.row_overlay.switch.setChecked(vis)
+        elif action in ("roi_shop", "roi_gold", "roi_board", "capture_tpl"):
+            self._start_roi_capture(action)
+        elif action in ("prev_team", "next_team") and self.all_teams:
+            step = -1 if action == "prev_team" else 1
+            self.active_team_idx = (self.active_team_idx + step) % len(self.all_teams)
+            self.apply_comp(self.all_teams[self.active_team_idx])
+
+    def append_log(self, msg: str) -> None:
+        ts = time.strftime("%H:%M:%S")
+        self.last_log_lbl.setText(f"[{ts}] {msg}")
+        self.log_console.append(f"<span style='color:#64748B;'>[{ts}]</span> {msg}")
+
+    def closeEvent(self, ev) -> None:
+        self.runner.stop()
+        if self.board_dialog:
+            self.board_dialog.close()
+        if self.floating_overlay:
+            self.floating_overlay.close()
+        if self.hud_manager:
+            self.hud_manager.close_all()
+        super().closeEvent(ev)
