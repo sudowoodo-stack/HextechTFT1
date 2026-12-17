@@ -273,30 +273,50 @@ class TFTLivePoolTracker:
             newly_dead = False
             zero_puuid = "00000000-0000-0000-0000-000000000000"
 
-            # Two-pass local-player detection: explicit isLocalPlayer/isInteractable first,
-            # falling back to PUUID / riotId only when explicit flags are absent.
-            explicit_me_indices = {
-                idx
-                for idx, p in enumerate(participants)
-                if bool(p.get("isLocalPlayer")) or bool(p.get("isInteractable"))
-            }
-            fallback_me_indices: Set[int] = set()
-            if not explicit_me_indices:
-                nonzero_puuid_indices: List[int] = []
+            # Robust local-player detection:
+            # Note: UE 5.7 TFTEoGStats.json sets isInteractable=True on BOTH local player AND surrendered/AFK players (hp=-99)!
+            # Therefore prioritize isLocalPlayer / local_puuid / local_riot_id match FIRST, and disambiguate isInteractable!
+            local_base = (self.local_riot_id.split("#", 1)[0].strip().lower() if self.local_riot_id else "")
+            me_indices: Set[int] = set()
+            for idx, p in enumerate(participants):
+                if bool(p.get("isLocalPlayer")):
+                    me_indices.add(idx)
+                    break
+            if not me_indices and (self.local_puuid or local_base):
                 for idx, p in enumerate(participants):
-                    name_i = str(p.get("riotIdGameName") or p.get("summonerName") or p.get("name") or "Player")
-                    tag_i = str(p.get("riotIdTagLine") or p.get("riotIdTagline") or "")
+                    name_i = str(p.get("riotIdGameName") or p.get("summonerName") or p.get("name") or "").strip()
+                    tag_i = str(p.get("riotIdTagLine") or p.get("riotIdTagline") or "").strip()
                     full_i = f"{name_i}#{tag_i}" if tag_i else name_i
                     puuid_i = str(p.get("PUUID") or p.get("puuid") or "")
-                    if puuid_i and puuid_i != zero_puuid:
-                        nonzero_puuid_indices.append(idx)
-                        if self.local_puuid and puuid_i == self.local_puuid:
-                            fallback_me_indices.add(idx)
-                    if self.local_riot_id and full_i.lower() == self.local_riot_id.lower():
-                        fallback_me_indices.add(idx)
-                if not fallback_me_indices and len(nonzero_puuid_indices) == 1:
-                    fallback_me_indices.add(nonzero_puuid_indices[0])
-            me_indices = explicit_me_indices or fallback_me_indices
+                    if self.local_puuid and puuid_i and puuid_i != zero_puuid and puuid_i == self.local_puuid:
+                        me_indices.add(idx)
+                        break
+                    if local_base and (
+                        full_i.lower() == self.local_riot_id.lower()
+                        or name_i.lower() == local_base
+                    ):
+                        me_indices.add(idx)
+                        break
+            if not me_indices:
+                inter_indices = [idx for idx, p in enumerate(participants) if bool(p.get("isInteractable"))]
+                if len(inter_indices) == 1:
+                    me_indices.add(inter_indices[0])
+                elif len(inter_indices) > 1:
+                    # Prefer non-surrendered player (hp > -90) with best standing
+                    inter_indices.sort(
+                        key=lambda i: (
+                            0 if int(participants[i].get("health") or 0) > -90 else 1,
+                            int(participants[i].get("ffaStanding") or 99),
+                        )
+                    )
+                    me_indices.add(inter_indices[0])
+            if not me_indices:
+                nonzero_puuid_indices = [
+                    idx for idx, p in enumerate(participants)
+                    if str(p.get("PUUID") or p.get("puuid") or "") not in ("", zero_puuid)
+                ]
+                if len(nonzero_puuid_indices) == 1:
+                    me_indices.add(nonzero_puuid_indices[0])
 
             for idx, p in enumerate(participants):
                 name = str(p.get("riotIdGameName") or p.get("summonerName") or p.get("name") or "Player")

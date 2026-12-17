@@ -1461,18 +1461,9 @@ class AugmentModalScanner:
         rim_score = min(1.0, (sum(card_rim_scores) / 3.0) / 0.55)
         geom_conf = round(max(0.0, min(0.99, 0.45 * dark_score + 0.30 * sym_score + 0.25 * rim_score)), 3)
 
-        # Strict pass: 3/3 dark smooth cards + symmetric layout
-        if dark_ok_count == 3 and smooth_ok_count >= 2 and spacing_valid:
-            # If straight-edge border lock was weak (e.g. ornate curved Set 19 Prismatic rims),
-            # keep nominal coordinates when all 3 interiors are pitch dark (<60) or log confirmed.
-            if strong_border_count == 0:
-                if log_modal_open or all(v < 60.0 for v in card_v_meds):
-                    return True, nom_clean, max(0.55, geom_conf)
-                return False, nom_clean, geom_conf
-            return True, refined_cards, geom_conf
-
-        # Strict pass on nominal coordinates (handles ornate curved Set 19 Prismatic/Gold speaker borders
-        # where straight-line edge refinement shifts off-center onto the glowing speaker dome!)
+        # Fast-path lock on exact nominal UE 5.7 coordinates when all 3 card interiors are pitch dark (<60).
+        # Prevents ornate curved Set 19 Prismatic speaker borders or bright Loot Orbs near the top edge
+        # (e.g. live Stage 4-2) from pulling straight-line edge refinement off-center!
         nom_v_meds: List[float] = []
         nom_dark_ok = 0
         nom_smooth_ok = 0
@@ -1485,7 +1476,15 @@ class AugmentModalScanner:
             if ms < 42.0 or (im < 60.0 and mm < 65.0 and ms < 85.0):
                 nom_smooth_ok += 1
         if nom_dark_ok == 3 and nom_smooth_ok == 3 and all(v < 60.0 for v in nom_v_meds):
-            return True, nom_clean, max(0.72, geom_conf)
+            return True, nom_clean, max(0.88, round(1.0 - (sum(nom_v_meds) / 3.0) / 160.0, 3))
+
+        # Strict pass: 3/3 dark smooth cards + symmetric layout (handles drifted/shifted modal layouts)
+        if dark_ok_count == 3 and smooth_ok_count >= 2 and spacing_valid:
+            if strong_border_count == 0:
+                if log_modal_open or all(v < 60.0 for v in card_v_meds):
+                    return True, nom_clean, max(0.55, geom_conf)
+                return False, nom_clean, geom_conf
+            return True, refined_cards, geom_conf
 
         # Clean fallback to nominal coordinates when log telemetry confirms modal is open
         if log_modal_open:
@@ -1498,12 +1497,32 @@ class AugmentModalScanner:
         card_bgr: np.ndarray,
         icon_bgr: Optional[np.ndarray] = None,
     ) -> Tuple[str, float]:
-        """Classify Augment tier ('Silver' | 'Gold' | 'Prismatic') from outer perimeter metallic rim + optional icon halo."""
+        """Classify Augment tier ('Silver' | 'Gold' | 'Prismatic').
+        In Set 19 UE 5.7, all cards share purple speaker rims while the center icon color encodes exact rarity:
+        Gold = amber-gold icon, Prismatic = luminous white+violet icon, Silver = cool silver-white icon.
+        Falls back to outer metallic rim when icon_bgr is absent or blank.
+        """
         if card_bgr is None or card_bgr.size == 0:
             return "Silver", 0.0
         ch, cw = card_bgr.shape[:2]
         if ch < 16 or cw < 16:
             return "Silver", 0.0
+
+        # Primary Set 19 icon-color classifier (empirically 100x separation margin on live 2-1/3-2/4-2 captures!)
+        if icon_bgr is not None and icon_bgr.size > 0:
+            ih, iw = icon_bgr.shape[:2]
+            if ih >= 16 and iw >= 16:
+                ihsv = cv2.cvtColor(icon_bgr, cv2.COLOR_BGR2HSV)
+                ih_ch, is_ch, iv_ch = ihsv[:, :, 0], ihsv[:, :, 1], ihsv[:, :, 2]
+                icon_gold = float(((ih_ch >= 12) & (ih_ch <= 36) & (is_ch >= 100) & (iv_ch >= 120)).mean())
+                icon_violet = float(((ih_ch >= 115) & (ih_ch <= 165) & (is_ch >= 45) & (iv_ch >= 125)).mean())
+                icon_white = float(((is_ch <= 55) & (iv_ch >= 165)).mean())
+                if icon_gold >= 0.08 and icon_gold > icon_violet * 2.0:
+                    return "Gold", round(min(0.99, 0.72 + icon_gold * 1.4), 3)
+                if icon_violet >= 0.045 and icon_white >= 0.04 and icon_gold < 0.04:
+                    return "Prismatic", round(min(0.99, 0.72 + (icon_violet + icon_white) * 1.2), 3)
+                if icon_white >= 0.05 and icon_violet < 0.04 and icon_gold < 0.03:
+                    return "Silver", round(min(0.96, 0.68 + icon_white * 1.4), 3)
 
         hsv = cv2.cvtColor(card_bgr, cv2.COLOR_BGR2HSV)
         yt = max(2, int(round(ch * 0.07)))

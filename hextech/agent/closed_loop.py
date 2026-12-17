@@ -356,6 +356,16 @@ class ClosedLoopExecutor:
                 if action.action_type == ActionType.EQUIP_ITEM
                 else max(int(action.params.get("slot_a", -1)), int(action.params.get("slot_b", -1)))
             )
+            # When multiple identical components sit on item_bench (e.g. Sword Overflow 4x BF Swords),
+            # dragging a lower slot causes an identical icon to slide left into chk_slot!
+            # Watching the rightmost occupied slot guarantees a real visual disappearance when ANY item leaves.
+            occ_item_slots = [
+                int(it.get("slot", i))
+                for i, it in enumerate(state_dict.get("item_bench") or [])
+                if 0 <= int(it.get("slot", i)) < len(i_slots)
+            ]
+            if occ_item_slots:
+                chk_slot = max(chk_slot, max(occ_item_slots))
             if 0 <= chk_slot < len(i_slots):
                 item_verify_rect = list(i_slots[chk_slot])
                 pre_item_slot_img = self._grab_rect(item_verify_rect)

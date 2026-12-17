@@ -139,8 +139,8 @@ def _normalize_ocr_text(raw: str, map_six_to_o: bool = False) -> str:
     if not raw:
         return ""
     s = str(raw).strip()
-    # Recover CJK/OCR Roman numeral confusions commonly emitted by PaddleOCR / RapidOCR
-    s = s.replace("川", " iii ").replace("山", " ii ")
+    # Recover CJK/OCR Roman numeral & '+' confusions commonly emitted by ddddocr / PaddleOCR
+    s = s.replace("川", " iii ").replace("山", " ii ").replace("十", "+")
     s = strip_accents(s).lower()
     if map_six_to_o:
         s = s.replace("6", "o")
