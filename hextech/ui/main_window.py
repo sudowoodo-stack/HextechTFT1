@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 from ..config import BotConfig, tr
 from ..data.game_constants import ITEM_VI_NAMES, normalize_item_key, strip_accents
 from ..data.metatft_sync import ChampionInfo, MetaComp, MetaTFTDatabase
+from ..data.riot_client import is_current_process_admin, relaunch_as_admin
 from ..engine.bot_runner import BotRunner
 from ..sound import SoundManager
 from ..theme import COST_COLORS, LIQUID_GLASS_QSS, make_svg_icon
@@ -373,7 +374,9 @@ class HextechMainWindow(QMainWindow):
         ed_tag.setStyleSheet("font-size: 10px; font-weight: 800; color: #38BDF8; letter-spacing: 0.8px;")
         ed_main = QLabel(f"MÙA {self.cfg.season}  •  ĐẦY ĐỦ TÍNH NĂNG")
         ed_main.setStyleSheet("font-size: 15px; font-weight: 900; color: #F8FAFC;")
-        ed_sub = QLabel("Tự nhận Auto-ROI • Bể 8 nhà Live • Qwen3 AI")
+        ocr_tag = "ddddocr VI/EN ✓" if self.runner.ocr.has_ddddocr else "Template OCR"
+        adm_tag = " • Admin" if is_current_process_admin() else ""
+        ed_sub = QLabel(f"Auto-ROI UE5 • {ocr_tag}{adm_tag}")
         ed_sub.setStyleSheet("font-size: 10px; color: #64748B;")
         el.addWidget(ed_tag)
         el.addWidget(ed_main)
@@ -400,6 +403,17 @@ class HextechMainWindow(QMainWindow):
         self.row_auto_match = ToggleRow(tr(self.cfg.language, "auto_match"), self.cfg.auto_match_toggle)
         self.row_auto_match.switch.toggled.connect(self._on_auto_match_toggle)
         rl.addWidget(self.row_auto_match)
+
+        # UIPI Admin elevation warning button (hidden unless TFT runs elevated while tool is non-admin)
+        self.btn_elevate_admin = QPushButton("⚠️ TFT chạy Admin — Bấm mở quyền Admin")
+        self.btn_elevate_admin.setVisible(False)
+        self.btn_elevate_admin.setStyleSheet(
+            "QPushButton { background: rgba(245,158,11,0.22); color: #FDE68A; border: 1px solid rgba(245,158,11,0.65);"
+            " border-radius: 9px; font-size: 10px; font-weight: 800; padding: 4px 8px; }"
+            "QPushButton:hover { background: rgba(245,158,11,0.38); color: #FFFFFF; }"
+        )
+        self.btn_elevate_admin.clicked.connect(self._relaunch_admin)
+        rl.addWidget(self.btn_elevate_admin)
         lay.addWidget(riot_card)
 
         # Pill 3: Gold / ECO Status Pill
@@ -719,6 +733,7 @@ class HextechMainWindow(QMainWindow):
         self.runner.pool_hud_signal.connect(self._on_pool_hud_update)
         self.runner.board_scan_signal.connect(self._on_board_scanned)
         self.runner.ghost_board_signal.connect(self._on_ghost_board_update)
+        self.runner.teamplanner_changed_signal.connect(self._on_teamplanner_saved)
         self.runner.hotkey_action_signal.connect(self._on_hotkey_ui_action)
         self.icons_ready_signal.connect(self._on_icons_downloaded)
         self.sync_done_signal.connect(self._on_sync_done)
@@ -984,13 +999,33 @@ class HextechMainWindow(QMainWindow):
         self.append_log(f"📋 Đã copy mã Team Planner: {code}")
 
     def _sync_game_cfg(self) -> None:
-        res = self.runner.riot.read_game_resolution()
+        info = self.runner.riot.read_game_display_settings()
+        res = info.get("resolution")
         if res:
+            if self.res_cb.findText(res) < 0:
+                self.res_cb.addItem(res)
             self.res_cb.setCurrentText(res)
-            self.append_log(f"🎮 Đã đồng bộ cấu hình game: {res}")
+            mode_lbl = info.get("mode_label", "")
+            self.append_log(f"🎮 Đã đồng bộ cấu hình {info.get('source', 'game')}: {res} • {mode_lbl}")
+            if not info.get("overlay_compatible", True):
+                self.append_log("⚠️ Game đang để Exclusive Fullscreen — hãy đổi sang Không Viền (Borderless) hoặc Cửa sổ để hiện Overlay!")
         else:
             win = self.runner.roi.find_tft_window()
-            self.append_log(f"🎯 Đã căn độ phân giải theo cửa sổ TFT: {win['width']}x{win['height']}")
+            rstr = f"{win['width']}x{win['height']}"
+            if self.res_cb.findText(rstr) < 0:
+                self.res_cb.addItem(rstr)
+            self.res_cb.setCurrentText(rstr)
+            self.append_log(f"🎯 Đã căn độ phân giải theo cửa sổ TFT: {rstr}")
+
+    def _relaunch_admin(self) -> None:
+        if relaunch_as_admin():
+            self.close()
+        else:
+            self.append_log("⚠️ Không thể khởi chạy lại quyền Administrator (người dùng đã hủy UAC).")
+
+    def _on_teamplanner_saved(self) -> None:
+        self.append_log("✨ Phát hiện bạn vừa lưu CHUẨN BỊ ĐỘI HÌNH trong TFT Standalone — đang tự đồng bộ...")
+        self._on_sync_done(True, f"Đã cập nhật đội hình trong game (Mùa {self.cfg.season}).")
 
     # ---- Sidebar Callbacks ----
     def _on_auto_accept_toggle(self, checked: bool) -> None:
@@ -1195,6 +1230,10 @@ class HextechMainWindow(QMainWindow):
     def _on_riot_status(self, info: dict) -> None:
         self.riot_id_lbl.setText(f"👤 {info.get('riot_id', 'Chưa mở')}")
         self.riot_phase_lbl.setText(info.get("status_text", ""))
+        mismatch = bool(info.get("uipi_mismatch", False))
+        self.btn_elevate_admin.setVisible(mismatch)
+        if mismatch and info.get("uipi_msg"):
+            self.btn_elevate_admin.setToolTip(info["uipi_msg"])
 
     def _on_pool_hud_update(self, summary: dict) -> None:
         for ck, card in self._cards.items():

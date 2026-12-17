@@ -1,9 +1,8 @@
-"""TFT Standalone (UE 5.7) Hor+ DPI-aware Window Tracker & Auto-ROI Geometry Engine."""
+"""TFT Standalone (UE 5.7) Bottom-Center HUD + Hor+ 3D Arena DPI-aware Window Tracker & Auto-ROI Engine."""
 
 from __future__ import annotations
 
 import ctypes
-from ctypes import wintypes
 from typing import Any, Dict, List, Optional, Tuple
 
 import psutil
@@ -15,7 +14,7 @@ TFT_PROCESS_NAMES = {
     "tftclient.exe",
     "league of legends.exe",
 }
-TFT_TITLE_HINTS = ("teamfight tactics", "đấu trường chân lý", "league of legends (tm) client")
+TFT_TITLE_HINTS = ("teamfight tactics", "đấu trường chân lý", "league of legends (tm) client", "tft")
 
 
 def _get_primary_screen_size() -> Tuple[int, int]:
@@ -27,7 +26,12 @@ def _get_primary_screen_size() -> Tuple[int, int]:
 
 
 class TFTAutoROI:
-    """Tracks TFT Standalone / LoL game window and computes all HUD & Board ROIs via Hor+ scaling."""
+    """Tracks TFT Standalone / LoL game window and computes all HUD & Board ROIs.
+
+    Uses UE5 ScaleToFit Bottom-Center scaling `hud_scale = min(w/1920, h/1080)` for bottom HUD
+    (Shop 5 cards, Gold, Level/XP, Streak) so 16:10 (1440x900), 16:9 (1920x1080/2560x1440), and
+    21:9 (3440x1440) all align pixel-accurately, and Hor+ `board_scale = h/1080` for the 3D arena.
+    """
 
     def __init__(self, nudge_x: int = 0, nudge_y: int = 0) -> None:
         self.nudge_x = int(nudge_x)
@@ -47,15 +51,18 @@ class TFTAutoROI:
             if not win32gui.IsWindowVisible(hwnd):
                 return True
             try:
-                title = win32gui.GetWindowText(hwnd) or ""
+                title = (win32gui.GetWindowText(hwnd) or "").strip()
                 _, pid = win32process.GetWindowThreadProcessId(hwnd)
                 proc_name = ""
                 try:
                     proc_name = (psutil.Process(pid).name() or "").lower()
                 except Exception:
                     pass
-                is_match = (proc_name in TFT_PROCESS_NAMES) or any(h in title.lower() for h in TFT_TITLE_HINTS)
-                if not is_match:
+                is_proc = proc_name in TFT_PROCESS_NAMES
+                is_title = title.lower() in ("tft", "teamfight tactics", "đấu trường chân lý") or any(
+                    h in title.lower() for h in ("teamfight tactics", "đấu trường chân lý", "league of legends (tm) client")
+                )
+                if not (is_proc or is_title):
                     return True
                 cl_rect = win32gui.GetClientRect(hwnd)
                 w = cl_rect[2] - cl_rect[0]
@@ -113,8 +120,8 @@ class TFTAutoROI:
                 return False
             if self.last_window.get("found") and fg == self.last_window.get("hwnd"):
                 return True
-            title = (win32gui.GetWindowText(fg) or "").lower()
-            if any(h in title for h in TFT_TITLE_HINTS):
+            title = (win32gui.GetWindowText(fg) or "").strip().lower()
+            if title == "tft" or any(h in title for h in ("teamfight tactics", "đấu trường chân lý", "league of legends (tm) client")):
                 return True
             _, pid = win32process.GetWindowThreadProcessId(fg)
             pname = (psutil.Process(pid).name() or "").lower()
@@ -123,20 +130,40 @@ class TFTAutoROI:
             return False
 
     def compute_rois(self, left: int, top: int, width: int, height: int) -> Dict[str, Any]:
-        """Compute all Hor+ scaled regions from client (left, top, width, height) (1920x1080 ref)."""
-        s = height / 1080.0
+        """Compute all Bottom-Center HUD & Hor+ 3D Arena ROIs (1920x1080 ref)."""
+        board_scale = height / 1080.0
+        hud_scale = min(width / 1920.0, height / 1080.0)
         cx = left + width / 2.0
+        bottom = top + height
 
-        def hor_rect(dx_from_center: float, y_ref: float, w_ref: float, h_ref: float) -> List[int]:
+        def bottom_hud_rect(dx_from_center: float, y_ref_1080: float, w_ref: float, h_ref: float) -> List[int]:
+            """Anchor bottom HUD controls relative to bottom-center using UE5 ScaleToFit hud_scale."""
+            dist_from_bottom = (1080.0 - y_ref_1080) * hud_scale
             return [
-                int(round(cx + dx_from_center * s)),
-                int(round(top + y_ref * s)),
-                max(1, int(round(w_ref * s))),
-                max(1, int(round(h_ref * s))),
+                int(round(cx + dx_from_center * hud_scale)),
+                int(round(bottom - dist_from_bottom)),
+                max(1, int(round(w_ref * hud_scale))),
+                max(1, int(round(h_ref * hud_scale))),
             ]
 
-        # 5-card Shop Area (1920x1080 ref: x=474..1486, y=924..1072 -> centered around cx=960)
-        shop_rect = hor_rect(-484, 924, 1008, 148)
+        def top_hud_rect(dx_from_center: float, y_ref_1080: float, w_ref: float, h_ref: float) -> List[int]:
+            return [
+                int(round(cx + dx_from_center * hud_scale)),
+                int(round(top + y_ref_1080 * hud_scale)),
+                max(1, int(round(w_ref * hud_scale))),
+                max(1, int(round(h_ref * hud_scale))),
+            ]
+
+        def arena_rect(dx_from_center: float, y_ref_1080: float, w_ref: float, h_ref: float) -> List[int]:
+            return [
+                int(round(cx + dx_from_center * board_scale)),
+                int(round(top + y_ref_1080 * board_scale)),
+                max(1, int(round(w_ref * board_scale))),
+                max(1, int(round(h_ref * board_scale))),
+            ]
+
+        # 5-card Shop Area (WB_Shop_Cards_Area_PC: 1920x1080 ref x=476..1484, y=924..1072)
+        shop_rect = bottom_hud_rect(-484, 924, 1008, 148)
         slot_w = shop_rect[2] / 5.0
         shop_slots = [
             [
@@ -148,30 +175,30 @@ class TFTAutoROI:
             for i in range(5)
         ]
 
-        # Gold badge (center-bottom above shop: 1920x1080 ref x=874..986, y=876..916)
-        gold_rect = hor_rect(-52, 878, 68, 34)
-        gold_wide_rect = hor_rect(-96, 874, 160, 42)
+        # Gold badge (T_GoldTab above center shop: 1920x1080 ref) + wide coin-anchor band
+        gold_rect = bottom_hud_rect(-52, 878, 68, 34)
+        gold_wide_rect = bottom_hud_rect(-112, 872, 196, 44)
 
-        # Level & XP panel (left of shop: 1920x1080 ref x=270..462, y=882..924)
-        level_rect = hor_rect(-690, 882, 108, 32)
-        xp_rect = hor_rect(-582, 882, 88, 32)
-        streak_rect = hor_rect(42, 878, 62, 34)
+        # Level & XP panel (left of shop) & Streak
+        level_rect = bottom_hud_rect(-690, 882, 108, 32)
+        xp_rect = bottom_hud_rect(-582, 882, 88, 32)
+        streak_rect = bottom_hud_rect(42, 878, 62, 34)
 
-        # Stage header top-center (1920x1080 ref x=760..845, y=8..44)
-        stage_rect = hor_rect(-200, 8, 92, 36)
+        # Stage header top-center
+        stage_rect = top_hud_rect(-200, 8, 92, 36)
 
-        # Board + Bench + Combat unified scan box
-        board_scan_rect = hor_rect(-540, 340, 1080, 480)
-        combat_scan_rect = hor_rect(-540, 355, 1080, 350)
+        # Board + Bench + Combat unified scan boxes (3D Hor+ camera)
+        board_scan_rect = arena_rect(-540, 340, 1080, 480)
+        combat_scan_rect = arena_rect(-540, 355, 1080, 350)
 
-        # 28-hex board coordinates (4 rows x 7 cols, row 0 = front, row 3 = backline)
         board_hexes = self.compute_board_hexes(left, top, width, height)
         bench_slots = self.compute_bench_slots(left, top, width, height)
         item_slots = self.compute_item_slots(left, top, width, height)
         augment_cards = self.compute_augment_cards(left, top, width, height)
 
         return {
-            "scale": s,
+            "scale": board_scale,
+            "hud_scale": hud_scale,
             "cx": cx,
             "shop_rect": shop_rect,
             "shop_slots": shop_slots,
@@ -212,11 +239,9 @@ class TFTAutoROI:
 
         s = height / 1080.0
         cx = left + width / 2.0
-        # Perspective-accurate Hor+ parameters (1920x1080 TFT Standalone UE5 camera)
-        # Row 0 (frontline) is slightly narrower than Row 3 (backline) due to camera pitch
         row_y_ref = [438.0, 514.0, 596.0, 684.0]
         row_dx_step = [115.0, 122.0, 129.5, 137.5]
-        row_x_offset = [-28.0, 32.0, -32.0, 34.0]  # hex stagger per row
+        row_x_offset = [-28.0, 32.0, -32.0, 34.0]
 
         hexes: Dict[Tuple[int, int], Tuple[int, int]] = {}
         for r in range(4):
@@ -241,8 +266,7 @@ class TFTAutoROI:
 
     def compute_item_slots(self, left: int, top: int, width: int, height: int) -> List[List[int]]:
         """Compute 10 item bench rectangles along left edge of TFT window."""
-        s = height / 1080.0
-        # 2 columns x 5 rows or vertical strip along left edge (x=285..345 in 1080p ref)
+        s = min(width / 1920.0, height / 1080.0)
         slots: List[List[int]] = []
         base_x = left + int(round(36.0 * s))
         base_y = top + int(round(272.0 * s))
@@ -251,18 +275,14 @@ class TFTAutoROI:
         for i in range(10):
             col = i % 2
             row = i // 2
-            slots.append([
-                base_x + col * gap,
-                base_y + row * gap,
-                slot_sz,
-                slot_sz,
-            ])
+            slots.append([base_x + col * gap, base_y + row * gap, slot_sz, slot_sz])
         return slots
 
     def compute_augment_cards(self, left: int, top: int, width: int, height: int) -> List[Dict[str, Any]]:
         """Compute 3 Augment choice cards (title rect, click center, reroll button center)."""
-        s = height / 1080.0
+        s = min(width / 1920.0, height / 1080.0)
         cx = left + width / 2.0
+        cy_ref = top + height / 2.0
         card_dx = [-350.0, 0.0, 350.0]
         cards: List[Dict[str, Any]] = []
         for idx, dx in enumerate(card_dx):
@@ -271,7 +291,7 @@ class TFTAutoROI:
             title_h = int(round(44 * s))
             title_rect = [
                 card_cx - title_w // 2,
-                int(round(top + 485 * s)),
+                int(round(cy_ref - 55 * s)),
                 title_w,
                 title_h,
             ]
@@ -280,12 +300,12 @@ class TFTAutoROI:
                 "title_rect": title_rect,
                 "card_rect": [
                     card_cx - int(round(148 * s)),
-                    int(round(top + 250 * s)),
+                    int(round(cy_ref - 290 * s)),
                     int(round(296 * s)),
                     int(round(520 * s)),
                 ],
-                "click_pt": (card_cx, int(round(top + 540 * s))),
-                "reroll_pt": (card_cx, int(round(top + 880 * s))),
+                "click_pt": (card_cx, int(round(cy_ref))),
+                "reroll_pt": (card_cx, int(round(cy_ref + 340 * s))),
             })
         return cards
 

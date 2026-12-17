@@ -371,6 +371,7 @@ class HUDManager:
 
         self.runner.pool_hud_signal.connect(self._on_pool_update)
         self.runner.item_hud_signal.connect(self._on_item_advice)
+        self.runner.augment_hud_signal.connect(self._on_augment_tags)
         self.runner.scout_toast_signal.connect(self._on_scout_report)
 
     def set_pool_hud_enabled(self, enabled: bool) -> None:
@@ -406,6 +407,12 @@ class HUDManager:
     def _on_item_advice(self, advice: List[Dict[str, Any]]) -> None:
         if self.pool_enabled:
             self.item_hud.update_advice(self.runner.roi.last_window, advice)
+
+    def _on_augment_tags(self, tags: list) -> None:
+        if self.pool_enabled and tags:
+            self.augment_overlay.show_tags(self.runner.roi.last_window, tags)
+        else:
+            self.augment_overlay.hide()
 
     def _on_scout_report(self, report: Dict[str, Any]) -> None:
         self.scout_toast.show_report(self.runner.roi.last_window, report)

@@ -8,3 +8,4 @@ keyboard>=0.13.5
 pywin32>=306
 psutil>=5.9.0
 PyYAML>=6.0.1
+ddddocr>=1.5.0

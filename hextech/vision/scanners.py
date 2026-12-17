@@ -1,7 +1,8 @@
-"""High-speed OpenCV scanners: Shop 5-slot portraits, Green/Red HP bars, Items, Orbs, Combat, Accept."""
+"""High-speed Hybrid OpenCV + Cost-Border + Nameplate OCR Scanners for TFT PC Shop, Board, Items & Orbs."""
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -9,36 +10,68 @@ import cv2
 import numpy as np
 
 from ..config import CUSTOM_TEMPLATES_DIR, ICONS_CHAMP_DIR, ICONS_ITEM_DIR
-from ..data.game_constants import BASE_COMPONENTS_VI, ITEM_VI_NAMES, normalize_champ_key, normalize_item_key
+from ..data.game_constants import (
+    BASE_COMPONENTS_VI,
+    ITEM_VI_NAMES,
+    normalize_champ_key,
+    normalize_item_key,
+    strip_accents,
+)
+from .ocr import TFTOcrEngine
 
 
 class ShopTemplateScanner:
-    """Fast grayscale + center-crop OpenCV template matcher for the 5 TFT Shop cards."""
+    """Hybrid 3-Signal TFT PC Shop Card Recognizer:
+      1) HSV Cost-Border Tier Classifier (<0.15ms: 1g Gray / 2g Green / 3g Blue / 4g Purple / 5g Gold)
+      2) Multi-scale Grayscale Face-Core Template Matching (custom F6 full cards + MetaTFT portraits)
+      3) Bottom-Left Nameplate OCR via ddddocr for 94 Set 19 VI/EN champion names (high accuracy across 1440x900/1080p/1440p)
+    """
 
-    def __init__(self) -> None:
-        self._templates: Dict[str, np.ndarray] = {}  # champ_key -> grayscale core template
+    def __init__(self, ocr: Optional[TFTOcrEngine] = None) -> None:
+        self.ocr = ocr
+        self._templates: Dict[str, np.ndarray] = {}      # champ_key -> grayscale core
+        self._custom_keys: set[str] = set()              # user F6-captured exact templates
+        self._champ_costs: Dict[str, int] = {}           # champ_key -> 1..7
+        self._name_index: List[Tuple[str, str, int]] = []  # [(champ_key, norm_name, cost)]
+
+    def set_champion_metadata(self, champions: Dict) -> None:
+        """Register Set 19 champion names (VI + EN) and costs for border filtering & nameplate OCR."""
+        self._champ_costs.clear()
+        self._name_index.clear()
+        seen: set[Tuple[str, str]] = set()
+        for ck, info in champions.items():
+            cost = int(getattr(info, "cost", 1) or 1)
+            self._champ_costs[ck] = cost
+            for raw_name in (getattr(info, "name", ""), getattr(info, "en_name", ""), ck):
+                norm = re.sub(r"[^a-z0-9]", "", strip_accents(str(raw_name)).lower())
+                if norm and (ck, norm) not in seen:
+                    seen.add((ck, norm))
+                    self._name_index.append((ck, norm, cost))
 
     def load_templates(self, dirs: Optional[List[Path]] = None) -> int:
         search_dirs = dirs or [CUSTOM_TEMPLATES_DIR, ICONS_CHAMP_DIR]
+        self._custom_keys.clear()
         loaded = 0
         for d in search_dirs:
             if not d.exists():
                 continue
+            is_custom = (d == CUSTOM_TEMPLATES_DIR)
             for p in d.glob("*.png"):
                 ck = normalize_champ_key(p.stem)
                 if not ck:
                     continue
-                # Custom user-captured templates override CDN icons
-                if ck in self._templates and d == ICONS_CHAMP_DIR:
+                if ck in self._custom_keys and not is_custom:
                     continue
                 img = cv2.imread(str(p), cv2.IMREAD_GRAYSCALE)
                 if img is None or img.size == 0:
                     continue
                 h, w = img.shape[:2]
-                # Center-crop core (removes 5-cost foil border noise)
-                y0, y1 = int(h * 0.14), int(h * 0.82)
-                x0, x1 = int(w * 0.14), int(w * 0.86)
-                core = img[y0:y1, x0:x1]
+                # Tight face-core crop for square CDN icons; wider crop for custom F6 shop captures
+                if is_custom:
+                    core = img[int(h * 0.08) : int(h * 0.88), int(w * 0.08) : int(w * 0.92)]
+                    self._custom_keys.add(ck)
+                else:
+                    core = img[int(h * 0.16) : int(h * 0.78), int(w * 0.16) : int(w * 0.84)]
                 if core.size > 0:
                     self._templates[ck] = core
                     loaded += 1
@@ -56,18 +89,49 @@ class ShopTemplateScanner:
         gray = cv2.cvtColor(slot_bgr, cv2.COLOR_BGR2GRAY)
         return float(gray.std()) < 16.0 and float(gray.mean()) < 48.0
 
+    @staticmethod
+    def classify_slot_cost_border(slot_bgr: np.ndarray) -> Optional[int]:
+        """Classify TFT shop card cost tier (1..5) from its bottom colored nameplate border via HSV (<0.15ms)."""
+        if slot_bgr is None or slot_bgr.size == 0:
+            return None
+        sh, sw = slot_bgr.shape[:2]
+        # Sample the bottom nameplate banner strip (excluding text by focusing on colored pixels)
+        strip = slot_bgr[int(sh * 0.78) : int(sh * 0.98), int(sw * 0.04) : int(sw * 0.96)]
+        if strip.size == 0:
+            return None
+        hsv = cv2.cvtColor(strip, cv2.COLOR_BGR2HSV)
+        sat = hsv[:, :, 1]
+        val = hsv[:, :, 2]
+        colored = (sat >= 75) & (val >= 70)
+        if float(colored.mean()) < 0.12:
+            # Low saturation -> 1-cost slate gray card
+            return 1
+        hues = hsv[:, :, 0][colored]
+        med_h = float(np.median(hues))
+        if 48 <= med_h <= 85:
+            return 2  # Emerald Green (2-cost)
+        if 92 <= med_h <= 122:
+            return 3  # Sky/Cobalt Blue (3-cost)
+        if 125 <= med_h <= 165:
+            return 4  # Violet/Magenta (4-cost)
+        if 14 <= med_h <= 34:
+            return 5  # Hextech Gold (5/7-cost)
+        return None
+
     def scan_shop(
         self,
         shop_bgr: np.ndarray,
         target_keys: Optional[List[str]] = None,
         threshold: float = 0.72,
+        use_nameplate_ocr: bool = True,
     ) -> List[Optional[Tuple[str, float]]]:
-        """Scan 5 shop slots and return list[5] of (champ_key, score) or None."""
+        """Scan 5 TFT PC shop slots using Hybrid Portrait + Cost Border + Nameplate OCR."""
         if shop_bgr is None or shop_bgr.size == 0:
             return [None] * 5
         sh, sw = shop_bgr.shape[:2]
         slot_w = sw / 5.0
-        candidates = target_keys if target_keys else list(self._templates.keys())
+        target_set = set(target_keys) if target_keys else None
+        candidates = list(target_keys) if target_keys else list(self._templates.keys())
         results: List[Optional[Tuple[str, float]]] = []
 
         for i in range(5):
@@ -77,37 +141,83 @@ class ShopTemplateScanner:
             if self.is_slot_empty(slot_bgr):
                 results.append(None)
                 continue
+
+            cost_hint = self.classify_slot_cost_border(slot_bgr)
+
+            # Signal 1: Multi-scale portrait template matching
             slot_gray = cv2.cvtColor(slot_bgr, cv2.COLOR_BGR2GRAY)
-            # Portrait region occupies upper ~74% of card
-            portrait_gray = slot_gray[: int(sh * 0.76), :]
+            portrait_gray = slot_gray[: int(sh * 0.78), :]
             ph, pw = portrait_gray.shape[:2]
-            if ph < 16 or pw < 16:
-                results.append(None)
+            best_k: Optional[str] = None
+            best_s = 0.0
+
+            if ph >= 16 and pw >= 16 and candidates:
+                for ck in candidates:
+                    tmpl = self._templates.get(ck)
+                    if tmpl is None:
+                        continue
+                    th, tw = tmpl.shape[:2]
+                    # Try 2 scales matching how TFT PC crops horizontal card vs square portrait
+                    for frac in (0.72, 0.90):
+                        target_h = max(14, int(ph * frac))
+                        sc = target_h / max(1, th)
+                        rw = max(12, int(round(tw * sc)))
+                        rh = max(12, int(round(th * sc)))
+                        if rh >= ph or rw >= pw:
+                            continue
+                        resized = cv2.resize(tmpl, (rw, rh), interpolation=cv2.INTER_AREA)
+                        res = cv2.matchTemplate(portrait_gray, resized, cv2.TM_CCOEFF_NORMED)
+                        _, max_val, _, _ = cv2.minMaxLoc(res)
+                        val = float(max_val)
+                        # Small boost if detected card cost border matches candidate cost
+                        c_cost = self._champ_costs.get(ck)
+                        if cost_hint is not None and c_cost is not None:
+                            if cost_hint == (5 if c_cost >= 5 else c_cost):
+                                val += 0.04
+                            else:
+                                val -= 0.08
+                        if val > best_s:
+                            best_s = val
+                            best_k = ck
+
+            if best_k and best_s >= threshold:
+                results.append((best_k, min(0.99, round(best_s, 3))))
                 continue
 
-            best_k: Optional[str] = None
-            best_s = threshold
-            # Resize templates once to portrait proportions (~68% of slot height)
-            target_h = max(16, int(ph * 0.72))
-            for ck in candidates:
-                tmpl = self._templates.get(ck)
-                if tmpl is None:
-                    continue
-                th, tw = tmpl.shape[:2]
-                scale = target_h / max(1, th)
-                rw = max(12, int(round(tw * scale)))
-                rh = max(12, int(round(th * scale)))
-                if rh >= ph or rw >= pw:
-                    continue
-                resized = cv2.resize(tmpl, (rw, rh), interpolation=cv2.INTER_AREA)
-                res = cv2.matchTemplate(portrait_gray, resized, cv2.TM_CCOEFF_NORMED)
-                _, max_val, _, _ = cv2.minMaxLoc(res)
-                if max_val > best_s:
-                    best_s = float(max_val)
-                    best_k = ck
+            # Signal 2: Bottom-left Nameplate OCR verification & identification via ddddocr
+            if use_nameplate_ocr and self.ocr is not None and self.ocr.has_ddddocr and self._name_index:
+                ocr_hit = self.ocr.read_shop_card_name(slot_bgr, self._name_index, cost_hint=cost_hint)
+                if ocr_hit is not None:
+                    ock, oscore = ocr_hit
+                    if target_set is None or ock in target_set:
+                        results.append((ock, oscore))
+                        continue
 
-            results.append((best_k, round(best_s, 3)) if best_k else None)
+            results.append(None)
         return results
+
+    @staticmethod
+    def detect_midround_shop_purchase(
+        prev_slots: List[Optional[str]],
+        curr_slots: List[Optional[str]],
+    ) -> List[str]:
+        """Detect instant manual shop purchases (<100ms): 1-2 slots go champ->None while >=2 others remain unchanged."""
+        if len(prev_slots) != 5 or len(curr_slots) != 5:
+            return []
+        unchanged = 0
+        bought: List[str] = []
+        changed_new = 0
+        for p, c in zip(prev_slots, curr_slots):
+            if p is not None and c is None:
+                bought.append(p)
+            elif p == c and p is not None:
+                unchanged += 1
+            elif p != c and c is not None:
+                changed_new += 1
+        # If >=2 slots stayed identical and 0 new champions appeared, it's a manual buy (not a Roll!)
+        if 1 <= len(bought) <= 2 and unchanged >= 2 and changed_new == 0:
+            return bought
+        return []
 
 
 class BoardVisionScanner:
@@ -124,7 +234,6 @@ class BoardVisionScanner:
         if img_bgr is None or img_bgr.size == 0:
             return []
         hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
-        # Ally HP green band: H 46..72, S >= 112, V >= 102 (excludes teal arena floor H >= 74)
         mask = cv2.inRange(
             hsv,
             np.array([46, 112, 102], dtype=np.uint8),
@@ -145,7 +254,6 @@ class BoardVisionScanner:
                 continue
             if w / max(1, h) < 2.6:
                 continue
-            # Validate dark border immediately above or below HP bar
             top_y = max(0, y - 2)
             bot_y = min(ih - 1, y + h + 1)
             top_dark = float(v_chan[top_y, x : x + w].mean()) < 105.0
@@ -203,7 +311,6 @@ class BoardVisionScanner:
             return 0
         strip = img_bgr[y0:y1, x0:x1]
         hsv = cv2.cvtColor(strip, cv2.COLOR_BGR2HSV)
-        # Item icons have vivid saturation & bright square borders compared to board floor
         sat_mask = (hsv[:, :, 1] > 95) & (hsv[:, :, 2] > 95)
         w = strip.shape[1]
         third = max(1, w // 3)
@@ -222,7 +329,6 @@ class BoardVisionScanner:
     ) -> List[Tuple[int, int]]:
         """Map detected ally HP bars to the nearest occupied (row, col) board hexes."""
         occupied: List[Tuple[int, int]] = []
-        # A unit's HP bar hovers ~85..120px above its hex foot center at 1080p
         y_foot_offset = 98.0 * scale
         max_dist = 78.0 * scale
         for bx, by, _bw, _bh in bars:
@@ -309,12 +415,10 @@ class BoardVisionScanner:
         if img_bgr is None or img_bgr.size == 0:
             return None
         ih, iw = img_bgr.shape[:2]
-        # Focus on lower-center modal band (x: 35%..65%, y: 55%..78%)
         x0, x1 = int(iw * 0.35), int(iw * 0.65)
         y0, y1 = int(ih * 0.55), int(ih * 0.78)
         crop = img_bgr[y0:y1, x0:x1]
         hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-        # Teal Hextech Accept button glow
         mask = cv2.inRange(hsv, np.array([80, 120, 130], np.uint8), np.array([102, 255, 255], np.uint8))
         cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         best = None

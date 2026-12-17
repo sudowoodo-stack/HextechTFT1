@@ -21,6 +21,7 @@ from hextech.data.game_constants import (
     win_chance_logistic,
 )
 from hextech.data.metatft_sync import MetaTFTDatabase, cell_id_to_row_col
+from hextech.data.riot_client import RiotClientBridge, check_uipi_elevation_mismatch
 from hextech.engine.game_state import TFTGameStateTracker
 from hextech.engine.llm_advisor import extract_first_json, validate_round_plan
 from hextech.engine.planners import (
@@ -38,6 +39,7 @@ from hextech.engine.planners import (
 from hextech.vision.auto_roi import TFTAutoROI
 from hextech.vision.live_pool import LobbyPlayer, TFTLivePoolTracker
 from hextech.vision.ocr import TFTOcrEngine
+from hextech.vision.scanners import ShopTemplateScanner
 
 
 def test_normalizers_and_math() -> None:
@@ -62,30 +64,105 @@ def test_normalizers_and_math() -> None:
 
 def test_auto_roi_and_ocr() -> None:
     roi = TFTAutoROI()
-    g = roi.compute_rois(0, 0, 1920, 1080)
-    assert len(g["shop_slots"]) == 5
-    assert len(g["board_hexes"]) == 28
-    assert len(g["bench_slots"]) == 9
-    assert len(g["item_slots"]) == 10
-    assert len(g["augment_cards"]) == 3
+    g1080 = roi.compute_rois(0, 0, 1920, 1080)
+    assert len(g1080["shop_slots"]) == 5
+    assert len(g1080["board_hexes"]) == 28
+    assert len(g1080["bench_slots"]) == 9
+    assert len(g1080["item_slots"]) == 10
+    assert len(g1080["augment_cards"]) == 3
+    assert abs(g1080["hud_scale"] - 1.0) < 1e-4
 
-    # Verify synthetic gold OCR reads exact integer
+    # Verify 16:10 (1440x900) UE5 ScaleToFit hud_scale = 0.75 & shop fits cleanly inside client rect
+    g900 = roi.compute_rois(240, 150, 1440, 900)
+    assert abs(g900["hud_scale"] - 0.75) < 1e-4
+    assert g900["shop_rect"][0] >= 240 and g900["shop_rect"][0] + g900["shop_rect"][2] <= 240 + 1440
+    assert g900["shop_rect"][1] + g900["shop_rect"][3] <= 150 + 900
+
+    # Verify synthetic gold OCR + coin-anchor + ddddocr availability
     ocr = TFTOcrEngine()
     assert len(ocr.digit_templates) == 10
-    canvas = Image.new("RGB", (80, 40), (14, 22, 36))
+    assert ocr.has_ddddocr, "Expected ddddocr to be available in venv"
+    canvas = Image.new("RGB", (160, 44), (14, 22, 36))
     draw = ImageDraw.Draw(canvas)
     try:
         font = ImageFont.truetype("segoeuib.ttf", 26)
     except Exception:
         font = ImageFont.load_default()
-    draw.text((16, 4), "52", fill=(255, 255, 255), font=font)
+    # Draw golden coin circle + white "64" to its right
+    draw.ellipse((28, 12, 46, 30), fill=(245, 200, 40))
+    draw.text((54, 6), "64", fill=(255, 255, 255), font=font)
     bgr = cv2.cvtColor(np.asarray(canvas), cv2.COLOR_RGB2BGR)
-    gold_val = ocr.read_gold(bgr)
-    assert gold_val == 52, f"Expected gold 52, got {gold_val}"
+    gold_val = ocr.read_gold_with_coin_anchor(bgr)
+    assert gold_val == 64, f"Expected gold 64, got {gold_val}"
     assert ocr._normalize_level_suffix("S") == 5
     assert ocr._normalize_level_suffix("l0") == 10
     assert ocr._normalize_level_suffix("B") == 8
-    print(f"[PASS] Auto-ROI (28 hexes, 9 bench, 10 items) & Gold OCR -> {gold_val}")
+    print(f"[PASS] Auto-ROI (1080p + 1440x900 16:10) & Gold Coin-Anchor OCR -> {gold_val} (ddddocr=ON)")
+
+
+def test_riot_bridge_and_hybrid_shop(db: MetaTFTDatabase) -> None:
+    riot = RiotClientBridge()
+    rid, client = riot.get_player_identity()
+    season = riot.detect_standalone_season()
+    disp = riot.read_game_display_settings()
+    uipi_m, _ = check_uipi_elevation_mismatch()
+    print(f"[INFO] Live Riot Bridge -> id='{rid}' client='{client}' set={season} display={disp.get('resolution')} ({disp.get('mode_label')}) uipi_mismatch={uipi_m}")
+
+    # Test Hybrid 3-Signal Shop Scanner (Cost Border HSV + Nameplate OCR via ddddocr + Mid-round Buy Diff)
+    ocr = TFTOcrEngine()
+    scanner = ShopTemplateScanner(ocr=ocr)
+    scanner.set_champion_metadata(db.champions)
+    scanner.load_templates()
+
+    # Build a synthetic 5-slot TFT PC horizontal shop strip (1000x148)
+    strip = Image.new("RGB", (1000, 148), (12, 18, 28))
+    draw = ImageDraw.Draw(strip)
+    try:
+        font = ImageFont.truetype("segoeuib.ttf", 19)
+    except Exception:
+        font = ImageFont.load_default()
+
+    # Slots: 0=Ahri (4g purple), 1=Draven (3g blue), 2=Kennen (1g gray), 3=EMPTY, 4=Leona (4g purple)
+    slot_specs = [
+        (0, "Ahri", (132, 46, 178)),
+        (1, "Draven", (24, 118, 196)),
+        (2, "Kennen", (58, 66, 78)),
+        (4, "Leona", (132, 46, 178)),
+    ]
+    for idx, label, bg_rgb in slot_specs:
+        x0 = idx * 200
+        # Non-empty textured portrait top + colored bottom nameplate bar + crisp white name
+        draw.rectangle((x0 + 4, 4, x0 + 196, 110), fill=(40 + idx * 15, 65, 95))
+        draw.rectangle((x0 + 30, 20, x0 + 160, 95), fill=(190, 120, 90))
+        draw.rectangle((x0 + 4, 112, x0 + 196, 144), fill=bg_rgb)
+        draw.text((x0 + 14, 117), label, fill=(255, 255, 255), font=font)
+
+    shop_bgr = cv2.cvtColor(np.asarray(strip), cv2.COLOR_RGB2BGR)
+    hits = scanner.scan_shop(shop_bgr, target_keys=None, threshold=0.92, use_nameplate_ocr=True)
+    detected = [h[0] if h else None for h in hits]
+    assert detected[0] == "ahri", f"Slot 0 expected ahri, got {detected}"
+    assert detected[1] == "draven", f"Slot 1 expected draven, got {detected}"
+    assert detected[2] == "kennen", f"Slot 2 expected kennen, got {detected}"
+    assert detected[3] is None, f"Slot 3 expected None (empty), got {detected}"
+    assert detected[4] == "leona", f"Slot 4 expected leona, got {detected}"
+
+    # Verify cost border classifier directly
+    assert scanner.classify_slot_cost_border(shop_bgr[:, 0:200]) == 4
+    assert scanner.classify_slot_cost_border(shop_bgr[:, 200:400]) == 3
+    assert scanner.classify_slot_cost_border(shop_bgr[:, 400:600]) == 1
+
+    # Verify instant manual purchase detector vs full roll
+    buys = scanner.detect_midround_shop_purchase(
+        ["ahri", "draven", "kennen", None, "leona"],
+        ["ahri", None, "kennen", None, "leona"],
+    )
+    assert buys == ["draven"]
+    roll_not_buy = scanner.detect_midround_shop_purchase(
+        ["ahri", "draven", "kennen", "vi", "leona"],
+        ["jax", "lillia", "nasus", None, "seraphine"],
+    )
+    assert roll_not_buy == []
+    print(f"[PASS] Hybrid 3-Signal Shop Scanner (Cost Border + ddddocr Nameplate + Buy Diff) -> {detected}")
 
 
 def test_game_state_and_llm_guard() -> None:
@@ -246,5 +323,6 @@ if __name__ == "__main__":
     test_auto_roi_and_ocr()
     test_game_state_and_llm_guard()
     database = test_live_metatft_and_planners()
+    test_riot_bridge_and_hybrid_shop(database)
     render_ui_snapshots(database)
     print("\nALL TESTS PASSED SUCCESSFULLY!")

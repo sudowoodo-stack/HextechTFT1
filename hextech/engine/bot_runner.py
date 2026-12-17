@@ -12,7 +12,7 @@ from PySide6.QtCore import QObject, Signal
 from ..config import BotConfig
 from ..data.game_constants import normalize_champ_key
 from ..data.metatft_sync import MetaComp, MetaTFTDatabase
-from ..data.riot_client import RiotClientBridge
+from ..data.riot_client import RiotClientBridge, check_uipi_elevation_mismatch
 from ..vision.auto_roi import TFTAutoROI
 from ..vision.capture import grab_region_bgr
 from ..vision.live_pool import TFTLivePoolTracker
@@ -42,10 +42,12 @@ class BotRunner(QObject):
     riot_status_signal = Signal(object) # {riot_id, client, phase, status_text}
     pool_hud_signal = Signal(object)    # live pool overlay data (win chance, players, shop badges, board badges)
     item_hud_signal = Signal(object)    # structured item craft advice for top-left HUD
+    augment_hud_signal = Signal(object) # [(rect, badge_text, color_hex), ...] for 3 augment cards
     scout_toast_signal = Signal(object) # F5 scout report toast payload
     board_scan_signal = Signal(object)  # [(r, c), ...] detected ally units on 28-hex board
     ghost_board_signal = Signal(object) # {(r, c): display_name} MetaTFT positioning ghost
     s_tier_signal = Signal(object)      # [(MetaComp, score, reason), ...] top 3 1-click comps
+    teamplanner_changed_signal = Signal()
     hotkey_action_signal = Signal(str)  # UI-thread hotkey actions
 
     def __init__(self, cfg: BotConfig, db: MetaTFTDatabase) -> None:
@@ -54,7 +56,7 @@ class BotRunner(QObject):
         self.db = db
         self.roi = TFTAutoROI(cfg.board_nudge_x, cfg.board_nudge_y)
         self.ocr = TFTOcrEngine()
-        self.shop_scanner = ShopTemplateScanner()
+        self.shop_scanner = ShopTemplateScanner(ocr=self.ocr)
         self.item_scanner = ItemBenchScanner()
         self.riot = RiotClientBridge()
         self.live_pool = TFTLivePoolTracker(db)
@@ -91,6 +93,7 @@ class BotRunner(QObject):
         self.log_signal.emit(msg)
 
     def reload_vision_templates(self) -> Tuple[int, int]:
+        self.shop_scanner.set_champion_metadata(self.db.champions)
         n_champ = self.shop_scanner.load_templates()
         n_item = self.item_scanner.load_icons()
         return n_champ, n_item
@@ -380,9 +383,13 @@ class BotRunner(QObject):
 
                 shop_rect, shop_slots, gold_rect = self._get_active_shop_and_gold_rects(win)
 
-                # Read Gold & Level
-                gold_img = grab_region_bgr(gold_rect)
-                gold = self.ocr.read_gold(gold_img) if gold_img is not None else None
+                # Read Gold (use HSV coin-anchor when Auto-ROI active) & Level
+                if self.cfg.auto_roi_standalone:
+                    gold_wide_img = grab_region_bgr(win["gold_wide_rect"])
+                    gold = self.ocr.read_gold_with_coin_anchor(gold_wide_img) if gold_wide_img is not None else None
+                else:
+                    gold_img = grab_region_bgr(gold_rect)
+                    gold = self.ocr.read_gold(gold_img) if gold_img is not None else None
                 if gold is not None:
                     self.current_gold = gold
                     self.state.update_hud(gold=gold)
@@ -474,11 +481,14 @@ class BotRunner(QObject):
 
             time.sleep(0.08)
 
-    # ---- Worker Thread 2: Lightweight Pool, Item Craft & HUD Tracker (~15-30Hz when in-game) ----
+    # ---- Worker Thread 2: Lightweight Pool, Shop Badges, Augment OCR & Item Craft Tracker ----
     def _live_tracker_loop(self) -> None:
         last_item_scan = 0.0
+        last_shop_badge_scan = 0.0
+        last_aug_scan = 0.0
         last_s_tier_ts = 0.0
         warned_3star: set[str] = set()
+        last_aug_sig: str = ""
 
         while not self._stop_event.is_set():
             try:
@@ -493,7 +503,28 @@ class BotRunner(QObject):
                             self.emit_log(w_msg)
 
                 now = time.time()
-                # Scan item bench & craft suggestions every 1.2s when TFT window found
+                # Passive 5-slot shop badge & instant manual purchase detection (even when F2 Auto is OFF)
+                if win.get("found") and self.cfg.show_pool_hud and (now - last_shop_badge_scan) >= 0.65:
+                    last_shop_badge_scan = now
+                    shop_rect, _slots, _grect = self._get_active_shop_and_gold_rects(win)
+                    shop_bgr = grab_region_bgr(shop_rect)
+                    if shop_bgr is not None:
+                        hits = self.shop_scanner.scan_shop(
+                            shop_bgr,
+                            target_keys=None,
+                            threshold=self.cfg.match_threshold,
+                            use_nameplate_ocr=True,
+                        )
+                        curr_keys = [h[0] if h else None for h in hits]
+                        if not self.auto_running:
+                            manual_buys = ShopTemplateScanner.detect_midround_shop_purchase(self._last_shop_keys, curr_keys)
+                            for bought_ck in manual_buys:
+                                self.live_pool.record_midround_buy(bought_ck)
+                                self.state.record_buy(bought_ck)
+                        self._last_shop_keys = curr_keys
+                        self.state.update_hud(shop=curr_keys)
+
+                # Scan item bench & 3-Augment Vietnamese OCR periodically when TFT window found
                 bench_comps: List[str] = []
                 if win.get("found") and (now - last_item_scan) >= 1.2:
                     last_item_scan = now
@@ -509,6 +540,32 @@ class BotRunner(QObject):
                             equipped_counts=self.state.equipped_counts,
                         )
                         self.item_hud_signal.emit(advice)
+
+                        # Live 3-Augment OCR advice tags via ddddocr
+                        if self.ocr.has_ddddocr and (now - last_aug_scan) >= 1.4:
+                            last_aug_scan = now
+                            titles = self.ocr.detect_and_read_augment_cards(
+                                win_bgr, win["left"], win["top"], win["augment_cards"]
+                            )
+                            if titles:
+                                sig = "|".join(titles)
+                                if sig != last_aug_sig:
+                                    last_aug_sig = sig
+                                    aug_res = self.augment_advisor.score_choices(titles, self.active_comp, self.state.stage)
+                                    tags = []
+                                    for ch in aug_res["choices"]:
+                                        idx = ch["index"]
+                                        col = "#34D399" if ch["tier"] == "S" else ("#38BDF8" if ch["tier"] == "A" else ("#FBBF24" if ch["tier"] == "B" else "#FB7185"))
+                                        tags.append((win["augment_cards"][idx]["title_rect"], f"{ch['badge']} • {int(ch['score'])}đ", col))
+                                    self.augment_hud_signal.emit(tags)
+                                    self.emit_log(
+                                        f"✨ Gợi ý 3 Lõi: 1) {aug_res['choices'][0]['name']} | "
+                                        f"2) {aug_res['choices'][1]['name']} | 3) {aug_res['choices'][2]['name']} "
+                                        f"→ Chọn #{aug_res['best_idx'] + 1} ({aug_res['best_name']})"
+                                    )
+                            elif last_aug_sig:
+                                last_aug_sig = ""
+                                self.augment_hud_signal.emit([])
 
                 # Update top 3 S-Tier 1-click comps every 4s
                 if (now - last_s_tier_ts) >= 4.0 and self.db.comps:
@@ -561,12 +618,18 @@ class BotRunner(QObject):
                     "InProgress": f"🎮 Đang trong trận ({client_name or 'TFT'})",
                     "WaitingForStats": "🏆 Hết trận / Bảng tổng kết",
                 }
+                uipi_mismatch, uipi_msg = check_uipi_elevation_mismatch()
+                if self.riot.check_teamplanner_saved_event():
+                    self.teamplanner_changed_signal.emit()
+
                 status_text = phase_labels.get(phase, f"🟢 {phase}")
                 self.riot_status_signal.emit({
                     "riot_id": riot_id or "Chưa mở",
                     "client": client_name,
                     "phase": phase,
                     "status_text": status_text,
+                    "uipi_mismatch": uipi_mismatch,
+                    "uipi_msg": uipi_msg,
                 })
 
                 # Auto Accept Ready Check

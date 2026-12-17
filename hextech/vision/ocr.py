@@ -1,9 +1,9 @@
-"""HSV white-digit OCR engine: procedural tight-cropped digit templates + optional ddddocr fallback."""
+"""HSV white-digit & ddddocr Vietnamese OCR Engine: Gold coin-anchor, Level/XP, Shop Nameplate, 3-Augment Cards."""
 
 from __future__ import annotations
 
+import difflib
 import re
-from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import cv2
@@ -11,6 +11,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from ..config import DIGIT_TEMPLATES_DIR, ensure_dirs
+from ..data.game_constants import strip_accents
 
 try:
     import ddddocr  # type: ignore
@@ -45,7 +46,6 @@ def _ensure_digit_templates() -> Dict[str, np.ndarray]:
                 cv2.imwrite(str(p), crop)
         img = cv2.imread(str(p), cv2.IMREAD_GRAYSCALE)
         if img is not None and img.size > 0:
-            # Tight-crop to ink bounds so adjacent digits don't bleed into each other
             ys, xs = np.where(img > 70)
             if len(xs) > 0 and len(ys) > 0:
                 img = img[ys.min() : ys.max() + 1, xs.min() : xs.max() + 1]
@@ -54,7 +54,7 @@ def _ensure_digit_templates() -> Dict[str, np.ndarray]:
 
 
 class TFTOcrEngine:
-    """Fast multi-scale digit template matching + HSV white-text filtering + optional ddddocr."""
+    """Fast multi-scale digit template matching + HSV coin-anchor + ddddocr Vietnamese/English OCR."""
 
     def __init__(self) -> None:
         self.digit_templates: Dict[str, np.ndarray] = _ensure_digit_templates()
@@ -65,18 +65,40 @@ class TFTOcrEngine:
             except Exception:
                 self._ocr_inst = None
 
+    @property
+    def has_ddddocr(self) -> bool:
+        return self._ocr_inst is not None
+
     @staticmethod
-    def filter_white_hud_text(bgr: np.ndarray) -> np.ndarray:
-        """Isolate crisp white HUD digits/letters via HSV (strips gold coins, yellow frames, XP bar)."""
+    def filter_white_hud_text(bgr: np.ndarray, val_min: int = 165, sat_max: int = 80) -> np.ndarray:
+        """Isolate crisp white HUD digits/letters via HSV (strips gold coins, frames, XP bar)."""
         if bgr is None or bgr.size == 0:
             return np.zeros((1, 1), dtype=np.uint8)
         hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-        # Low saturation + high value = white/bright cream HUD typography
-        mask = cv2.inRange(hsv, np.array([0, 0, 165], dtype=np.uint8), np.array([180, 75, 255], dtype=np.uint8))
+        mask = cv2.inRange(
+            hsv,
+            np.array([0, 0, val_min], dtype=np.uint8),
+            np.array([180, sat_max, 255], dtype=np.uint8),
+        )
         return mask
 
+    def _classify_mask_ocr(self, mask: np.ndarray) -> str:
+        """Run ddddocr on a clean binary white-on-black mask (inverted to black-on-white with padding)."""
+        if self._ocr_inst is None or mask is None or mask.size == 0:
+            return ""
+        # Invert to dark text on white background with border padding -> much higher ddddocr accuracy
+        inv = cv2.bitwise_not(mask)
+        padded = cv2.copyMakeBorder(inv, 6, 6, 8, 8, cv2.BORDER_CONSTANT, value=255)
+        ok, buf = cv2.imencode(".png", padded)
+        if not ok:
+            return ""
+        try:
+            return (self._ocr_inst.classification(buf.tobytes()) or "").strip()
+        except Exception:
+            return ""
+
     def _match_digits_multiscale(self, gray: np.ndarray, min_score: float = 0.62) -> Optional[int]:
-        """Recognize an integer (0..999) via multi-scale template matching with horizontal baseline filtering."""
+        """Recognize an integer (0..999) via multi-scale template matching with baseline filtering."""
         if gray is None or gray.size == 0 or not self.digit_templates:
             return None
         gh, gw = gray.shape[:2]
@@ -86,8 +108,8 @@ class TFTOcrEngine:
         best_val: Optional[int] = None
         best_avg_score = 0.0
 
-        for scale in (0.75, 0.88, 1.0, 1.12, 1.25):
-            hits: List[Tuple[int, int, int, float, str]] = []  # (x, y, w, score, digit)
+        for scale in (0.72, 0.85, 1.0, 1.15, 1.28):
+            hits: List[Tuple[int, int, int, float, str]] = []
             for digit, tmpl in self.digit_templates.items():
                 tw = max(3, int(round(tmpl.shape[1] * scale)))
                 th = max(5, int(round(tmpl.shape[0] * scale)))
@@ -102,7 +124,6 @@ class TFTOcrEngine:
             if not hits:
                 continue
 
-            # Non-maximum suppression along X axis
             hits.sort(key=lambda h: h[3], reverse=True)
             kept: List[Tuple[int, int, int, float, str]] = []
             for h in hits:
@@ -111,9 +132,8 @@ class TFTOcrEngine:
 
             if not kept:
                 continue
-            # Keep only digits aligned to the dominant vertical baseline
             median_y = float(np.median([k[1] for k in kept]))
-            aligned = [k for k in kept if abs(k[1] - median_y) <= max(4.0, gh * 0.22)]
+            aligned = [k for k in kept if abs(k[1] - median_y) <= max(4.0, gh * 0.24)]
             if not aligned or len(aligned) > 3:
                 continue
             aligned.sort(key=lambda k: k[0])
@@ -128,27 +148,54 @@ class TFTOcrEngine:
         return best_val
 
     def read_gold(self, bgr: np.ndarray) -> Optional[int]:
-        """Read player gold (0..999) from gold ROI using HSV white-digit isolation + template matching."""
+        """Read player gold (0..999) via HSV white-digit filtering + template matching + ddddocr fallback."""
         if bgr is None or bgr.size == 0:
             return None
         mask = self.filter_white_hud_text(bgr)
-        # Upscale slightly if small
         if mask.shape[0] < 24:
-            mask = cv2.resize(mask, None, fx=1.5, fy=1.5, interpolation=cv2.INTER_CUBIC)
+            mask = cv2.resize(mask, None, fx=1.6, fy=1.6, interpolation=cv2.INTER_CUBIC)
         val = self._match_digits_multiscale(mask, min_score=0.60)
         if val is not None:
             return val
         if self._ocr_inst is not None:
-            try:
-                ok, buf = cv2.imencode(".png", mask)
-                if ok:
-                    raw = self._ocr_inst.classification(buf.tobytes())
-                    digits = re.sub(r"[^0-9]", "", raw or "")
-                    if digits and len(digits) <= 3:
-                        return int(digits)
-            except Exception:
-                pass
+            raw = self._classify_mask_ocr(mask)
+            digits = re.sub(r"[^0-9]", "", raw)
+            if digits and len(digits) <= 3:
+                return int(digits)
         return None
+
+    def read_gold_with_coin_anchor(self, wide_bgr: np.ndarray) -> Optional[int]:
+        """Locate golden coin icon in gold_wide_rect via HSV and crop digits tightly to its right."""
+        if wide_bgr is None or wide_bgr.size == 0:
+            return None
+        hsv = cv2.cvtColor(wide_bgr, cv2.COLOR_BGR2HSV)
+        coin_mask = cv2.inRange(
+            hsv,
+            np.array([15, 130, 150], dtype=np.uint8),
+            np.array([36, 255, 255], dtype=np.uint8),
+        )
+        cnts, _ = cv2.findContours(coin_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        ih, iw = wide_bgr.shape[:2]
+        coin_box = None
+        best_area = 0.0
+        for c in cnts:
+            x, y, w, h = cv2.boundingRect(c)
+            area = float(w * h)
+            if 25 <= area <= ih * ih * 0.8 and 0.55 <= (w / max(1.0, float(h))) <= 1.65:
+                if area > best_area:
+                    best_area = area
+                    coin_box = (x, y, w, h)
+        if coin_box is not None:
+            cx, cy, cw, ch = coin_box
+            x0 = min(iw - 2, cx + cw + 1)
+            x1 = min(iw, x0 + max(42, int(cw * 3.8)))
+            y0 = max(0, cy - 4)
+            y1 = min(ih, cy + ch + 4)
+            if x1 > x0 + 6 and y1 > y0 + 6:
+                val = self.read_gold(wide_bgr[y0:y1, x0:x1])
+                if val is not None:
+                    return val
+        return self.read_gold(wide_bgr)
 
     @staticmethod
     def _normalize_level_suffix(token: str) -> Optional[int]:
@@ -160,8 +207,7 @@ class TFTOcrEngine:
             "b": "8", "B": "8", "g": "9", "q": "9",
             "z": "2", "Z": "2", "G": "6", "A": "4",
         })
-        cleaned = token.translate(trans)
-        cleaned = re.sub(r"[^0-9]", "", cleaned)
+        cleaned = re.sub(r"[^0-9]", "", token.translate(trans))
         if not cleaned:
             return None
         val = int(cleaned)
@@ -172,28 +218,22 @@ class TFTOcrEngine:
         if bgr is None or bgr.size == 0:
             return None
         mask = self.filter_white_hud_text(bgr)
-        # Right half usually holds the numeric digit(s) after 'Cấp ' / 'Lvl '
         h, w = mask.shape[:2]
         right_crop = mask[:, int(w * 0.42) :]
         val = self._match_digits_multiscale(right_crop, min_score=0.58)
         if val is not None and 1 <= val <= 11:
             return val
         if self._ocr_inst is not None:
-            try:
-                ok, buf = cv2.imencode(".png", mask)
-                if ok:
-                    raw = self._ocr_inst.classification(buf.tobytes()) or ""
-                    m = re.search(
-                        r"(?:c[aâăáàảãạấầẩẫậ]p|cap|c[a-z]?p|lv\.?|lvl\.?|ap)\s*[:\-]?\s*([0-9sSlI|!oODbGBzZqgA]{1,2})\b",
-                        raw,
-                        flags=re.I,
-                    )
-                    if m:
-                        return self._normalize_level_suffix(m.group(1))
-                    # Fallback last token
-                    return self._normalize_level_suffix(raw[-2:])
-            except Exception:
-                pass
+            raw = self._classify_mask_ocr(mask)
+            m = re.search(
+                r"(?:c[aâăáàảãạấầẩẫậ]p|cap|c[a-z]?p|lv\.?|lvl\.?|ap)\s*[:\-]?\s*([0-9sSlI|!oODbGBzZqgA]{1,2})\b",
+                raw,
+                flags=re.I,
+            )
+            if m:
+                return self._normalize_level_suffix(m.group(1))
+            if raw:
+                return self._normalize_level_suffix(raw[-2:])
         return None
 
     def read_xp(self, bgr: np.ndarray) -> Tuple[Optional[int], Optional[int]]:
@@ -201,31 +241,26 @@ class TFTOcrEngine:
         if bgr is None or bgr.size == 0 or self._ocr_inst is None:
             return None, None
         mask = self.filter_white_hud_text(bgr)
-        try:
-            ok, buf = cv2.imencode(".png", mask)
-            if not ok:
-                return None, None
-            raw = self._ocr_inst.classification(buf.tobytes()) or ""
-            m = re.search(r"(\d{1,2})\s*/\s*(\d{1,3})", raw)
-            if m:
-                return int(m.group(1)), int(m.group(2))
-            # Handle missing slash (e.g. '4468' -> 44/68)
-            digits = re.sub(r"[^0-9]", "", raw)
-            for valid_max in (2, 6, 10, 20, 36, 48, 68, 76, 84, 100):
-                ms = str(valid_max)
-                if digits.endswith(ms) and len(digits) > len(ms):
-                    cur = int(digits[: -len(ms)])
-                    if 0 <= cur <= valid_max:
-                        return cur, valid_max
-        except Exception:
-            pass
+        raw = self._classify_mask_ocr(mask)
+        m = re.search(r"(\d{1,2})\s*/\s*(\d{1,3})", raw)
+        if m:
+            return int(m.group(1)), int(m.group(2))
+        digits = re.sub(r"[^0-9]", "", raw)
+        for valid_max in (2, 6, 10, 20, 36, 48, 68, 76, 84, 100):
+            ms = str(valid_max)
+            if digits.endswith(ms) and len(digits) > len(ms):
+                cur = int(digits[: -len(ms)])
+                if 0 <= cur <= valid_max:
+                    return cur, valid_max
         return None, None
 
     def read_text_line_word_split(self, bgr: np.ndarray) -> str:
-        """Split a white text line into horizontal word segments before running OCR (improves Vietnamese augments)."""
+        """Split a white text line into horizontal words before running ddddocr (ideal for Vietnamese augments)."""
         if bgr is None or bgr.size == 0 or self._ocr_inst is None:
             return ""
-        mask = self.filter_white_hud_text(bgr)
+        mask = self.filter_white_hud_text(bgr, val_min=160, sat_max=85)
+        if mask.shape[0] < 24:
+            mask = cv2.resize(mask, None, fx=1.6, fy=1.6, interpolation=cv2.INTER_CUBIC)
         col_sum = mask.sum(axis=0)
         in_word = False
         words: List[Tuple[int, int]] = []
@@ -251,12 +286,84 @@ class TFTOcrEngine:
             if x1 - x0 < 3:
                 continue
             crop = mask[:, max(0, x0 - 2) : min(mask.shape[1], x1 + 2)]
-            ok, buf = cv2.imencode(".png", crop)
-            if ok:
-                try:
-                    t = (self._ocr_inst.classification(buf.tobytes()) or "").strip()
-                    if t:
-                        tokens.append(t)
-                except Exception:
-                    pass
+            t = self._classify_mask_ocr(crop)
+            if t:
+                tokens.append(t)
         return " ".join(tokens)
+
+    def read_shop_card_name(
+        self,
+        slot_bgr: np.ndarray,
+        champ_name_index: List[Tuple[str, str, int]],
+        cost_hint: Optional[int] = None,
+    ) -> Optional[Tuple[str, float]]:
+        """Read bottom-left champion nameplate of a TFT PC shop card via ddddocr and fuzzy-match against Set 19 names.
+
+        champ_name_index: [(champ_key, normalized_name, cost), ...]
+        """
+        if self._ocr_inst is None or slot_bgr is None or slot_bgr.size == 0 or not champ_name_index:
+            return None
+        sh, sw = slot_bgr.shape[:2]
+        # Bottom-left 74% width x bottom 24% height contains crisp white champion name (excludes bottom-right coin/cost)
+        strip = slot_bgr[int(sh * 0.76) : int(sh * 0.98), int(sw * 0.04) : int(sw * 0.78)]
+        if strip.size == 0:
+            return None
+        mask = self.filter_white_hud_text(strip, val_min=155, sat_max=85)
+        if float(mask.mean()) < 2.5:
+            return None
+        if mask.shape[0] < 26:
+            mask = cv2.resize(mask, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+        raw = self._classify_mask_ocr(mask)
+        if not raw or len(raw) < 2:
+            return None
+        q = re.sub(r"[^a-z0-9]", "", strip_accents(raw).lower())
+        if len(q) < 2:
+            return None
+
+        best_key: Optional[str] = None
+        best_score = 0.0
+        for ck, norm_name, cost in champ_name_index:
+            ratio = difflib.SequenceMatcher(None, q, norm_name).ratio()
+            if q == norm_name:
+                ratio = 1.0
+            elif len(q) >= 3 and (q in norm_name or norm_name in q):
+                ratio = max(ratio, 0.86)
+            if cost_hint is not None and cost_hint == (5 if cost >= 5 else cost):
+                ratio += 0.06
+            if ratio > best_score:
+                best_score = ratio
+                best_key = ck
+
+        if best_key and best_score >= 0.66:
+            return best_key, min(0.99, round(best_score, 3))
+        return None
+
+    def detect_and_read_augment_cards(
+        self,
+        win_bgr: np.ndarray,
+        win_left: int,
+        win_top: int,
+        augment_cards: List[Dict],
+    ) -> List[str]:
+        """Detect if the 3-Augment selection modal is currently open and read all 3 Vietnamese/English titles."""
+        if self._ocr_inst is None or win_bgr is None or win_bgr.size == 0 or len(augment_cards) != 3:
+            return []
+        ih, iw = win_bgr.shape[:2]
+        crops: List[np.ndarray] = []
+        for card in augment_cards:
+            rx, ry, rw, rh = card["title_rect"]
+            x0, y0 = rx - win_left, ry - win_top
+            if x0 < 0 or y0 < 0 or x0 + rw > iw or y0 + rh > ih:
+                return []
+            crop = win_bgr[y0 : y0 + rh, x0 : x0 + rw]
+            # Every open augment title bar has bright white text over dark backdrop
+            wmask = self.filter_white_hud_text(crop, val_min=175, sat_max=70)
+            white_ratio = float((wmask > 0).mean())
+            if not (0.015 <= white_ratio <= 0.35):
+                return []
+            crops.append(crop)
+
+        titles = [self.read_text_line_word_split(c) for c in crops]
+        if sum(1 for t in titles if len(t.strip()) >= 3) < 2:
+            return []
+        return titles
