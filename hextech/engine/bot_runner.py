@@ -1017,9 +1017,14 @@ class BotRunner(QObject):
         lp_phase = self.live_pool.phase
         es_phase = self.event_stream.phase
         st_pair = parse_stage(self.state.stage)
-        # UE 5.7 real-time Carousel music/widget event OR Stage 1-1 / X-4 fallback
-        if lp_phase == "carousel" or es_phase == "carousel" or (st_pair is not None and (st_pair == (1, 1) or (st_pair[0] >= 2 and st_pair[1] == 4))):
+        # Real-time UE 5.7 TFT.log Carousel event is authoritative; stale Stage 1-1 OCR must NOT override es_phase='planning'!
+        if lp_phase == "carousel" or es_phase == "carousel":
             return "carousel"
+        if st_pair is not None:
+            if st_pair == (1, 1) and es_phase == "unknown":
+                return "carousel"
+            if st_pair[0] >= 2 and st_pair[1] == 4 and es_phase != "combat":
+                return "carousel"
         if self.state.in_combat or lp_phase == "combat" or es_phase == "combat":
             return "combat"
         return "planning"

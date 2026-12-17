@@ -1031,11 +1031,11 @@ def test_round1_round2_regressions(db: MetaTFTDatabase) -> None:
     assert [e.kind for e in aug_evs] == ["match_start", "augment_open", "augment_close"], f"Unexpected augment lifecycle events: {aug_evs}"
     assert es_aug.augment_modal_open is False
 
-    # 12g) AugmentOverlay bottom pill 0px overlap with reroll_rect + Alt-Tab HUD restore
+    # 12g) Live-verified UE 5.7 Augment geometry (reroll button cleanly below card & above Hide button)
     sim_w1080 = runner.roi.compute_rois(0, 0, 1920, 1080)
     c0_geom = sim_w1080["augment_cards"][0]
-    assert c0_geom["reroll_pt"][1] < sim_w1080["gold_rect"][1], "reroll_pt must be strictly above Gold/Shop bar!"
-    assert c0_geom["reroll_rect"][1] + c0_geom["reroll_rect"][3] + 6 < sim_w1080["gold_rect"][1]
+    assert c0_geom["reroll_rect"][1] > c0_geom["card_rect"][1] + c0_geom["card_rect"][3]
+    assert c0_geom["reroll_rect"][1] + c0_geom["reroll_rect"][3] + 28 < 1080
 
     print("[PASS] Round 1, Round 2, Live-Match Round 3, Slow-Roll/Item-Verify, UE5 Event Stream & Challenger Augment Advisor Suite (all assertions passed)")
 

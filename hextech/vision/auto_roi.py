@@ -405,47 +405,47 @@ class TFTAutoROI:
         return slots
 
     def compute_augment_cards(self, left: int, top: int, width: int, height: int) -> List[Dict[str, Any]]:
-        """Compute 3 UE 5.7 Augment choice cards (16:9 & 16:10 anchored modal geometry + reroll buttons)."""
+        """Compute 3 UE 5.7 Augment choice cards (live-verified 1920x1200 / 1080p / 1440p geometry + gold reroll buttons)."""
         s = min(height / 1080.0, width / 1480.0)
         cx = left + width / 2.0
-        modal_cy = top + 470.0 * s
-        card_dx = [-385.0, 0.0, 385.0]
+        modal_cy = top + 535.0 * s
+        card_dx = [-430.0, 0.0, 430.0]
         cards: List[Dict[str, Any]] = []
         for idx, dx in enumerate(card_dx):
             card_cx = cx + dx * s
-            card_x = int(round(card_cx - 154.0 * s))
-            card_y = int(round(modal_cy - 235.0 * s))
-            card_w = max(1, int(round(308.0 * s)))
-            card_h = max(1, int(round(470.0 * s)))
+            card_x = int(round(card_cx - 170.0 * s))
+            card_y = int(round(modal_cy - 260.0 * s))
+            card_w = max(1, int(round(340.0 * s)))
+            card_h = max(1, int(round(520.0 * s)))
             card_bottom = card_y + card_h
 
             card_rect = [card_x, card_y, card_w, card_h]
             icon_rect = [
-                int(round(card_cx - 56.0 * s)),
-                int(round(card_y + 38.0 * s)),
-                max(1, int(round(112.0 * s))),
-                max(1, int(round(112.0 * s))),
+                int(round(card_cx - 88.0 * s)),
+                int(round(card_y + 70.0 * s)),
+                max(1, int(round(176.0 * s))),
+                max(1, int(round(152.0 * s))),
             ]
             title_search_rect = [
-                int(round(card_cx - 138.0 * s)),
-                int(round(card_y + 160.0 * s)),
-                max(1, int(round(276.0 * s))),
-                max(1, int(round(112.0 * s))),
+                int(round(card_cx - 134.0 * s)),
+                int(round(card_y + 233.0 * s)),
+                max(1, int(round(268.0 * s))),
+                max(1, int(round(96.0 * s))),
             ]
             title_rect = [
-                int(round(card_cx - 134.0 * s)),
-                int(round(card_y + 172.0 * s)),
-                max(1, int(round(268.0 * s))),
-                max(1, int(round(72.0 * s))),
+                int(round(card_cx - 130.0 * s)),
+                int(round(card_y + 245.0 * s)),
+                max(1, int(round(260.0 * s))),
+                max(1, int(round(62.0 * s))),
             ]
             reroll_rect = [
-                int(round(card_cx - 68.0 * s)),
-                int(round(card_bottom + 18.0 * s)),
-                max(1, int(round(136.0 * s))),
-                max(1, int(round(46.0 * s))),
+                int(round(card_cx - 56.0 * s)),
+                int(round(card_bottom + 53.0 * s)),
+                max(1, int(round(112.0 * s))),
+                max(1, int(round(58.0 * s))),
             ]
             click_pt = (int(round(card_cx)), int(round(modal_cy)))
-            reroll_pt = (int(round(card_cx)), int(round(card_bottom + 41.0 * s)))
+            reroll_pt = (int(round(card_cx)), int(round(card_bottom + 82.0 * s)))
 
             cards.append({
                 "index": idx,

@@ -1104,44 +1104,44 @@ class AugmentModalScanner:
         """Fallback nominal UE 5.7 Augment card coordinates matching TFTAutoROI.compute_augment_cards."""
         s = max(0.4, float(hud_scale))
         cx = win_left + win_w / 2.0
-        modal_cy = win_top + 470.0 * s
+        modal_cy = win_top + 535.0 * s
         cards: List[Dict[str, Any]] = []
-        for idx, dx in enumerate((-385.0, 0.0, 385.0)):
+        for idx, dx in enumerate((-430.0, 0.0, 430.0)):
             card_cx = cx + dx * s
-            card_x = int(round(card_cx - 154.0 * s))
-            card_y = int(round(modal_cy - 235.0 * s))
-            card_w = max(1, int(round(308.0 * s)))
-            card_h = max(1, int(round(470.0 * s)))
+            card_x = int(round(card_cx - 170.0 * s))
+            card_y = int(round(modal_cy - 260.0 * s))
+            card_w = max(1, int(round(340.0 * s)))
+            card_h = max(1, int(round(520.0 * s)))
             card_bottom = card_y + card_h
             cards.append({
                 "index": idx,
                 "card_rect": [card_x, card_y, card_w, card_h],
                 "icon_rect": [
-                    int(round(card_cx - 56.0 * s)),
-                    int(round(card_y + 38.0 * s)),
-                    max(1, int(round(112.0 * s))),
-                    max(1, int(round(112.0 * s))),
+                    int(round(card_cx - 88.0 * s)),
+                    int(round(card_y + 70.0 * s)),
+                    max(1, int(round(176.0 * s))),
+                    max(1, int(round(152.0 * s))),
                 ],
                 "title_search_rect": [
-                    int(round(card_cx - 138.0 * s)),
-                    int(round(card_y + 160.0 * s)),
-                    max(1, int(round(276.0 * s))),
-                    max(1, int(round(112.0 * s))),
+                    int(round(card_cx - 134.0 * s)),
+                    int(round(card_y + 233.0 * s)),
+                    max(1, int(round(268.0 * s))),
+                    max(1, int(round(96.0 * s))),
                 ],
                 "title_rect": [
-                    int(round(card_cx - 134.0 * s)),
-                    int(round(card_y + 172.0 * s)),
-                    max(1, int(round(268.0 * s))),
-                    max(1, int(round(72.0 * s))),
+                    int(round(card_cx - 130.0 * s)),
+                    int(round(card_y + 245.0 * s)),
+                    max(1, int(round(260.0 * s))),
+                    max(1, int(round(62.0 * s))),
                 ],
                 "reroll_rect": [
-                    int(round(card_cx - 68.0 * s)),
-                    int(round(card_bottom + 18.0 * s)),
-                    max(1, int(round(136.0 * s))),
-                    max(1, int(round(46.0 * s))),
+                    int(round(card_cx - 56.0 * s)),
+                    int(round(card_bottom + 53.0 * s)),
+                    max(1, int(round(112.0 * s))),
+                    max(1, int(round(58.0 * s))),
                 ],
                 "click_pt": (int(round(card_cx)), int(round(modal_cy))),
-                "reroll_pt": (int(round(card_cx)), int(round(card_bottom + 41.0 * s))),
+                "reroll_pt": (int(round(card_cx)), int(round(card_bottom + 82.0 * s))),
             })
         return cards
 
@@ -1156,38 +1156,38 @@ class AugmentModalScanner:
     ) -> Dict[str, Any]:
         """Rebuild all derived sub-rectangles & click points from a refined card_rect."""
         s = max(0.4, float(hud_scale))
-        s_card = max(0.4, float(h) / 470.0)
+        s_card = max(0.4, float(h) / 520.0)
         card_cx = abs_x + w * 0.5
         card_bottom = abs_y + h
         return {
             "index": int(idx),
             "card_rect": [int(abs_x), int(abs_y), int(w), int(h)],
             "icon_rect": [
-                int(round(card_cx - 56.0 * s_card)),
-                int(round(abs_y + 38.0 * s_card)),
-                max(1, int(round(112.0 * s_card))),
-                max(1, int(round(112.0 * s_card))),
+                int(round(card_cx - 88.0 * s_card)),
+                int(round(abs_y + 70.0 * s_card)),
+                max(1, int(round(176.0 * s_card))),
+                max(1, int(round(152.0 * s_card))),
             ],
             "title_search_rect": [
-                int(round(card_cx - 138.0 * s_card)),
-                int(round(abs_y + 160.0 * s_card)),
-                max(1, int(round(276.0 * s_card))),
-                max(1, int(round(112.0 * s_card))),
+                int(round(card_cx - 134.0 * s_card)),
+                int(round(abs_y + 233.0 * s_card)),
+                max(1, int(round(268.0 * s_card))),
+                max(1, int(round(96.0 * s_card))),
             ],
             "title_rect": [
-                int(round(card_cx - 134.0 * s_card)),
-                int(round(abs_y + 172.0 * s_card)),
-                max(1, int(round(268.0 * s_card))),
-                max(1, int(round(72.0 * s_card))),
+                int(round(card_cx - 130.0 * s_card)),
+                int(round(abs_y + 245.0 * s_card)),
+                max(1, int(round(260.0 * s_card))),
+                max(1, int(round(62.0 * s_card))),
             ],
             "reroll_rect": [
-                int(round(card_cx - 68.0 * s)),
-                int(round(card_bottom + 18.0 * s)),
-                max(1, int(round(136.0 * s))),
-                max(1, int(round(46.0 * s))),
+                int(round(card_cx - 56.0 * s)),
+                int(round(card_bottom + 53.0 * s)),
+                max(1, int(round(112.0 * s))),
+                max(1, int(round(58.0 * s))),
             ],
             "click_pt": (int(round(card_cx)), int(round(abs_y + h * 0.5))),
-            "reroll_pt": (int(round(card_cx)), int(round(card_bottom + 41.0 * s))),
+            "reroll_pt": (int(round(card_cx)), int(round(card_bottom + 82.0 * s))),
         }
 
     @staticmethod
@@ -1422,7 +1422,9 @@ class AugmentModalScanner:
             card_rim_scores.append(erim)
             if inner_med < dark_v_limit and margin_med < dark_v_limit:
                 dark_ok_count += 1
-            if margin_std < 42.0:
+            # Set 19 ornate Prismatic/Gold speaker-rim cards have bright side accents inside 7..17% strips
+            # raising margin_std to ~75 while inner_med/margin_med remain pitch dark (<60/<65).
+            if margin_std < 42.0 or (inner_med < 60.0 and margin_med < 65.0 and margin_std < 85.0):
                 smooth_ok_count += 1
             if strong:
                 strong_border_count += 1
@@ -1461,12 +1463,29 @@ class AugmentModalScanner:
 
         # Strict pass: 3/3 dark smooth cards + symmetric layout
         if dark_ok_count == 3 and smooth_ok_count >= 2 and spacing_valid:
-            # If border contrast was very weak on all cards, keep nominal coords rather than noisy drift
+            # If straight-edge border lock was weak (e.g. ornate curved Set 19 Prismatic rims),
+            # keep nominal coordinates when all 3 interiors are pitch dark (<60) or log confirmed.
             if strong_border_count == 0:
-                if log_modal_open:
-                    return True, nom_clean, max(0.50, geom_conf)
+                if log_modal_open or all(v < 60.0 for v in card_v_meds):
+                    return True, nom_clean, max(0.55, geom_conf)
                 return False, nom_clean, geom_conf
             return True, refined_cards, geom_conf
+
+        # Strict pass on nominal coordinates (handles ornate curved Set 19 Prismatic/Gold speaker borders
+        # where straight-line edge refinement shifts off-center onto the glowing speaker dome!)
+        nom_v_meds: List[float] = []
+        nom_dark_ok = 0
+        nom_smooth_ok = 0
+        for _idx, nx0, ny0, nw, nh in nom_rects:
+            v_nom = v_roi[max(0, ny0 - by0) : max(1, ny0 + nh - by0), max(0, nx0 - bx0) : max(1, nx0 + nw - bx0)]
+            im, mm, ms = AugmentModalScanner._eval_card_interior(v_nom)
+            nom_v_meds.append(im)
+            if im < dark_v_limit and mm < dark_v_limit:
+                nom_dark_ok += 1
+            if ms < 42.0 or (im < 60.0 and mm < 65.0 and ms < 85.0):
+                nom_smooth_ok += 1
+        if nom_dark_ok == 3 and nom_smooth_ok == 3 and all(v < 60.0 for v in nom_v_meds):
+            return True, nom_clean, max(0.72, geom_conf)
 
         # Clean fallback to nominal coordinates when log telemetry confirms modal is open
         if log_modal_open:
@@ -1596,23 +1615,30 @@ class AugmentModalScanner:
         v_core = v_ch[y0:y1, x0:x1]
         white_ratio = float(((v_core >= 175) & (s_core <= 95)).mean())
 
-        # Bright cyan/teal OR gold rim/accent presence
+        # Bright cyan/teal OR UE 5.7 Set 19 gold-bordered reroll button with gold ↻ refresh arrow
         cyan_teal = (h_ch >= 76) & (h_ch <= 112) & (s_ch >= 70) & (v_ch >= 115)
-        gold_rim = (h_ch >= 14) & (h_ch <= 36) & (s_ch >= 90) & (v_ch >= 130)
+        gold_rim = (h_ch >= 14) & (h_ch <= 36) & (s_ch >= 80) & (v_ch >= 120)
+        gold_ratio = float(gold_rim.mean())
         accent_ratio = float((cyan_teal | gold_rim).mean())
         dark_fill_ratio = float((v_ch <= 135).mean())
 
-        is_active = (
+        gold_ue5_active = (
+            v_span >= 70.0
+            and gold_ratio >= 0.14
+            and dark_fill_ratio >= 0.25
+        )
+        cyan_white_active = (
             v_span >= 80.0
             and (0.012 <= white_ratio <= 0.55)
             and accent_ratio >= 0.04
             and dark_fill_ratio >= 0.25
         )
+        is_active = gold_ue5_active or cyan_white_active
         if is_active:
-            span_sc = min(1.0, (v_span - 60.0) / 110.0)
-            accent_sc = min(1.0, accent_ratio / 0.16)
-            white_sc = min(1.0, white_ratio / 0.06)
-            conf = max(0.55, min(0.99, 0.40 * span_sc + 0.35 * accent_sc + 0.25 * white_sc))
+            span_sc = min(1.0, (v_span - 55.0) / 110.0)
+            accent_sc = min(1.0, max(accent_ratio / 0.16, gold_ratio / 0.22))
+            icon_sc = min(1.0, max(white_ratio / 0.06, gold_ratio / 0.20))
+            conf = max(0.55, min(0.99, 0.38 * span_sc + 0.37 * accent_sc + 0.25 * icon_sc))
             return True, round(float(conf), 3)
 
         dim_conf = max(
@@ -1634,10 +1660,10 @@ class AugmentModalScanner:
             return None
         s = max(0.4, float(hud_scale or 1.0))
 
-        sy0 = int(round(ch * 0.33))
-        sy1 = int(round(ch * 0.58))
-        sx0 = int(round(cw * 0.06))
-        sx1 = int(round(cw * 0.94))
+        sy0 = int(round(ch * 0.47))
+        sy1 = int(round(ch * 0.65))
+        sx0 = int(round(cw * 0.13))
+        sx1 = int(round(cw * 0.87))
         if sy1 - sy0 < 12 or sx1 - sx0 < 20:
             return None
 
