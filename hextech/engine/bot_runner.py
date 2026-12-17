@@ -877,7 +877,7 @@ class BotRunner(QObject):
                 # Mode A: Unified 26-Op Computer-Use Closed-Loop Autoplay (requires BOTH auto_running & agent_autoplay_enabled!)
                 if self.auto_running and self.agent_autoplay_enabled and not self.xa_running:
                     now = time.time()
-                    if (now - last_agent_step_ts) >= max(0.28, self.cfg.roll_delay_ms / 1000.0):
+                    if (now - last_agent_step_ts) >= max(0.65, self.cfg.roll_delay_ms / 1000.0):
                         # Advance tick timestamp immediately to prevent busy-spin when nothing to do!
                         last_agent_step_ts = now
                         phase = self._compute_active_phase()
@@ -1080,11 +1080,11 @@ class BotRunner(QObject):
                                     if info["reached_3star"]:
                                         self._remove_target_champ(ck)
                                         self.emit_log(f"⭐⭐⭐ [{info['display_name']}] đã đủ 9/9 bản sao — tự bỏ chọn!")
-                                    time.sleep(0.04)
+                                    time.sleep(0.18)
 
                             # Roll / Xả Vàng logic (verify shop diff on Xả Vàng so locked/empty gold always auto-stops!)
                             now = time.time()
-                            delay_s = max(0.12, self.cfg.roll_delay_ms / 1000.0)
+                            delay_s = max(0.35, self.cfg.roll_delay_ms / 1000.0)
                             if not bought_any and (now - last_roll_ts) >= delay_s:
                                 if self.xa_running:
                                     if self.current_gold is not None and self.current_gold < 2:

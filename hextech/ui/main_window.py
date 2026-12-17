@@ -609,8 +609,8 @@ class HextechMainWindow(QMainWindow):
         pl.addLayout(r_spd)
 
         self.roll_slider = QSlider(Qt.Orientation.Horizontal)
-        self.roll_slider.setRange(120, 800)
-        self.roll_slider.setValue(self.cfg.roll_delay_ms)
+        self.roll_slider.setRange(300, 2000)
+        self.roll_slider.setValue(max(300, min(2000, int(self.cfg.roll_delay_ms))))
         self.roll_slider.valueChanged.connect(self._on_roll_delay_changed)
         pl.addWidget(self.roll_slider)
         lay.addWidget(param_card)

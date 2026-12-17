@@ -317,9 +317,9 @@ class TFTActionController:
         self,
         x: int,
         y: int,
-        hold_s: float = 0.024,
+        hold_s: float = 0.055,
         restore_cursor: bool = False,
-        pre_settle_s: float = 0.022,
+        pre_settle_s: float = 0.060,
         require_foreground: bool = True,
     ) -> bool:
         with self._input_lock:
@@ -348,7 +348,7 @@ class TFTActionController:
         self,
         x: int,
         y: int,
-        hold_s: float = 0.026,
+        hold_s: float = 0.055,
         require_foreground: bool = True,
     ) -> bool:
         with self._input_lock:
@@ -357,7 +357,7 @@ class TFTActionController:
             if require_foreground and not self.roi.is_tft_foreground():
                 return False
             self._set_cursor(x, y)
-            time.sleep(0.018)
+            time.sleep(0.055)
             if self.safe_mode or (require_foreground and not self.roi.is_tft_foreground()):
                 return False
             _send_mouse_flag(MOUSEEVENTF_RIGHTDOWN)
@@ -373,9 +373,9 @@ class TFTActionController:
         self,
         src_xy: Tuple[int, int],
         dst_xy: Tuple[int, int],
-        steps: int = 10,
-        duration_s: float = 0.11,
-        arrival_hold_s: float = 0.046,
+        steps: int = 16,
+        duration_s: float = 0.24,
+        arrival_hold_s: float = 0.080,
         require_foreground: bool = True,
     ) -> bool:
         """Smoothstep UE5-tuned drag-and-drop with >45px user-wrench abort & guaranteed LEFTUP release."""
@@ -386,7 +386,7 @@ class TFTActionController:
                 return False
             sx, sy = self._set_cursor(*src_xy)
             dx, dy = self.roi.clamp_point(*dst_xy)
-            time.sleep(0.024)
+            time.sleep(0.055)
             if self.safe_mode or (require_foreground and not self.roi.is_tft_foreground()):
                 return False
 
@@ -395,7 +395,7 @@ class TFTActionController:
                 _send_mouse_flag(MOUSEEVENTF_LEFTDOWN)
                 self._mark_bot_input()
                 mouse_down = True
-                time.sleep(0.028)
+                time.sleep(0.055)
                 n_steps = max(1, int(steps))
                 dt = max(0.006, duration_s / n_steps)
                 expected_xy = (sx, sy)
@@ -451,14 +451,14 @@ class TFTActionController:
                     sc = 0
             if vk:
                 try:
-                    if _send_vk_scancode_key(vk, sc, hold_s=0.030):
+                    if _send_vk_scancode_key(vk, sc, hold_s=0.055):
                         self._mark_bot_input()
                         return True
                 except Exception:
                     pass
             if sc:
                 try:
-                    if _send_scancode_key(sc, hold_s=0.030):
+                    if _send_scancode_key(sc, hold_s=0.055):
                         self._mark_bot_input()
                         return True
                 except Exception:
@@ -483,32 +483,32 @@ class TFTActionController:
         return self.left_click(
             r[0] + r[2] // 2,
             r[1] + r[3] // 2,
-            hold_s=0.024,
+            hold_s=0.055,
             restore_cursor=restore_cursor,
         )
 
     def press_roll(self, btn_xy: Optional[Tuple[int, int]] = None) -> bool:
         if btn_xy is not None:
-            return self.left_click(btn_xy[0], btn_xy[1], hold_s=0.024, restore_cursor=False)
+            return self.left_click(btn_xy[0], btn_xy[1], hold_s=0.055, restore_cursor=False)
         return self.press_key("d")
 
     def press_roll_or_click(self, roll_btn_xy: Optional[Tuple[int, int]] = None) -> bool:
         if roll_btn_xy is not None:
-            return self.left_click(roll_btn_xy[0], roll_btn_xy[1], hold_s=0.024, restore_cursor=False)
+            return self.left_click(roll_btn_xy[0], roll_btn_xy[1], hold_s=0.055, restore_cursor=False)
         return self.press_key("d")
 
     def press_buy_xp(self, btn_xy: Optional[Tuple[int, int]] = None) -> bool:
         if btn_xy is not None:
-            return self.left_click(btn_xy[0], btn_xy[1], hold_s=0.024, restore_cursor=False)
+            return self.left_click(btn_xy[0], btn_xy[1], hold_s=0.055, restore_cursor=False)
         return self.press_key("f")
 
     def press_buy_xp_or_click(self, xp_btn_xy: Optional[Tuple[int, int]] = None) -> bool:
         if xp_btn_xy is not None:
-            return self.left_click(xp_btn_xy[0], xp_btn_xy[1], hold_s=0.024, restore_cursor=False)
+            return self.left_click(xp_btn_xy[0], xp_btn_xy[1], hold_s=0.055, restore_cursor=False)
         return self.press_key("f")
 
     def toggle_shop_lock(self, lock_xy: Tuple[int, int]) -> bool:
-        return self.left_click(lock_xy[0], lock_xy[1], hold_s=0.024, restore_cursor=True)
+        return self.left_click(lock_xy[0], lock_xy[1], hold_s=0.055, restore_cursor=True)
 
     def sell_at_point(self, xy: Tuple[int, int]) -> bool:
         with self._input_lock:
@@ -517,7 +517,7 @@ class TFTActionController:
             sc = float(self.roi.last_window.get("scale") or 1.0)
             torso_xy = (int(xy[0]), int(round(xy[1] - 24 * sc)))
             self._set_cursor(torso_xy[0], torso_xy[1])
-            time.sleep(0.050)
+            time.sleep(0.080)
             return self.press_key("e")
 
     def deploy_bench_to_board(self, bench_xy: Tuple[int, int], hex_xy: Tuple[int, int]) -> bool:
@@ -534,7 +534,7 @@ class TFTActionController:
         # Aim slightly above hex foot center (~24px * scale) to hit 3D unit body reliably
         sc = float(self.roi.last_window.get("scale") or 1.0)
         torso_xy = (unit_xy[0], int(round(unit_xy[1] - 24 * sc)))
-        return self.drag_ue5(item_xy, torso_xy, duration_s=0.11, arrival_hold_s=0.046)
+        return self.drag_ue5(item_xy, torso_xy, duration_s=0.24, arrival_hold_s=0.080)
 
     def craft_item_pair_on_unit(
         self,
@@ -553,7 +553,7 @@ class TFTActionController:
             if not ok1:
                 return False
             self.last_craft_consumed_slots.append(hi)
-            time.sleep(0.13)
+            time.sleep(0.24)
             if not self.can_act():
                 return False
             ok2 = self.equip_item_to_unit(item_centers[lo], unit_xy)
@@ -563,32 +563,32 @@ class TFTActionController:
 
     def open_anvil_slot(self, item_xy: Tuple[int, int], arena_center_xy: Tuple[int, int]) -> bool:
         """Drag an Item/Component Anvil onto arena center to pop open the Armory picker."""
-        return self.drag_ue5(item_xy, arena_center_xy, duration_s=0.11, arrival_hold_s=0.046)
+        return self.drag_ue5(item_xy, arena_center_xy, duration_s=0.24, arrival_hold_s=0.080)
 
     def pick_armory_slot(self, armory_xy: Tuple[int, int]) -> bool:
-        return self.left_click(armory_xy[0], armory_xy[1], hold_s=0.025)
+        return self.left_click(armory_xy[0], armory_xy[1], hold_s=0.055)
 
     def pick_augment(self, click_xy: Tuple[int, int]) -> bool:
-        return self.left_click(click_xy[0], click_xy[1], hold_s=0.025)
+        return self.left_click(click_xy[0], click_xy[1], hold_s=0.055)
 
     def reroll_augment(self, reroll_xy: Tuple[int, int]) -> bool:
-        return self.left_click(reroll_xy[0], reroll_xy[1], hold_s=0.024)
+        return self.left_click(reroll_xy[0], reroll_xy[1], hold_s=0.055)
 
     def inspect_unit_at(self, unit_xy: Tuple[int, int]) -> bool:
         sc = float(self.roi.last_window.get("scale") or 1.0)
-        return self.right_click(unit_xy[0], int(round(unit_xy[1] - 24 * sc)), hold_s=0.024)
+        return self.right_click(unit_xy[0], int(round(unit_xy[1] - 24 * sc)), hold_s=0.055)
 
     def close_inspect_panel(self, blank_top_left_xy: Tuple[int, int]) -> bool:
         """Left-click neutral top-left sky area to dismiss Inspect without moving Tactician."""
-        return self.left_click(blank_top_left_xy[0], blank_top_left_xy[1], hold_s=0.020, restore_cursor=True)
+        return self.left_click(blank_top_left_xy[0], blank_top_left_xy[1], hold_s=0.045, restore_cursor=True)
 
     def carousel_move_to(self, wp_xy: Tuple[int, int]) -> bool:
-        return self.right_click(wp_xy[0], wp_xy[1], hold_s=0.024)
+        return self.right_click(wp_xy[0], wp_xy[1], hold_s=0.055)
 
     def pickup_orb(self, xy: Tuple[int, int]) -> bool:
         if not self.can_act():
             return False
-        return self.right_click(xy[0], xy[1], hold_s=0.024)
+        return self.right_click(xy[0], xy[1], hold_s=0.055)
 
     def scout_next_board(self) -> bool:
         return self.press_key("3")
@@ -622,5 +622,5 @@ class TFTActionController:
                     handled.add((r, c))
                     handled.add(mirror_rc)
                     swaps += 1
-                    time.sleep(0.050)
+                    time.sleep(0.140)
             return swaps
