@@ -154,6 +154,11 @@ class FloatingLiquidOverlay(QWidget):
         self.btn_qwen.clicked.connect(self.runner.toggle_qwen)
         r1.addWidget(self.btn_qwen)
 
+        self.btn_agent = self._pill_btn("🤖 SHADOW", "#34D399")
+        self.btn_agent.setToolTip("Shadow Agent HUD (vẽ mũi tên 22+ thao tác Computer-Use trong Safe Mode; bấm chạy Auto Agent khi đã tắt Safe Mode)")
+        self.btn_agent.clicked.connect(self._on_agent_btn_clicked)
+        r1.addWidget(self.btn_agent)
+
         self.btn_flex = self._pill_btn("🎯 FLEX", "#6EE7B7")
         self.btn_flex.clicked.connect(self.runner.toggle_flex)
         r1.addWidget(self.btn_flex)
@@ -486,6 +491,12 @@ class FloatingLiquidOverlay(QWidget):
             self.manual_owned.add(ck)
         self.refresh_target_strip()
 
+    def _on_agent_btn_clicked(self) -> None:
+        if self.runner.safe_mode:
+            self.runner.toggle_shadow_hud()
+        else:
+            self.runner.toggle_agent_autoplay()
+
     def set_safe_mode_visual(self, safe: bool) -> None:
         if safe:
             self.safe_badge.setText("🛡️ SAFE")
@@ -496,6 +507,7 @@ class FloatingLiquidOverlay(QWidget):
             for b in (self.btn_auto, self.btn_xa, self.btn_roll, self.btn_orb):
                 b.setVisible(False)
             self.btn_flip.setText("⇄ LẬT HUD")
+            self.btn_agent.setText("🤖 SHADOW: BẬT" if self.runner.shadow_hud_enabled else "🤖 SHADOW")
         else:
             self.safe_badge.setText("⚠️ AUTO")
             self.safe_badge.setStyleSheet(
@@ -505,6 +517,7 @@ class FloatingLiquidOverlay(QWidget):
             for b in (self.btn_auto, self.btn_xa, self.btn_roll, self.btn_orb):
                 b.setVisible(True)
             self.btn_flip.setText(f"⇄ ĐẢO ({self.cfg.hotkey_dao.upper()})")
+            self.btn_agent.setText("🤖 AGENT: BẬT" if self.runner.agent_autoplay_enabled else "🤖 AGENT")
 
     def update_status(self, st: dict) -> None:
         g = st.get("gold")
@@ -517,6 +530,10 @@ class FloatingLiquidOverlay(QWidget):
         self.btn_orb.setText("NHẶT: BẬT" if st.get("orb") else "✨ NHẶT ĐỒ")
         self.btn_qwen.setText("QWEN: BẬT" if st.get("qwen") else "🧠 QWEN")
         self.btn_flex.setText("FLEX: BẬT" if st.get("flex") else "🎯 FLEX")
+        if st.get("safe_mode"):
+            self.btn_agent.setText("🤖 SHADOW: BẬT" if st.get("shadow_hud", True) else "🤖 SHADOW")
+        else:
+            self.btn_agent.setText("🤖 AGENT: BẬT" if st.get("agent_auto") else "🤖 AGENT")
 
     def update_pool_summary(self, summary: dict) -> None:
         odds = summary.get("roll_odds") or {}

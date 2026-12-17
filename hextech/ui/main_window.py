@@ -514,6 +514,14 @@ class HextechMainWindow(QMainWindow):
         self.row_auto_roi = ToggleRow("Tự nhận Shop & Vàng (TFT)", self.cfg.auto_roi_standalone)
         self.row_auto_roi.switch.toggled.connect(self._on_auto_roi_chk)
         tl.addWidget(self.row_auto_roi)
+
+        self.row_shadow_hud = ToggleRow(
+            "Mũi tên Agent (22 thao tác)",
+            self.cfg.agent_shadow_hud,
+            tooltip="Shadow Dry-Run HUD: vẽ mũi tên kế hoạch 22+ thao tác Computer-Use lên sân TFT (0 click trong Safe Mode).",
+        )
+        self.row_shadow_hud.switch.toggled.connect(self._on_shadow_hud_chk)
+        tl.addWidget(self.row_shadow_hud)
         lay.addWidget(tog_card)
 
         lay.addStretch()
@@ -1150,6 +1158,12 @@ class HextechMainWindow(QMainWindow):
             else "✂️ Đã chuyển sang chế độ vùng kẻ tay (F7/F8)."
         )
 
+    def _on_shadow_hud_chk(self, checked: bool) -> None:
+        if self.runner.shadow_hud_enabled != checked:
+            self.runner.toggle_shadow_hud()
+        if self.hud_manager:
+            self.hud_manager.set_shadow_hud_enabled(checked)
+
     def _switch_lang(self) -> None:
         self.cfg.language = "en" if self.cfg.language == "vi" else "vi"
         self.cfg.save()
@@ -1266,6 +1280,7 @@ class HextechMainWindow(QMainWindow):
         g_str = str(st["gold"]) if st["gold"] is not None else "--"
         if st.get("safe_mode"):
             self.status_lbl.setText(f"🛡️ SAFE CO-PILOT  •  VÀNG {g_str}  •  ECO {st['eco']}")
+            self.row_shadow_hud.switch.setChecked(bool(st.get("shadow_hud", True)))
             if self.floating_overlay:
                 self.floating_overlay.update_status(st)
             return
@@ -1303,6 +1318,7 @@ class HextechMainWindow(QMainWindow):
             self.btn_xa.setText(f"  XẢ VÀNG  [{self.cfg.hotkey_xa.upper()}]")
 
         self.row_auto_roll.switch.setChecked(bool(st.get("roll", False)))
+        self.row_shadow_hud.switch.setChecked(bool(st.get("shadow_hud", True)))
         if self.floating_overlay:
             self.floating_overlay.update_status(st)
 

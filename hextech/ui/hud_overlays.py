@@ -356,9 +356,12 @@ class HUDManager:
     """Manages all 6 click-through in-game HUD overlays cleanly from the GUI thread."""
 
     def __init__(self, cfg: BotConfig, runner: BotRunner) -> None:
+        from ..agent.shadow_hud import ShadowAgentHUD
+
         self.cfg = cfg
         self.runner = runner
         self.pool_enabled = cfg.show_pool_hud
+        self.shadow_hud_enabled = cfg.agent_shadow_hud
         self.board_grid_visible = False
         self._ghost_map: Dict[Tuple[int, int], str] = {}
 
@@ -368,11 +371,18 @@ class HUDManager:
         self.scout_toast = ScoutToastHUD()
         self.augment_overlay = CardTagOverlay()
         self.armory_overlay = CardTagOverlay()
+        self.shadow_hud = ShadowAgentHUD()
 
         self.runner.pool_hud_signal.connect(self._on_pool_update)
         self.runner.item_hud_signal.connect(self._on_item_advice)
         self.runner.augment_hud_signal.connect(self._on_augment_tags)
         self.runner.scout_toast_signal.connect(self._on_scout_report)
+        self.runner.shadow_plan_signal.connect(self._on_shadow_plan)
+
+    def set_shadow_hud_enabled(self, enabled: bool) -> None:
+        self.shadow_hud_enabled = bool(enabled)
+        if not self.shadow_hud_enabled:
+            self.shadow_hud.hide()
 
     def set_pool_hud_enabled(self, enabled: bool) -> None:
         self.pool_enabled = enabled
@@ -417,6 +427,17 @@ class HUDManager:
     def _on_scout_report(self, report: Dict[str, Any]) -> None:
         self.scout_toast.show_report(self.runner.roi.last_window, report)
 
+    def _on_shadow_plan(self, payload: Dict[str, Any]) -> None:
+        if not self.shadow_hud_enabled:
+            self.shadow_hud.hide()
+            return
+        self.shadow_hud.set_plan(
+            payload.get("window") or {},
+            payload.get("actions") or [],
+            phase=str(payload.get("phase") or "planning"),
+            safe_mode=bool(payload.get("safe_mode", True)),
+        )
+
     def close_all(self) -> None:
         for ov in (
             self.pool_overlay,
@@ -425,5 +446,6 @@ class HUDManager:
             self.scout_toast,
             self.augment_overlay,
             self.armory_overlay,
+            self.shadow_hud,
         ):
             ov.close()

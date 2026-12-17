@@ -1,0 +1,369 @@
+"""Closed-Loop Computer-Use Executor with Pre-Action Invariants, Post-Action Vision Verification & Anti-Loop Watchdog."""
+
+from __future__ import annotations
+
+import time
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+from ..engine.controller import TFTActionController
+from ..engine.game_state import TFTGameStateTracker
+from ..vision.capture import grab_region_bgr
+from ..vision.ocr import TFTOcrEngine
+from ..vision.scanners import BoardVisionScanner, ShopTemplateScanner
+from .actions import ActionInvariantValidator, ActionResult, ActionType, AgentAction
+from .som_grounder import SetOfMarksGrounder
+
+
+class ClosedLoopExecutor:
+    """Executes grounded symbolic TFT actions with:
+      1) Anti-Loop Watchdog (3 consecutive failures -> 5s signature cooldown)
+      2) Hard Gameplay Invariant Gate (ActionInvariantValidator)
+      3) Safe Co-Pilot / Shadow Dry-Run Lock (0 Win32 inputs when safe_mode or shadow_only)
+      4) Human Cursor Hand-Yield (LMB + 350ms idle grace)
+      5) Post-Action Vision Verification (re-capture shop slot / board HP count / shop diff)
+    """
+
+    def __init__(
+        self,
+        controller: TFTActionController,
+        grounder: SetOfMarksGrounder,
+        state: TFTGameStateTracker,
+        grab_fn: Optional[Callable[[Sequence[int]], Optional[np.ndarray]]] = None,
+        enable_vision_verify: bool = True,
+        shop_scanner: Optional[ShopTemplateScanner] = None,
+        board_scanner: Optional[BoardVisionScanner] = None,
+        ocr: Optional[TFTOcrEngine] = None,
+        shadow_only: bool = True,
+        cooldown_seconds: float = 5.0,
+        max_failures_before_cooldown: int = 3,
+    ) -> None:
+        self.controller = controller
+        self.grounder = grounder
+        self.state = state
+        self._grab_fn = grab_fn if grab_fn is not None else (grab_region_bgr if enable_vision_verify else None)
+        self.shop_scanner = shop_scanner
+        self.board_scanner = board_scanner or BoardVisionScanner()
+        self.ocr = ocr
+        self.shadow_only = bool(shadow_only)
+        self.cooldown_seconds = float(cooldown_seconds)
+        self.max_failures_before_cooldown = int(max_failures_before_cooldown)
+
+        self.max_board_override: Optional[int] = None
+        self.bench_full_detected: bool = False
+        self.history: List[ActionResult] = []
+        self._fail_counts: Dict[str, int] = {}
+        self._cooldowns: Dict[str, float] = {}
+
+    def is_in_cooldown(self, signature: str, now: Optional[float] = None) -> bool:
+        t = time.time() if now is None else now
+        exp = self._cooldowns.get(signature, 0.0)
+        if t < exp:
+            return True
+        if signature in self._cooldowns:
+            del self._cooldowns[signature]
+        return False
+
+    def record_failure(self, signature: str, now: Optional[float] = None) -> bool:
+        """Increment consecutive failure counter; returns True if cooldown was just triggered."""
+        t = time.time() if now is None else now
+        cnt = self._fail_counts.get(signature, 0) + 1
+        if cnt >= self.max_failures_before_cooldown:
+            self._cooldowns[signature] = t + self.cooldown_seconds
+            self._fail_counts[signature] = 0
+            return True
+        self._fail_counts[signature] = cnt
+        return False
+
+    def record_success(self, signature: str) -> None:
+        self._fail_counts.pop(signature, None)
+        self._cooldowns.pop(signature, None)
+
+    def _record_history(self, result: ActionResult) -> ActionResult:
+        self.history.append(result)
+        if len(self.history) > 50:
+            self.history = self.history[-50:]
+        return result
+
+    def _grab_rect(self, rect: Optional[List[int]]) -> Optional[np.ndarray]:
+        if self._grab_fn is None or not rect or len(rect) != 4:
+            return None
+        try:
+            return self._grab_fn([int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3])])
+        except Exception:
+            return None
+
+    def step(
+        self,
+        action: AgentAction,
+        win: Dict[str, Any],
+        phase: str = "planning",
+        max_board_size: Optional[int] = None,
+        require_foreground: bool = True,
+        log_trajectory: bool = False,
+    ) -> ActionResult:
+        t0 = time.perf_counter()
+        self.grounder.attach_coordinates(win, action)
+        sig = action.signature
+
+        # 1) Anti-Loop Watchdog gate
+        if self.is_in_cooldown(sig):
+            return self._record_history(
+                ActionResult(
+                    action=action,
+                    status="cooldown",
+                    verified=False,
+                    detail=f"Tạm khóa {self.cooldown_seconds:.0f}s (Anti-Loop Watchdog)",
+                    latency_ms=int((time.perf_counter() - t0) * 1000),
+                )
+            )
+
+        # 2) Pre-execution invariant check
+        state_dict = self.state.to_dict()
+        eff_max_board = (
+            max_board_size
+            if max_board_size is not None
+            else (self.max_board_override or max(1, int(state_dict.get("level") or 1)))
+        )
+        ok_inv, inv_reason = ActionInvariantValidator.validate(action, phase, state_dict, eff_max_board)
+        if not ok_inv:
+            return self._record_history(
+                ActionResult(
+                    action=action,
+                    status="blocked_invariant",
+                    verified=False,
+                    detail=inv_reason,
+                    latency_ms=int((time.perf_counter() - t0) * 1000),
+                )
+            )
+
+        # 3) Safe Co-Pilot / Shadow Dry-Run gate (ZERO Win32 inputs)
+        if self.controller.safe_mode or self.shadow_only:
+            return self._record_history(
+                ActionResult(
+                    action=action,
+                    status="dry_run",
+                    verified=True,
+                    detail="Shadow Dry-Run (Safe Co-Pilot ON — 0 click Win32)",
+                    latency_ms=int((time.perf_counter() - t0) * 1000),
+                )
+            )
+
+        # 4) User hand-yield & TFT foreground gate
+        if self.controller.is_user_busy():
+            return self._record_history(
+                ActionResult(
+                    action=action,
+                    status="blocked_user_busy",
+                    verified=False,
+                    detail="Nhường chuột cho người chơi (LMB hoặc vừa di chuyển <350ms)",
+                    latency_ms=int((time.perf_counter() - t0) * 1000),
+                )
+            )
+        if require_foreground and not self.controller.roi.is_tft_foreground():
+            return self._record_history(
+                ActionResult(
+                    action=action,
+                    status="blocked_safe",
+                    verified=False,
+                    detail="Cửa sổ TFT chưa được focus",
+                    latency_ms=int((time.perf_counter() - t0) * 1000),
+                )
+            )
+
+        # 5) Capture pre-action baseline for post-action verification
+        pre_shop = self._grab_rect(win.get("shop_rect")) if action.action_type == ActionType.ROLL_SHOP else None
+        pre_board_count: Optional[int] = None
+        if action.action_type == ActionType.DEPLOY_BENCH_TO_BOARD and self._grab_fn is not None:
+            b_img = self._grab_rect(win.get("board_scan_rect"))
+            if b_img is not None:
+                bars = self.board_scanner.detect_green_hp_bars(b_img, scale=float(win.get("scale") or 1.0))
+                pre_board_count = len(bars)
+
+        # 6) Dispatch symbolic action to TFTActionController
+        dispatched, dispatch_detail = self._dispatch(action, win)
+        if not dispatched:
+            triggered = self.record_failure(sig)
+            return self._record_history(
+                ActionResult(
+                    action=action,
+                    status="cooldown" if triggered else "failed_verify",
+                    verified=False,
+                    detail=dispatch_detail or "Không thể gửi thao tác tới TFT",
+                    latency_ms=int((time.perf_counter() - t0) * 1000),
+                )
+            )
+
+        # 7) Post-action vision verification & state reconciliation
+        verified, verify_detail = self._verify_and_update_state(action, win, pre_shop, pre_board_count)
+        if verified:
+            self.record_success(sig)
+        else:
+            self.record_failure(sig)
+
+        result = ActionResult(
+            action=action,
+            status="executed" if verified else "failed_verify",
+            verified=verified,
+            detail=verify_detail,
+            latency_ms=int((time.perf_counter() - t0) * 1000),
+        )
+        if log_trajectory:
+            try:
+                self.state.append_jsonl_record({
+                    "type": action.action_type.value,
+                    "params": action.params,
+                    "label": action.label,
+                    "status": result.status,
+                    "verified": result.verified,
+                })
+            except Exception:
+                pass
+        return self._record_history(result)
+
+    def _dispatch(self, action: AgentAction, win: Dict[str, Any]) -> Tuple[bool, str]:
+        at = action.action_type
+        p = action.params
+        c = self.controller
+
+        if at == ActionType.BUY_SHOP:
+            return c.buy_shop_slot(int(p.get("slot", 0)), win.get("shop_slots") or []), "Mua tướng trong Shop"
+        if at == ActionType.ROLL_SHOP:
+            return c.press_roll(), "Nhấn phím D đổi Shop"
+        if at == ActionType.BUY_XP:
+            return c.press_buy_xp(), "Nhấn phím F mua XP"
+        if at == ActionType.LOCK_SHOP:
+            return (c.toggle_shop_lock(action.dst_xy) if action.dst_xy else False), "Khóa/Mở khóa Shop"
+        if at in (ActionType.SELL_BENCH, ActionType.SELL_BOARD):
+            return (c.sell_at_point(action.dst_xy) if action.dst_xy else False), "Bán tướng bằng phím E"
+        if at == ActionType.DEPLOY_BENCH_TO_BOARD:
+            if not (action.src_xy and action.dst_xy):
+                return False, "Thiếu tọa độ Bench/Hex"
+            return c.deploy_bench_to_board(action.src_xy, action.dst_xy), "Kéo tướng từ Bench lên sân"
+        if at == ActionType.BENCH_FROM_BOARD:
+            if not (action.src_xy and action.dst_xy):
+                return False, "Thiếu tọa độ Hex/Bench"
+            return c.bench_from_board(action.src_xy, action.dst_xy), "Kéo tướng từ sân về Bench"
+        if at == ActionType.SWAP_BOARD_UNITS:
+            if not (action.src_xy and action.dst_xy):
+                return False, "Thiếu tọa độ 2 ô Hex"
+            return c.swap_board_units(action.src_xy, action.dst_xy), "Đổi vị trí 2 ô trên sân"
+        if at == ActionType.MIRROR_BOARD:
+            occ = [tuple(x) for x in (p.get("occupied_hexes") or [])]
+            swaps = c.mirror_board_units(occ, win.get("board_hexes") or {})
+            return swaps > 0, f"Lật cánh {swaps} cặp tướng"
+        if at == ActionType.INSPECT_UNIT:
+            return (c.inspect_unit_at(action.dst_xy) if action.dst_xy else False), "Chuột phải soi thông tin tướng"
+        if at == ActionType.CLOSE_INSPECT:
+            return (c.close_inspect_panel(action.dst_xy) if action.dst_xy else False), "Đóng bảng Inspect"
+        if at in (
+            ActionType.EQUIP_ITEM,
+            ActionType.USE_MAGNETIC_REMOVER,
+            ActionType.USE_REFORGER,
+            ActionType.USE_DUPLICATOR,
+        ):
+            if not (action.src_xy and action.dst_xy):
+                return False, "Thiếu tọa độ đồ/tướng"
+            # Note: controller.equip_item_to_unit adds -24*sc torso offset, so pass foot point!
+            foot_xy = self.grounder.resolve_unit_point(win, str(p.get("zone", "board")), p.get("loc", (0, 0)), torso=False)
+            return c.equip_item_to_unit(action.src_xy, foot_xy or action.dst_xy), f"Thao tác trang bị ({at.value})"
+        if at == ActionType.CRAFT_BIS_PAIR:
+            foot_xy = self.grounder.resolve_unit_point(win, str(p.get("zone", "board")), p.get("loc", (0, 0)), torso=False)
+            if not foot_xy:
+                return False, "Thiếu tọa độ tướng nhận đồ"
+            centers = self.grounder.item_centers(win)
+            return (
+                c.craft_item_pair_on_unit(int(p.get("slot_a", 0)), int(p.get("slot_b", 1)), centers, foot_xy),
+                "Ghép 2 mảnh đồ BIS (thứ tự giảm dần)",
+            )
+        if at == ActionType.OPEN_ANVIL:
+            if not (action.src_xy and action.dst_xy):
+                return False, "Thiếu tọa độ gói trang bị"
+            return c.open_anvil_slot(action.src_xy, action.dst_xy), "Kéo gói trang bị ra giữa sân"
+        if at == ActionType.PICK_ARMORY:
+            return (c.pick_armory_slot(action.dst_xy) if action.dst_xy else False), "Chọn món trong Lò Rèn"
+        if at == ActionType.PICK_AUGMENT:
+            return (c.pick_augment(action.dst_xy) if action.dst_xy else False), "Chọn Lõi Công Nghệ"
+        if at == ActionType.REROLL_AUGMENT:
+            return (c.reroll_augment(action.dst_xy) if action.dst_xy else False), "Đổi Lõi Công Nghệ"
+        if at == ActionType.CAROUSEL_MOVE:
+            return (c.carousel_move_to(action.dst_xy) if action.dst_xy else False), "Điều hướng Đi Chợ"
+        if at == ActionType.PICKUP_ORB:
+            return (c.pickup_orb(action.dst_xy) if action.dst_xy else False), "Nhặt Hộp Báu Vật"
+        if at == ActionType.SCOUT_NEXT_BOARD:
+            return c.scout_next_board(), "Chuyển camera soi nhà đối thủ"
+        if at == ActionType.RETURN_HOME_BOARD:
+            return c.return_home_board(), "Quay về sân nhà [Space]"
+        if at == ActionType.SOM_CLICK:
+            return (c.left_click(action.dst_xy[0], action.dst_xy[1]) if action.dst_xy else False), "Click Set-of-Marks"
+        return False, f"Thao tác chưa hỗ trợ: {at.value}"
+
+    def _verify_and_update_state(
+        self,
+        action: AgentAction,
+        win: Dict[str, Any],
+        pre_shop: Optional[np.ndarray],
+        pre_board_count: Optional[int],
+    ) -> Tuple[bool, str]:
+        at = action.action_type
+        p = action.params
+
+        # Verify BUY_SHOP via post-click shop slot emptiness
+        if at == ActionType.BUY_SHOP:
+            ck = str(p.get("champ_key", ""))
+            slot_idx = int(p.get("slot", 0))
+            slots = win.get("shop_slots") or []
+            if self._grab_fn is not None and 0 <= slot_idx < len(slots) and win.get("found"):
+                time.sleep(0.11)
+                slot_bgr = self._grab_rect(slots[slot_idx])
+                if slot_bgr is not None and not ShopTemplateScanner.is_slot_empty(slot_bgr):
+                    self.bench_full_detected = True
+                    return False, "Ô shop vẫn còn tướng sau khi click (có thể đầy hàng chờ hoặc thiếu vàng)"
+            self.bench_full_detected = False
+            if ck:
+                self.state.record_buy(ck)
+            return True, f"Đã xác minh mua {ck or f'ô {slot_idx + 1}'}"
+
+        # Verify DEPLOY_BENCH_TO_BOARD via green HP bar count increase
+        if at == ActionType.DEPLOY_BENCH_TO_BOARD:
+            b_idx = int(p.get("bench_idx", 0))
+            rc = (int(p.get("row", 0)), int(p.get("col", 0)))
+            is_swap = f"{rc[0]},{rc[1]}" in (self.state.to_dict().get("board") or {})
+            if self._grab_fn is not None and pre_board_count is not None and not is_swap and win.get("found"):
+                time.sleep(0.13)
+                b_img = self._grab_rect(win.get("board_scan_rect"))
+                if b_img is not None:
+                    post_count = len(self.board_scanner.detect_green_hp_bars(b_img, scale=float(win.get("scale") or 1.0)))
+                    if post_count <= pre_board_count:
+                        self.max_board_override = max(1, post_count)
+                        return False, f"Số tướng trên sân không tăng ({post_count}) — giới hạn max_board={self.max_board_override}"
+            self.state.move_unit(("bench", b_idx), ("board", rc))
+            return True, f"Đã đưa tướng từ Bench #{b_idx + 1} lên ({rc[0]},{rc[1]})"
+
+        # Verify ROLL_SHOP via mean pixel delta on shop banner
+        if at == ActionType.ROLL_SHOP:
+            if self._grab_fn is not None and pre_shop is not None and win.get("found"):
+                time.sleep(0.14)
+                post_shop = self._grab_rect(win.get("shop_rect"))
+                if post_shop is not None and post_shop.shape == pre_shop.shape:
+                    diff = float(np.abs(post_shop.astype(np.float32) - pre_shop.astype(np.float32)).mean())
+                    if diff < 3.5:
+                        return False, "Shop không đổi sau khi nhấn D (hết vàng hoặc đang bị khóa)"
+            return True, "Đã xác minh đổi Shop"
+
+        # Local state updates for remaining deterministic moves
+        if at == ActionType.BENCH_FROM_BOARD:
+            rc = (int(p.get("row", 0)), int(p.get("col", 0)))
+            self.state.move_unit(("board", rc), ("bench", int(p.get("bench_idx", 0))))
+        elif at == ActionType.SWAP_BOARD_UNITS:
+            src_rc = (int(p.get("src_row", 0)), int(p.get("src_col", 0)))
+            dst_rc = (int(p.get("dst_row", 0)), int(p.get("dst_col", 0)))
+            self.state.move_unit(("board", src_rc), ("board", dst_rc))
+        elif at == ActionType.USE_MAGNETIC_REMOVER:
+            self.state.clear_unit_items(str(p.get("zone", "board")), p.get("loc"))
+        elif at == ActionType.PICK_AUGMENT and p.get("name"):
+            if p["name"] not in self.state.augments_picked:
+                self.state.augments_picked.append(str(p["name"]))
+
+        return True, f"Đã thực thi {action.label or at.value}"

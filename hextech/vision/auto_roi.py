@@ -184,6 +184,16 @@ class TFTAutoROI:
         xp_rect = bottom_hud_rect(-582, 882, 88, 32)
         streak_rect = bottom_hud_rect(42, 878, 62, 34)
 
+        # Computer-Use HUD button centers (UE5 Bottom-Center scaled)
+        xp_btn_rect = bottom_hud_rect(-692, 924, 198, 66)
+        roll_btn_rect = bottom_hud_rect(-692, 1002, 198, 66)
+        shop_lock_rect = bottom_hud_rect(468, 880, 44, 34)
+        xp_btn_pt = (xp_btn_rect[0] + xp_btn_rect[2] // 2, xp_btn_rect[1] + xp_btn_rect[3] // 2)
+        roll_btn_pt = (roll_btn_rect[0] + roll_btn_rect[2] // 2, roll_btn_rect[1] + roll_btn_rect[3] // 2)
+        shop_lock_pt = (shop_lock_rect[0] + shop_lock_rect[2] // 2, shop_lock_rect[1] + shop_lock_rect[3] // 2)
+        arena_center_pt = (int(round(cx)), int(round(top + 560.0 * board_scale)))
+        inspect_close_pt = (int(round(left + 28.0 * hud_scale)), int(round(top + 28.0 * hud_scale)))
+
         # Stage header top-center
         stage_rect = top_hud_rect(-200, 8, 92, 36)
 
@@ -195,6 +205,7 @@ class TFTAutoROI:
         bench_slots = self.compute_bench_slots(left, top, width, height)
         item_slots = self.compute_item_slots(left, top, width, height)
         augment_cards = self.compute_augment_cards(left, top, width, height)
+        armory_slots = self.compute_armory_slots(left, top, width, height)
 
         return {
             "scale": board_scale,
@@ -207,6 +218,14 @@ class TFTAutoROI:
             "level_rect": level_rect,
             "xp_rect": xp_rect,
             "streak_rect": streak_rect,
+            "xp_btn_rect": xp_btn_rect,
+            "roll_btn_rect": roll_btn_rect,
+            "shop_lock_rect": shop_lock_rect,
+            "xp_btn_pt": xp_btn_pt,
+            "roll_btn_pt": roll_btn_pt,
+            "shop_lock_pt": shop_lock_pt,
+            "arena_center_pt": arena_center_pt,
+            "inspect_close_pt": inspect_close_pt,
             "stage_rect": stage_rect,
             "board_scan_rect": board_scan_rect,
             "combat_scan_rect": combat_scan_rect,
@@ -214,6 +233,7 @@ class TFTAutoROI:
             "bench_slots": bench_slots,
             "item_slots": item_slots,
             "augment_cards": augment_cards,
+            "armory_slots": armory_slots,
         }
 
     def compute_board_hexes(
@@ -308,6 +328,25 @@ class TFTAutoROI:
                 "reroll_pt": (card_cx, int(round(cy_ref + 340 * s))),
             })
         return cards
+
+    def compute_armory_slots(self, left: int, top: int, width: int, height: int) -> List[Dict[str, Any]]:
+        """Compute 5 centered Armory / Anvil modal choice cards."""
+        s = min(width / 1920.0, height / 1080.0)
+        cx = left + width / 2.0
+        cy = top + height * 0.52
+        slot_w = int(round(146 * s))
+        slot_h = int(round(200 * s))
+        offsets = [-340.0, -170.0, 0.0, 170.0, 340.0]
+        slots: List[Dict[str, Any]] = []
+        for idx, dx in enumerate(offsets):
+            sx = int(round(cx + dx * s))
+            sy = int(round(cy))
+            slots.append({
+                "index": idx,
+                "rect": [sx - slot_w // 2, sy - slot_h // 2, slot_w, slot_h],
+                "click_pt": (sx, sy),
+            })
+        return slots
 
     def clamp_point(self, x: int, y: int) -> Tuple[int, int]:
         """Clamp mouse coordinates strictly inside the TFT window rectangle."""

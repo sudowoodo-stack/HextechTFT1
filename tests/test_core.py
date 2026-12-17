@@ -13,6 +13,15 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from hextech.agent import (
+    PLANNING_ONLY_ACTIONS,
+    ActionInvariantValidator,
+    ActionType,
+    AgentAction,
+    ClosedLoopExecutor,
+    SetOfMarksGrounder,
+    TacticalFSMPlanner,
+)
 from hextech.config import BotConfig, ensure_dirs
 from hextech.data.game_constants import (
     calc_roll_odds,
@@ -281,6 +290,158 @@ def test_live_metatft_and_planners() -> MetaTFTDatabase:
     return db
 
 
+def test_computer_use_agent_26_ops(db: MetaTFTDatabase) -> None:
+    """Verify all 26 symbolic TFT Computer-Use actions, Invariants, SoM Grounder, FSM Planner & Closed-Loop Executor."""
+    from hextech.engine.controller import TFTActionController
+
+    assert len(list(ActionType)) == 26, f"Expected 26 symbolic ActionTypes, got {len(list(ActionType))}"
+
+    roi = TFTAutoROI()
+    win = roi.compute_rois(0, 0, 1440, 900)
+    win.update({"found": True, "left": 0, "top": 0, "width": 1440, "height": 900})
+    assert "shop_lock_pt" in win and "xp_btn_pt" in win and "roll_btn_pt" in win
+    assert len(win["armory_slots"]) == 5
+
+    # 1) Set-of-Marks Grounder & Annotated SoM Frame
+    grounder = SetOfMarksGrounder()
+    elems = grounder.build_elements(win)
+    assert len(elems) >= 60, f"Expected >=60 SoM anchors, got {len(elems)}"
+    bg = np.full((900, 1440, 3), (24, 18, 12), dtype=np.uint8)
+    som_img, som_shown = grounder.annotate_som_image(bg, win, categories={"shop", "bench", "board", "item", "button"})
+    assert som_img.shape == bg.shape and len(som_shown) >= 50
+    snap_dir = Path(r"C:\Users\IW\.gemini\antigravity\brain\bec7c950-23d8-41df-8aad-20745ae09466\scratch\ui_verify")
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(snap_dir / "clone_som_annotated.png"), som_img)
+
+    # 2) ActionInvariantValidator hard rules
+    base_state = {
+        "gold": 40,
+        "level": 6,
+        "board": {"0,3": {"key": "leona", "star": 2, "items": ["warmogsarmor", "bramblevest"]}},
+        "bench": {
+            "0": {"key": "ahri", "star": 3, "items": []},
+            "1": {"key": "draven", "star": 1, "items": ["infinityedge"]},
+            "2": {"key": "kennen", "star": 1, "items": []},
+        },
+        "item_bench": [{"slot": i, "key": "bfsword"} for i in range(10)],
+    }
+    # Combat locks board actions
+    for blocked_t in (ActionType.DEPLOY_BENCH_TO_BOARD, ActionType.SWAP_BOARD_UNITS, ActionType.USE_MAGNETIC_REMOVER, ActionType.OPEN_ANVIL):
+        ok, _ = ActionInvariantValidator.validate(AgentAction(blocked_t, {"bench_idx": 2, "row": 1, "col": 2}), "combat", base_state, 6)
+        assert not ok, f"{blocked_t} must be blocked in combat"
+    # Combat allows passive BUY_XP / SCOUT_NEXT_BOARD
+    assert ActionInvariantValidator.validate(AgentAction(ActionType.BUY_XP), "combat", base_state, 6)[0] is True
+    assert ActionInvariantValidator.validate(AgentAction(ActionType.SCOUT_NEXT_BOARD), "combat", base_state, 6)[0] is True
+    # Carousel allows only CAROUSEL_MOVE / SOM_CLICK
+    assert ActionInvariantValidator.validate(AgentAction(ActionType.BUY_SHOP, {"slot": 0}), "carousel", base_state, 6)[0] is False
+    assert ActionInvariantValidator.validate(AgentAction(ActionType.CAROUSEL_MOVE), "carousel", base_state, 6)[0] is True
+    # 3★ & itemized sell protection
+    assert ActionInvariantValidator.validate(AgentAction(ActionType.SELL_BENCH, {"bench_idx": 0}), "planning", base_state, 6)[0] is False
+    assert ActionInvariantValidator.validate(AgentAction(ActionType.SELL_BENCH, {"bench_idx": 1}), "planning", base_state, 6)[0] is False
+    assert ActionInvariantValidator.validate(AgentAction(ActionType.SELL_BENCH, {"bench_idx": 2}), "planning", base_state, 6)[0] is True
+    # Magnetic Remover 10-slot overflow guard (10 items + 2 held - 1 = 11 > 10 -> blocked!)
+    assert ActionInvariantValidator.validate(
+        AgentAction(ActionType.USE_MAGNETIC_REMOVER, {"zone": "board", "loc": (0, 3)}), "planning", base_state, 6
+    )[0] is False
+    # Duplicator tier legality (Small <=2g, Lesser <=3g, Large <=5g)
+    assert ActionInvariantValidator.validate(
+        AgentAction(ActionType.USE_DUPLICATOR, {"duplicator_key": "smallchampionduplicator", "unit_cost": 3}), "planning", base_state, 6
+    )[0] is False
+    assert ActionInvariantValidator.validate(
+        AgentAction(ActionType.USE_DUPLICATOR, {"duplicator_key": "lesserchampionduplicator", "unit_cost": 4}), "planning", base_state, 6
+    )[0] is False
+    assert ActionInvariantValidator.validate(
+        AgentAction(ActionType.USE_DUPLICATOR, {"duplicator_key": "championduplicator", "unit_cost": 5}), "planning", base_state, 6
+    )[0] is True
+    # Board capacity guard (1 unit on board, max_board=1 -> empty hex blocked, occupied hex swap allowed)
+    assert ActionInvariantValidator.validate(
+        AgentAction(ActionType.DEPLOY_BENCH_TO_BOARD, {"bench_idx": 2, "row": 1, "col": 1}), "planning", base_state, 1
+    )[0] is False
+    assert ActionInvariantValidator.validate(
+        AgentAction(ActionType.DEPLOY_BENCH_TO_BOARD, {"bench_idx": 2, "row": 0, "col": 3}), "planning", base_state, 1
+    )[0] is True
+
+    # 3) TacticalFSMPlanner across Planning, Combat, Carousel, Augment, Armory, and Lock-Shop scenarios
+    sample_comp = db.comps[0]
+    planner = TacticalFSMPlanner(db, ItemCraftPlanner(db), AugmentAdvisor(db), grounder)
+    st = TFTGameStateTracker()
+    st.update_hud(stage="3-2", hp=82, gold=38, level=6, in_combat=False)
+    c0 = sample_comp.champs[0]
+    c1 = sample_comp.champs[1] if len(sample_comp.champs) > 1 else c0
+    st.set_board_unit(0, 3, c0, star=1)
+    st.set_bench_unit(0, c1, star=1)
+    st.set_bench_unit(1, c0, star=1)
+    st.update_hud(
+        shop=[c0, None, None, None, None],
+        item_bench=[
+            {"slot": 0, "key": "itemanvil"},
+            {"slot": 1, "key": "bfsword"},
+            {"slot": 2, "key": "sparringgloves"},
+            {"slot": 3, "key": "championduplicator"},
+        ],
+    )
+    plan_p = planner.plan(
+        st,
+        win,
+        target_comp=sample_comp,
+        loot_orbs_xy=[(720, 520)],
+        uninspected_hexes=[(1, 2)],
+    )
+    types_p = {a.action_type for a in plan_p}
+    assert ActionType.PICKUP_ORB in types_p
+    assert ActionType.OPEN_ANVIL in types_p
+    assert ActionType.BUY_SHOP in types_p
+    assert ActionType.DEPLOY_BENCH_TO_BOARD in types_p
+    assert any(a.src_xy and a.dst_xy for a in plan_p), "Expected grounded drag arrow coords"
+
+    # Low-gold high-cost target -> LOCK_SHOP
+    st_low = TFTGameStateTracker()
+    st_low.update_hud(stage="3-5", hp=70, gold=1, level=7, shop=[c0, None, None, None, None])
+    high_champ = next((k for k, ch in db.champions.items() if ch.cost >= 4), c0)
+    st_low.update_hud(shop=[high_champ, None, None, None, None])
+    plan_lock = planner.plan(st_low, win, target_champs=[high_champ])
+    assert any(a.action_type == ActionType.LOCK_SHOP for a in plan_lock), f"Expected LOCK_SHOP, got {[a.action_type for a in plan_lock]}"
+
+    # Combat scenario -> ZERO planning-only actions
+    st.update_hud(in_combat=True)
+    plan_c = planner.plan(st, win, target_comp=sample_comp, phase="combat")
+    assert all(a.action_type not in PLANNING_ONLY_ACTIONS for a in plan_c)
+
+    # Carousel scenario
+    plan_car = planner.plan(st, win, target_comp=sample_comp, phase="carousel")
+    assert len(plan_car) == 1 and plan_car[0].action_type == ActionType.CAROUSEL_MOVE
+
+    # Augment + Armory modal scenario
+    plan_mod = planner.plan(
+        st,
+        win,
+        target_comp=sample_comp,
+        phase="planning",
+        augment_choices=["Vay Tạm Ứng", "Thăng Hoa", "Kim Long Lấp Lánh"],
+        armory_items=[{"index": 0, "key": "bfsword"}, {"index": 1, "key": "recurvebow"}, {"index": 2, "key": "chainvest"}],
+    )
+    mod_types = {a.action_type for a in plan_mod}
+    assert ActionType.PICK_AUGMENT in mod_types and ActionType.PICK_ARMORY in mod_types
+
+    # 4) ClosedLoopExecutor: Safe Dry-Run (0 clicks) + Anti-Loop Watchdog (3 failures -> 5s cooldown)
+    safe_ctrl = TFTActionController(roi, safe_mode=True)
+    exec_safe = ClosedLoopExecutor(safe_ctrl, grounder, st, enable_vision_verify=False, shadow_only=True)
+    buy_act = AgentAction(ActionType.BUY_SHOP, {"slot": 0, "champ_key": c0}, label=f"Mua {c0}")
+    res_dry = exec_safe.step(buy_act, win, phase="planning")
+    assert res_dry.status == "dry_run" and res_dry.verified is True
+
+    # Anti-Loop Watchdog test
+    sig = buy_act.signature
+    assert exec_safe.record_failure(sig) is False
+    assert exec_safe.record_failure(sig) is False
+    assert exec_safe.record_failure(sig) is True
+    assert exec_safe.is_in_cooldown(sig) is True
+    res_cd = exec_safe.step(buy_act, win, phase="planning")
+    assert res_cd.status == "cooldown"
+
+    print(f"[PASS] Computer-Use 26-Op Agent (SoM={len(elems)}, Invariants, FSM={len(plan_p)} ops, Safe Dry-Run, Watchdog)")
+
+
 def render_ui_snapshots(db: MetaTFTDatabase) -> None:
     """Render MainWindow, FloatingOverlay, MetaCompPickerDialog, and TacticalBoardDialog to PNGs."""
     # Prefetch icons so champion portraits render crisply!
@@ -340,10 +501,39 @@ def render_ui_snapshots(db: MetaTFTDatabase) -> None:
     board.grab().save(str(snap_dir / "clone_board_panel.png"))
     board.close()
 
+    # Render Shadow Dry-Run HUD preview over synthetic 1440x900 TFT arena
+    from hextech.agent.shadow_hud import ShadowAgentHUD
+
+    sim_win = runner.roi.compute_rois(0, 0, 1440, 900)
+    sim_win.update({"found": True, "left": 0, "top": 0, "width": 1440, "height": 900})
+    sim_state = TFTGameStateTracker()
+    sample_comp = db.comps[0]
+    c0 = sample_comp.champs[0]
+    c1 = sample_comp.champs[1] if len(sample_comp.champs) > 1 else c0
+    sim_state.update_hud(stage="3-2", hp=84, gold=42, level=6, shop=[c0, None, c1, None, None])
+    sim_state.set_board_unit(0, 3, c0, star=2)
+    sim_state.set_bench_unit(2, c1, star=1)
+    sim_state.update_hud(item_bench=[{"slot": 0, "key": "bfsword"}, {"slot": 1, "key": "sparringgloves"}])
+    sim_actions = runner.fsm_planner.plan(sim_state, sim_win, target_comp=sample_comp, phase="planning")
+
+    shadow_hud = ShadowAgentHUD()
+    shadow_hud.set_plan(sim_win, sim_actions, phase="planning", safe_mode=True, force_show=True)
+    app.processEvents()
+    # Composite Shadow HUD over a dark TFT-like arena backdrop so arrows/rings pop clearly in screenshot!
+    from PySide6.QtGui import QColor, QPainter, QPixmap
+
+    backdrop = QPixmap(1440, 900)
+    backdrop.fill(QColor("#0A1322"))
+    painter = QPainter(backdrop)
+    painter.drawPixmap(0, 0, shadow_hud.grab())
+    painter.end()
+    backdrop.save(str(snap_dir / "clone_shadow_hud.png"))
+    shadow_hud.close()
+
     overlay.close()
     hud.close_all()
     win.close()
-    print(f"[PASS] Rendered 4 UI verification screenshots to {snap_dir}")
+    print(f"[PASS] Rendered 5 UI + Shadow HUD verification screenshots to {snap_dir}")
 
 
 if __name__ == "__main__":
@@ -353,5 +543,6 @@ if __name__ == "__main__":
     test_game_state_and_llm_guard()
     database = test_live_metatft_and_planners()
     test_riot_bridge_and_hybrid_shop(database)
+    test_computer_use_agent_26_ops(database)
     render_ui_snapshots(database)
     print("\nALL TESTS PASSED SUCCESSFULLY!")

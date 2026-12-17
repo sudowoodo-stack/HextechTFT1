@@ -599,6 +599,10 @@ class GuideDialog(QDialog):
         • Bấm <b>[{cfg.hotkey_overlay.upper()}]</b> để Ẩn / Hiện Bảng Overlay trượt ở mép trên màn hình.<br/>
         • Giữ chuột trái bất kỳ lúc nào để bot lập tức nhường tay 100%.</p>
 
+        <p><b style="color:#C084FC;">🤖 COMPUTER-USE AGENT (22+ THAO TÁC) &amp; SAFE CO-PILOT</b><br/>
+        • Mặc định <b>Safe Co-Pilot = BẬT</b>: khóa cứng 100% chuột/phím tự động. Bật <b>Mũi tên Agent (Shadow HUD)</b> để xem trực tiếp mũi tên kế hoạch (Mua/Khóa Shop, Kéo lên sân, Xếp bài MetaTFT, Ghép 2 mảnh BIS, Mở gói rèn, Dùng Nam Châm/Búa Rèn/Máy Nhân Bản, Đổi/Chọn Lõi, Nhặt hộp, Đi Chợ) với <b>0 click Win32</b>.<br/>
+        • Khi tắt Safe Mode, Agent tự động nhường tay khi bạn giữ chuột trái hoặc vừa di chuyển chuột trong <b>350ms</b>, xác minh lại thị giác sau hành động và tự khóa vòng lặp 5s nếu thất bại 3 lần.</p>
+
         <p><b style="color:#FBBF24;">⚠️ LƯU Ý KỸ THUẬT</b><br/>
         • Đặt game TFT ở chế độ <b>Không Viền (Borderless)</b> hoặc Cửa sổ để lớp phủ Overlay nổi mượt mà.<br/>
         • Bấm <b>[{cfg.hotkey_cat.upper()}]</b> để cắt nhanh ảnh thẻ tướng vào bộ nhận diện tùy chỉnh nếu cần.</p>

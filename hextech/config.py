@@ -71,6 +71,8 @@ class BotConfig:
 
     # Automation tuning
     safe_copilot_mode: bool = True  # Hard-locks ALL synthetic mouse/keyboard input (100% read-only HUD mode)
+    agent_shadow_hud: bool = True   # Renders Computer-Use planned arrows click-through (0 Win32 clicks in Safe Mode)
+    agent_autoplay_enabled: bool = False  # Full 22+ op Computer-Use Closed-Loop executor (only unlockable outside Safe Mode)
     eco_threshold: int = 50
     roll_delay_ms: int = 280
     auto_accept: bool = False

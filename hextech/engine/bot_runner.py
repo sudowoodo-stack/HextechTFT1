@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import keyboard
 from PySide6.QtCore import QObject, Signal
 
+from ..agent import AgentAction, ClosedLoopExecutor, SetOfMarksGrounder, TacticalFSMPlanner
 from ..config import BotConfig
 from ..data.game_constants import normalize_champ_key
 from ..data.metatft_sync import MetaComp, MetaTFTDatabase
@@ -46,6 +47,7 @@ class BotRunner(QObject):
     scout_toast_signal = Signal(object) # F5 scout report toast payload
     board_scan_signal = Signal(object)  # [(r, c), ...] detected ally units on 28-hex board
     ghost_board_signal = Signal(object) # {(r, c): display_name} MetaTFT positioning ghost
+    shadow_plan_signal = Signal(object) # {window, actions, phase, safe_mode} Computer-Use Shadow Dry-Run HUD
     s_tier_signal = Signal(object)      # [(MetaComp, score, reason), ...] top 3 1-click comps
     teamplanner_changed_signal = Signal()
     hotkey_action_signal = Signal(str)  # UI-thread hotkey actions
@@ -71,9 +73,24 @@ class BotRunner(QObject):
         self.comp_selector = DynamicCompSelector(db)
         self.llm_advisor = QwenLLMAdvisor(log_cb=self.emit_log)
 
+        # Computer-Use Agent Stack (26 Symbolic Ops, SoM Grounder, FSM Planner, Closed-Loop Executor)
+        self.som_grounder = SetOfMarksGrounder()
+        self.fsm_planner = TacticalFSMPlanner(db, self.item_planner, self.augment_advisor, self.som_grounder)
+        self.agent_executor = ClosedLoopExecutor(
+            self.controller,
+            self.som_grounder,
+            self.state,
+            shop_scanner=self.shop_scanner,
+            ocr=self.ocr,
+            shadow_only=True,
+        )
+
         # Runtime state flags
         self._stop_event = threading.Event()
         self.safe_mode = bool(cfg.safe_copilot_mode)
+        self.shadow_hud_enabled = bool(cfg.agent_shadow_hud)
+        self.agent_autoplay_enabled = False if self.safe_mode else bool(cfg.agent_autoplay_enabled)
+        self.agent_executor.shadow_only = self.safe_mode or (not self.agent_autoplay_enabled)
         self.auto_running = False
         self.xa_running = False
         self.auto_roll = False if self.safe_mode else cfg.auto_roll_eco
@@ -81,6 +98,9 @@ class BotRunner(QObject):
         self.flex_enabled = cfg.auto_flex_comp
         self.mirror_flipped = False
         self.enemy_carry_side = "center"
+        self._latest_agent_plan: List[AgentAction] = []
+        self._latest_aug_titles: List[str] = []
+        self._latest_orbs_xy: List[Tuple[int, int]] = []
 
         self.target_champs: List[str] = []
         self.active_comp: Optional[MetaComp] = None
@@ -132,9 +152,11 @@ class BotRunner(QObject):
             self.xa_running = False
             self.auto_roll = False
             self.orb_pickup_enabled = False
-            self.emit_log("🛡️ Đã BẬT Safe Co-Pilot Mode: khóa cứng 100% chuột/phím tự động (chỉ chạy Overlay/HUD đọc dữ liệu).")
+            self.agent_autoplay_enabled = False
+            self.agent_executor.shadow_only = True
+            self.emit_log("🛡️ Đã BẬT Safe Co-Pilot Mode: khóa cứng 100% chuột/phím tự động (Shadow HUD chỉ vẽ mũi tên gợi ý).")
         else:
-            self.emit_log("⚠️ Đã TẮT Safe Co-Pilot Mode: mở khóa các phím Auto (F2/F3/F4/F10). Lưu ý rủi ro điều khoản Riot.")
+            self.emit_log("⚠️ Đã TẮT Safe Co-Pilot Mode: mở khóa các phím Auto & Computer-Use Agent. Lưu ý rủi ro điều khoản Riot.")
         self.cfg.save()
         self.register_hotkeys()
         self._emit_status()
@@ -261,6 +283,34 @@ class BotRunner(QObject):
             self.emit_log("⏹️ Đã TẮT cố vấn chiến thuật Qwen3 (chạy thuần Rule + MetaTFT).")
         self._emit_status()
 
+    def toggle_shadow_hud(self) -> None:
+        self.shadow_hud_enabled = not self.shadow_hud_enabled
+        self.cfg.agent_shadow_hud = self.shadow_hud_enabled
+        self.cfg.save()
+        if self.shadow_hud_enabled:
+            self.emit_log("🤖 Đã BẬT Shadow Agent HUD: hiển thị mũi tên kế hoạch 22+ thao tác Computer-Use (0 click trong Safe Mode).")
+        else:
+            self.shadow_plan_signal.emit({"window": {"found": False}, "actions": [], "phase": "planning", "safe_mode": self.safe_mode})
+            self.emit_log("⏹️ Đã TẮT Shadow Agent HUD.")
+        self._emit_status()
+
+    def toggle_agent_autoplay(self) -> None:
+        if self.safe_mode:
+            self.agent_autoplay_enabled = False
+            self.agent_executor.shadow_only = True
+            self.emit_log("🛡️ Safe Co-Pilot đang BẬT — Agent chỉ chạy chế độ Shadow Dry-Run (0 click). Tắt Safe Mode nếu muốn chạy Auto Agent.")
+            self._emit_status()
+            return
+        self.agent_autoplay_enabled = not self.agent_autoplay_enabled
+        self.cfg.agent_autoplay_enabled = self.agent_autoplay_enabled
+        self.agent_executor.shadow_only = not self.agent_autoplay_enabled
+        self.cfg.save()
+        if self.agent_autoplay_enabled:
+            self.emit_log("🤖 Đã BẬT Computer-Use Auto Agent (22+ thao tác, xác minh sau hành động & Anti-Loop 5s).")
+        else:
+            self.emit_log("⏹️ Đã TẮT Computer-Use Auto Agent (chuyển về Shadow Dry-Run).")
+        self._emit_status()
+
     def scan_board_now(self) -> List[Tuple[int, int]]:
         """Scan ally green HP bars on the 28-hex board right now."""
         win = self.roi.find_tft_window()
@@ -385,6 +435,8 @@ class BotRunner(QObject):
             "level": self.current_level,
             "eco": self.cfg.eco_threshold,
             "safe_mode": self.safe_mode,
+            "shadow_hud": self.shadow_hud_enabled,
+            "agent_auto": self.agent_autoplay_enabled,
             "auto": self.auto_running,
             "xa": self.xa_running,
             "roll": self.auto_roll,
@@ -414,9 +466,10 @@ class BotRunner(QObject):
         xa_fail_streak = 0
         last_roll_ts = 0.0
         last_orb_ts = 0.0
+        last_agent_step_ts = 0.0
 
         while not self._stop_event.is_set():
-            if self.safe_mode or (not self.auto_running and not self.orb_pickup_enabled):
+            if self.safe_mode or (not self.auto_running and not self.orb_pickup_enabled and not self.agent_autoplay_enabled):
                 time.sleep(0.15)
                 continue
 
@@ -514,6 +567,17 @@ class BotRunner(QObject):
                                 self.controller.pickup_orb((ox, oy))
                                 last_orb_ts = time.time()
 
+                # Full Computer-Use Closed-Loop Executor (max 1 atomic verified macro per cycle)
+                if self.agent_autoplay_enabled and self._latest_agent_plan and (time.time() - last_agent_step_ts) >= 0.45:
+                    top_act = self._latest_agent_plan[0]
+                    phase = "combat" if self.state.in_combat else "planning"
+                    res = self.agent_executor.step(top_act, win, phase=phase, log_trajectory=True)
+                    last_agent_step_ts = time.time()
+                    if res.status == "executed":
+                        self.emit_log(f"🤖 [Agent {res.latency_ms}ms] {top_act.label} — {res.detail}")
+                    elif res.status in ("failed_verify", "cooldown"):
+                        self.emit_log(f"⚠️ [Agent] {top_act.label}: {res.detail}")
+
                 # Async Qwen3 Strategic Advisor (rate limited 6s)
                 if self.llm_advisor.enabled and not self.state.in_combat:
                     self.llm_advisor.request_plan_async(
@@ -537,6 +601,7 @@ class BotRunner(QObject):
         last_shop_badge_scan = 0.0
         last_aug_scan = 0.0
         last_s_tier_ts = 0.0
+        last_plan_ts = 0.0
         warned_3star: set[str] = set()
         last_aug_sig: str = ""
 
@@ -598,6 +663,7 @@ class BotRunner(QObject):
                                 win_bgr, win["left"], win["top"], win["augment_cards"]
                             )
                             if titles:
+                                self._latest_aug_titles = list(titles)
                                 sig = "|".join(titles)
                                 if sig != last_aug_sig:
                                     last_aug_sig = sig
@@ -614,8 +680,51 @@ class BotRunner(QObject):
                                         f"→ Chọn #{aug_res['best_idx'] + 1} ({aug_res['best_name']})"
                                     )
                             elif last_aug_sig:
+                                self._latest_aug_titles = []
                                 last_aug_sig = ""
                                 self.augment_hud_signal.emit([])
+
+                        # Detect enemy red HP bars (combat phase) & loot orbs for Computer-Use FSM Planner
+                        cs_rect = win["combat_scan_rect"]
+                        cx0 = max(0, cs_rect[0] - win["left"])
+                        cy0 = max(0, cs_rect[1] - win["top"])
+                        cs_crop = win_bgr[cy0 : cy0 + cs_rect[3], cx0 : cx0 + cs_rect[2]]
+                        if cs_crop.size > 0:
+                            red_bars = BoardVisionScanner.detect_red_hp_bars(cs_crop, cs_rect[0], cs_rect[1], win["scale"])
+                            self.state.update_hud(in_combat=len(red_bars) >= 2)
+                        bs_rect = win["board_scan_rect"]
+                        bx0 = max(0, bs_rect[0] - win["left"])
+                        by0 = max(0, bs_rect[1] - win["top"])
+                        bs_crop = win_bgr[by0 : by0 + bs_rect[3], bx0 : bx0 + bs_rect[2]]
+                        if bs_crop.size > 0:
+                            orbs = BoardVisionScanner.detect_loot_orbs(bs_crop, bs_rect[0], bs_rect[1], win["scale"])
+                            self._latest_orbs_xy = [(ox, oy) for ox, oy, _c in orbs]
+
+                # Computer-Use Tactical FSM Planning & Shadow Dry-Run HUD emit (works 100% read-only in Safe Mode!)
+                if win.get("found") and (self.shadow_hud_enabled or self.agent_autoplay_enabled) and (now - last_plan_ts) >= 0.85:
+                    last_plan_ts = now
+                    phase = "combat" if self.state.in_combat else "planning"
+                    planned = self.fsm_planner.plan(
+                        self.state,
+                        win,
+                        target_comp=self.active_comp,
+                        target_champs=self.target_champs,
+                        phase=phase,
+                        augment_choices=self._latest_aug_titles or None,
+                        loot_orbs_xy=self._latest_orbs_xy or None,
+                        llm_plan=self.llm_advisor.last_plan,
+                        enemy_side=self.enemy_carry_side,
+                        mirror_side=self.mirror_flipped,
+                        max_board_override=self.agent_executor.max_board_override,
+                    )
+                    self._latest_agent_plan = planned
+                    if self.shadow_hud_enabled:
+                        self.shadow_plan_signal.emit({
+                            "window": win,
+                            "actions": planned,
+                            "phase": phase,
+                            "safe_mode": self.safe_mode,
+                        })
 
                 # Update top 3 S-Tier 1-click comps every 4s
                 if (now - last_s_tier_ts) >= 4.0 and self.db.comps:
