@@ -41,6 +41,7 @@ class ShadowAgentHUD(_ClickThroughLayer):
         self._actions: List[AgentAction] = []
         self._phase: str = "planning"
         self._safe_mode: bool = True
+        self._dpr: float = 1.0
 
     def set_plan(
         self,
@@ -49,17 +50,26 @@ class ShadowAgentHUD(_ClickThroughLayer):
         phase: str = "planning",
         safe_mode: bool = True,
         force_show: bool = False,
+        foreground: bool = True,
     ) -> None:
         self._win = dict(win or {})
         self._actions = list(actions[:5])
         self._phase = phase
         self._safe_mode = bool(safe_mode)
-        if not force_show and not self._win.get("found"):
+        if not force_show and (not self._win.get("found") or not foreground):
             self.hide()
             return
-        w = max(640, int(self._win.get("width") or 1440))
-        h = max(400, int(self._win.get("height") or 900))
-        self.setGeometry(int(self._win.get("left") or 0), int(self._win.get("top") or 0), w, h)
+        dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
+        self._dpr = dpr
+        wl = int(self._win.get("left") or 0)
+        wt = int(self._win.get("top") or 0)
+        pw = max(640, int(self._win.get("width") or 1440))
+        ph = max(400, int(self._win.get("height") or 900))
+        if force_show:
+            self._dpr = 1.0
+            self.setGeometry(wl, wt, pw, ph)
+        else:
+            self.setGeometry(int(round(wl / dpr)), int(round(wt / dpr)), int(round(pw / dpr)), int(round(ph / dpr)))
         if not self.isVisible():
             self.show()
         self.update()
@@ -184,7 +194,8 @@ class ShadowAgentHUD(_ClickThroughLayer):
             return
         wl = int(self._win.get("left") or 0)
         wt = int(self._win.get("top") or 0)
-        sc = float(self._win.get("scale") or 1.0)
+        dpr = max(1.0, float(self._dpr or 1.0))
+        sc = float(self._win.get("scale") or 1.0) / dpr
 
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -244,9 +255,9 @@ class ShadowAgentHUD(_ClickThroughLayer):
             col = _action_accent(act.action_type)
             lbl = act.label or act.action_type.value
             if act.src_xy and act.dst_xy:
-                src_local = (float(act.src_xy[0] - wl), float(act.src_xy[1] - wt))
-                dst_local = (float(act.dst_xy[0] - wl), float(act.dst_xy[1] - wt))
+                src_local = (float(act.src_xy[0] - wl) / dpr, float(act.src_xy[1] - wt) / dpr)
+                dst_local = (float(act.dst_xy[0] - wl) / dpr, float(act.dst_xy[1] - wt) / dpr)
                 self._draw_bezier_arrow(p, src_local, dst_local, col, rank, lbl, sc)
             elif act.dst_xy:
-                dst_local = (float(act.dst_xy[0] - wl), float(act.dst_xy[1] - wt))
+                dst_local = (float(act.dst_xy[0] - wl) / dpr, float(act.dst_xy[1] - wt) / dpr)
                 self._draw_point_target(p, dst_local, col, rank, lbl, sc)

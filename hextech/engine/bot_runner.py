@@ -9,13 +9,13 @@ from typing import Any, Dict, List, Optional, Tuple
 import keyboard
 from PySide6.QtCore import QObject, Signal
 
-from ..agent import ActionType, AgentAction, ClosedLoopExecutor, SetOfMarksGrounder, TacticalFSMPlanner
+from ..agent import PLANNING_ONLY_ACTIONS, ActionType, AgentAction, ClosedLoopExecutor, SetOfMarksGrounder, TacticalFSMPlanner
 from ..config import BotConfig
 from ..data.game_constants import normalize_champ_key
 from ..data.metatft_sync import MetaComp, MetaTFTDatabase
 from ..data.riot_client import RiotClientBridge, check_uipi_elevation_mismatch
 from ..vision.auto_roi import TFTAutoROI
-from ..vision.capture import grab_region_bgr
+from ..vision.capture import close_mss, grab_region_bgr
 from ..vision.live_pool import TFTLivePoolTracker
 from ..vision.ocr import TFTOcrEngine
 from ..vision.scanners import BoardVisionScanner, ItemBenchScanner, ShopTemplateScanner
@@ -87,6 +87,7 @@ class BotRunner(QObject):
 
         # Runtime state flags
         self._stop_event = threading.Event()
+        self._targets_lock = threading.RLock()
         self.safe_mode = bool(cfg.safe_copilot_mode)
         self.shadow_hud_enabled = bool(cfg.agent_shadow_hud)
         self.agent_autoplay_enabled = False if self.safe_mode else bool(cfg.agent_autoplay_enabled)
@@ -101,6 +102,15 @@ class BotRunner(QObject):
         self._latest_agent_plan: List[AgentAction] = []
         self._latest_aug_titles: List[str] = []
         self._latest_orbs_xy: List[Tuple[int, int]] = []
+        self._orb_prev_frame: List[Tuple[int, int]] = []
+        self._orb_click_counts: Dict[Tuple[int, int], int] = {}
+        self._orb_suppress_until: Dict[Tuple[int, int], float] = {}
+        self._orb_blacklist: List[Tuple[int, int]] = []
+        self._aug_suppress_until: float = 0.0
+        self._combat_zero_streak: int = 0
+        self._last_gold_ok_ts: float = 0.0
+        self._last_tracker_err_ts: float = 0.0
+        self._last_riot_err_ts: float = 0.0
 
         self.target_champs: List[str] = []
         self.active_comp: Optional[MetaComp] = None
@@ -113,17 +123,53 @@ class BotRunner(QObject):
     def emit_log(self, msg: str) -> None:
         self.log_signal.emit(msg)
 
+    def reset_match_state(self) -> None:
+        """Reset all per-match memory cleanly between games."""
+        self.live_pool.reset_match()
+        self.state.reset()
+        self.agent_executor.reset()
+        self._latest_agent_plan = []
+        self._latest_aug_titles = []
+        self._latest_orbs_xy = []
+        self._orb_prev_frame = []
+        self._orb_click_counts.clear()
+        self._orb_suppress_until.clear()
+        self._orb_blacklist.clear()
+        self._aug_suppress_until = 0.0
+        self._combat_zero_streak = 0
+        self._last_gold_ok_ts = 0.0
+        self.current_gold = None
+        self.current_level = 1
+        self.mirror_flipped = False
+        self.detected_board_hexes = []
+        self._last_shop_keys = [None] * 5
+        self.augment_hud_signal.emit([])
+
     def reload_vision_templates(self) -> Tuple[int, int]:
         self.shop_scanner.set_champion_metadata(self.db.champions)
         n_champ = self.shop_scanner.load_templates()
         n_item = self.item_scanner.load_icons()
         return n_champ, n_item
 
+    def _get_targets_snapshot(self) -> Tuple[List[str], Optional[MetaComp]]:
+        with self._targets_lock:
+            return list(self.target_champs), self.active_comp
+
+    def _remove_target_champ(self, ck: str) -> None:
+        with self._targets_lock:
+            if ck in self.target_champs:
+                self.target_champs = [c for c in self.target_champs if c != ck]
+                with self.state._lock:
+                    self.state.target_champs = list(self.target_champs)
+
     def set_targets(self, champs: List[str], comp: Optional[MetaComp] = None) -> None:
-        self.target_champs = [normalize_champ_key(c) for c in champs if c]
-        self.active_comp = comp
-        self.state.target_champs = list(self.target_champs)
-        self.state.target_comp_title = comp.title if comp else "Đội hình tự chọn"
+        clean = [normalize_champ_key(c) for c in champs if c]
+        with self._targets_lock:
+            self.target_champs = clean
+            self.active_comp = comp
+        with self.state._lock:
+            self.state.target_champs = list(clean)
+            self.state.target_comp_title = comp.title if comp else "Đội hình tự chọn"
         self.refresh_ghost_board()
 
     def refresh_ghost_board(self) -> None:
@@ -362,78 +408,146 @@ class BotRunner(QObject):
             self.emit_log("🛡️ [Safe Co-Pilot] Đã lật cánh sơ đồ Bóng Ma MetaTFT trên HUD (không chạm chuột).")
             return
         def _worker() -> None:
-            win = self.roi.find_tft_window()
-            if not self.roi.is_tft_foreground():
-                self.emit_log("⚠️ Hãy click vào cửa sổ game TFT trước khi Đảo Bài (F10).")
-                return
-            occupied = self.scan_board_now()
-            if not occupied:
-                self.emit_log("⚠️ Chưa thấy ô tướng nào trên Sa Bàn (hãy quét trong pha chuẩn bị).")
-                return
-            board_hexes = self._get_active_board_hexes(win)
-            swaps = self.controller.mirror_board_units(occupied, board_hexes)
-            self.mirror_flipped = not self.mirror_flipped
-            self.refresh_ghost_board()
-            self.emit_log(f"🔄 Đảo bài tự động (F10): Đã đảo {swaps} cặp tướng trái ⇄ phải!")
+            try:
+                win = self.roi.find_tft_window()
+                if not self.roi.is_tft_foreground():
+                    self.emit_log("⚠️ Hãy click vào cửa sổ game TFT trước khi Đảo Bài (F10).")
+                    return
+                occupied = self.scan_board_now()
+                if not occupied:
+                    self.emit_log("⚠️ Chưa thấy ô tướng nào trên Sa Bàn (hãy quét trong pha chuẩn bị).")
+                    return
+                board_hexes = self._get_active_board_hexes(win)
+                swaps = self.controller.mirror_board_units(occupied, board_hexes)
+                self.state.mirror_board_state()
+                self.mirror_flipped = not self.mirror_flipped
+                self.refresh_ghost_board()
+                self.emit_log(f"🔄 Đảo bài tự động (F10): Đã đảo {swaps} cặp tướng trái ⇄ phải!")
+            finally:
+                close_mss()
 
         threading.Thread(target=_worker, daemon=True).start()
 
     def trigger_scout_7(self) -> None:
         """Run 2-phase live lobby Scout 7 Houses report (instant from TFTEoGStats + optional board scan)."""
         def _worker() -> None:
-            self.emit_log("🔭 Đang quét nhanh 7 nhà đối thủ...")
-            self.live_pool.poll(self.target_champs)
-            win = self.roi.find_tft_window()
-            side = "center"
-            # If TFT window is active & NOT in Safe Co-Pilot mode, optionally quick-scout enemy carry side via key '3'
-            if not self.safe_mode and win.get("found") and self.roi.is_tft_foreground():
-                scan_rect = win["board_scan_rect"]
-                side_votes = {"left": 0, "right": 0}
-                for _ in range(3):
-                    if is_left_mouse_held():
-                        break
-                    self.controller.scout_next_board()
-                    time.sleep(0.11)
-                    frame = grab_region_bgr(scan_rect)
-                    if frame is not None:
-                        red_bars = BoardVisionScanner.detect_red_hp_bars(frame, scan_rect[0], scan_rect[1], win["scale"])
-                        hexes = self._get_active_board_hexes(win)
-                        occ = BoardVisionScanner.map_bars_to_hexes(red_bars, hexes, win["scale"])
-                        hex_items = {rc: 2 for rc in occ}
-                        s_i, _, _ = BoardVisionScanner.compute_carry_side(hex_items)
-                        if s_i in side_votes:
-                            side_votes[s_i] += 1
-                self.controller.return_home_board()
-                if side_votes["left"] > side_votes["right"]:
-                    side = "left"
-                elif side_votes["right"] > side_votes["left"]:
-                    side = "right"
+            try:
+                self.emit_log("🔭 Đang quét nhanh 7 nhà đối thủ...")
+                targets_snap, comp_snap = self._get_targets_snapshot()
+                self.live_pool.poll(targets_snap)
+                win = self.roi.find_tft_window()
+                side = "center"
+                # If TFT window is active & NOT in Safe Co-Pilot mode, optionally quick-scout enemy carry side via key '3'
+                if not self.safe_mode and win.get("found") and self.roi.is_tft_foreground():
+                    scan_rect = win["board_scan_rect"]
+                    side_votes = {"left": 0, "right": 0}
+                    try:
+                        self.agent_executor.camera_away = True
+                        for _ in range(3):
+                            if is_left_mouse_held():
+                                break
+                            self.controller.scout_next_board()
+                            time.sleep(0.11)
+                            frame = grab_region_bgr(scan_rect, reject_black=True)
+                            if frame is not None:
+                                red_bars = BoardVisionScanner.detect_red_hp_bars(frame, scan_rect[0], scan_rect[1], win["scale"])
+                                hexes = self._get_active_board_hexes(win)
+                                occ = BoardVisionScanner.map_bars_to_hexes(red_bars, hexes, win["scale"])
+                                hex_items = {rc: 2 for rc in occ}
+                                s_i, _, _ = BoardVisionScanner.compute_carry_side(hex_items)
+                                if s_i in side_votes:
+                                    side_votes[s_i] += 1
+                    finally:
+                        self.controller.return_home_board()
+                        self.agent_executor.camera_away = False
+                    if side_votes["left"] > side_votes["right"]:
+                        side = "left"
+                    elif side_votes["right"] > side_votes["left"]:
+                        side = "right"
 
-            self.enemy_carry_side = side
-            report = self.scout_analyzer.analyze_from_live_pool(
-                self.live_pool.players,
-                self.active_comp,
-                enemy_carry_side=side,
-            )
-            # Also compute 4-cost remaining estimate
-            four_rem = sum(
-                self.live_pool.get_pool_info(ck)["remaining"]
-                for ck, ch in self.db.champions.items()
-                if ch.cost == 4
-            )
-            report["four_cost_remaining"] = four_rem
-            self.scout_toast_signal.emit(report)
-            self.refresh_ghost_board()
+                self.enemy_carry_side = side
+                report = self.scout_analyzer.analyze_from_live_pool(
+                    self.live_pool.players,
+                    comp_snap,
+                    enemy_carry_side=side,
+                )
+                four_rem = sum(
+                    self.live_pool.get_pool_info(ck)["remaining"]
+                    for ck, ch in self.db.champions.items()
+                    if ch.cost == 4
+                )
+                report["four_cost_remaining"] = four_rem
+                self.scout_toast_signal.emit(report)
+                self.refresh_ghost_board()
 
-            cnt = report["contested_count"]
-            if cnt > 0:
-                self.emit_log(f"🔭 [Scout 7 nhà] ⚠️ Bị tranh bài ({cnt} nhà) • {report['side_advice']}")
-            else:
-                self.emit_log(f"🔭 [Scout 7 nhà] ✅ Rộng bài (0 nhà tranh) • {report['side_advice']}")
+                cnt = report["contested_count"]
+                if cnt > 0:
+                    self.emit_log(f"🔭 [Scout 7 nhà] ⚠️ Bị tranh bài ({cnt} nhà) • {report['side_advice']}")
+                else:
+                    self.emit_log(f"🔭 [Scout 7 nhà] ✅ Rộng bài (0 nhà tranh) • {report['side_advice']}")
+            finally:
+                close_mss()
 
         threading.Thread(target=_worker, daemon=True).start()
 
     # ---- Helpers ----
+    def _make_effective_window(self, win: Dict[str, Any]) -> Dict[str, Any]:
+        """Return window dict with active manual/auto ROIs applied so Agent honors F7/F8/F11 calibration."""
+        if self.cfg.auto_roi_standalone:
+            return win
+        eff = dict(win)
+        sr, slots, grect = self._get_active_shop_and_gold_rects(win)
+        eff["shop_rect"] = sr
+        eff["shop_slots"] = slots
+        eff["gold_rect"] = grect
+        eff["board_hexes"] = self._get_active_board_hexes(win)
+        return eff
+
+    def _compute_active_phase(self) -> str:
+        lp_phase = self.live_pool.phase
+        if lp_phase == "carousel":
+            return "carousel"
+        if self.state.in_combat or lp_phase == "combat":
+            return "combat"
+        return "planning"
+
+    def _compute_eff_max_board(self) -> int:
+        st_dict = self.state.to_dict()
+        directives = AugmentDirectives.from_augments(
+            st_dict.get("augments") or [],
+            equipped_items=list(self.state.equipped_counts.keys()),
+        )
+        ovr = self.agent_executor.max_board_override
+        if ovr is not None:
+            return max(1, int(ovr))
+        return max(1, int(st_dict.get("level") or self.current_level or 1) + directives.bonus_team_size)
+
+    def _plan_with_context(self, eff_win: Dict[str, Any], phase: str) -> Tuple[List[AgentAction], int]:
+        targets_snap, comp_snap = self._get_targets_snapshot()
+        eff_max_board = self._compute_eff_max_board()
+        gold_known = (self.current_gold is not None) and ((time.time() - self._last_gold_ok_ts) < 20.0)
+        planned = self.fsm_planner.plan(
+            self.state,
+            eff_win,
+            target_comp=comp_snap,
+            target_champs=targets_snap,
+            phase=phase,
+            augment_choices=self._latest_aug_titles or None,
+            loot_orbs_xy=self._latest_orbs_xy or None,
+            llm_plan=self.llm_advisor.last_plan,
+            enemy_side=self.enemy_carry_side,
+            mirror_side=self.mirror_flipped,
+            shop_locked=self.agent_executor.shop_locked,
+            max_board_override=eff_max_board,
+            camera_away=self.agent_executor.camera_away,
+            rerolled_aug_slots=self.agent_executor.rerolled_aug_slots,
+            bench_full_hint=self.agent_executor.bench_full_detected,
+            gold_known=gold_known,
+            orb_blacklist=self._orb_blacklist,
+            swap_cooldown_pairs=self.agent_executor.get_swap_cooldown_pairs(),
+            last_scout_ts=self.agent_executor.last_scout_ts,
+        )
+        return planned, eff_max_board
     def _get_active_shop_and_gold_rects(self, win: Dict[str, Any]) -> Tuple[List[int], List[List[int]], List[int]]:
         if self.cfg.auto_roi_standalone:
             return win["shop_rect"], win["shop_slots"], win["gold_rect"]
@@ -482,6 +596,8 @@ class BotRunner(QObject):
         self._stop_event.set()
         self.auto_running = False
         self.xa_running = False
+        self.agent_autoplay_enabled = False
+        self.agent_executor.shadow_only = True
         self.unregister_hotkeys()
         self.llm_advisor.shutdown()
 
@@ -511,32 +627,37 @@ class BotRunner(QObject):
                     time.sleep(0.22)
                     continue
 
+                eff_win = self._make_effective_window(win)
                 shop_rect, shop_slots, gold_rect = self._get_active_shop_and_gold_rects(win)
 
-                # Read Gold (use HSV coin-anchor when Auto-ROI active) & Level
+                # Read Gold & Level cleanly (reject all-black frames)
                 if self.cfg.auto_roi_standalone:
-                    gold_wide_img = grab_region_bgr(win["gold_wide_rect"])
+                    gold_wide_img = grab_region_bgr(win["gold_wide_rect"], reject_black=True)
                     gold = self.ocr.read_gold_with_coin_anchor(gold_wide_img) if gold_wide_img is not None else None
                 else:
-                    gold_img = grab_region_bgr(gold_rect)
+                    gold_img = grab_region_bgr(gold_rect, reject_black=True)
                     gold = self.ocr.read_gold(gold_img) if gold_img is not None else None
                 if gold is not None:
                     self.current_gold = gold
+                    self._last_gold_ok_ts = time.time()
                     self.state.update_hud(gold=gold)
 
-                lvl_img = grab_region_bgr(win["level_rect"])
+                lvl_img = grab_region_bgr(win["level_rect"], reject_black=True)
                 lvl = self.ocr.read_level(lvl_img) if lvl_img is not None else None
                 if lvl is not None:
-                    self.current_level = lvl
+                    self.current_level = max(self.current_level, lvl)
                     self.state.update_hud(level=lvl)
 
                 # Mode A: Unified 26-Op Computer-Use Closed-Loop Autoplay (when Agent Autoplay ON and not Xả Vàng rush)
                 if self.agent_autoplay_enabled and not self.xa_running:
                     now = time.time()
                     if (now - last_agent_step_ts) >= max(0.28, self.cfg.roll_delay_ms / 1000.0):
-                        # Fresh live Shop scan before planning so BUY_SHOP & ROLL_SHOP are never stale
-                        shop_bgr = grab_region_bgr(shop_rect)
-                        if shop_bgr is not None:
+                        # Advance tick timestamp immediately to prevent busy-spin when nothing to do!
+                        last_agent_step_ts = now
+
+                        # Fresh live Shop + Shop-Lock scan before planning
+                        shop_bgr = grab_region_bgr(shop_rect, reject_black=True)
+                        if shop_bgr is not None and not ShopTemplateScanner.is_sell_banner(shop_bgr):
                             hits = self.shop_scanner.scan_shop(
                                 shop_bgr,
                                 target_keys=None,
@@ -547,97 +668,148 @@ class BotRunner(QObject):
                             self._last_shop_keys = curr_keys
                             self.state.update_hud(shop=curr_keys)
 
-                        phase = "combat" if self.state.in_combat else "planning"
-                        planned = self.fsm_planner.plan(
-                            self.state,
-                            win,
-                            target_comp=self.active_comp,
-                            target_champs=self.target_champs,
-                            phase=phase,
-                            augment_choices=self._latest_aug_titles or None,
-                            loot_orbs_xy=self._latest_orbs_xy or None,
-                            llm_plan=self.llm_advisor.last_plan,
-                            enemy_side=self.enemy_carry_side,
-                            mirror_side=self.mirror_flipped,
-                            max_board_override=self.agent_executor.max_board_override,
-                        )
+                        lock_rect = win.get("shop_lock_rect")
+                        if lock_rect:
+                            lock_bgr = grab_region_bgr(lock_rect, reject_black=True)
+                            if lock_bgr is not None:
+                                self.agent_executor.shop_locked = ShopTemplateScanner.is_shop_locked(lock_bgr)
+
+                        phase = self._compute_active_phase()
+                        planned, eff_max_board = self._plan_with_context(eff_win, phase)
                         self._latest_agent_plan = planned
                         if self.shadow_hud_enabled:
                             self.shadow_plan_signal.emit({
-                                "window": win,
+                                "window": eff_win,
                                 "actions": planned,
                                 "phase": phase,
                                 "safe_mode": self.safe_mode,
+                                "foreground": True,
                             })
 
-                        chosen = next(
-                            (a for a in planned if not self.agent_executor.is_in_cooldown(a.signature)),
-                            None,
-                        )
-                        if chosen is not None:
-                            res = self.agent_executor.step(chosen, win, phase=phase, log_trajectory=True)
-                            last_agent_step_ts = time.time()
+                        # Iterate non-cooldown candidates; if one hits blocked_invariant, try next cleanly
+                        for chosen in planned:
+                            if self.agent_executor.is_in_cooldown(chosen.signature):
+                                continue
+                            # Fast <2ms pre-drag red-bar combat guard before any board-modifying action!
+                            if (
+                                chosen.action_type in PLANNING_ONLY_ACTIONS
+                                and not self.agent_executor.camera_away
+                            ):
+                                cs_img = grab_region_bgr(win["combat_scan_rect"], reject_black=True)
+                                if cs_img is not None:
+                                    rb_now = BoardVisionScanner.detect_red_hp_bars(
+                                        cs_img, win["combat_scan_rect"][0], win["combat_scan_rect"][1], win["scale"]
+                                    )
+                                    if len(rb_now) >= 1:
+                                        self.state.update_hud(in_combat=True)
+                                        self._combat_zero_streak = 0
+                                        break
+
+                            res = self.agent_executor.step(
+                                chosen,
+                                eff_win,
+                                phase=phase,
+                                max_board_size=eff_max_board,
+                                log_trajectory=True,
+                            )
                             if res.status == "executed":
-                                if chosen.action_type == ActionType.BUY_SHOP:
+                                at = chosen.action_type
+                                if at == ActionType.BUY_SHOP:
                                     ck = str(chosen.params.get("champ_key") or "")
                                     if ck:
                                         info = self.live_pool.record_midround_buy(ck)
-                                        if info["reached_3star"] and ck in self.target_champs:
-                                            self.target_champs.remove(ck)
+                                        if info["reached_3star"]:
+                                            self._remove_target_champ(ck)
                                             self.emit_log(f"⭐⭐⭐ [{info['display_name']}] đã đủ 9/9 bản sao — tự bỏ chọn!")
+                                elif at in (ActionType.SELL_BENCH, ActionType.SELL_BOARD):
+                                    ck = str(chosen.params.get("champ_key") or "")
+                                    if ck and ck != "unknown":
+                                        self.live_pool.record_midround_sell(ck, copies=1)
+                                elif at == ActionType.PICKUP_ORB:
+                                    xy = chosen.params.get("xy")
+                                    if xy:
+                                        bkey = (int(xy[0]) // 55, int(xy[1]) // 55)
+                                        self._orb_suppress_until[bkey] = time.time() + 4.5
+                                        cnt = self._orb_click_counts.get(bkey, 0) + 1
+                                        self._orb_click_counts[bkey] = cnt
+                                        if cnt >= 2:
+                                            self._orb_blacklist.append((int(xy[0]), int(xy[1])))
+                                        self._latest_orbs_xy = [
+                                            pt for pt in self._latest_orbs_xy
+                                            if abs(pt[0] - xy[0]) > 55 or abs(pt[1] - xy[1]) > 55
+                                        ]
+                                elif at in (ActionType.PICK_AUGMENT, ActionType.REROLL_AUGMENT):
+                                    self._latest_aug_titles = []
+                                    self._aug_suppress_until = time.time() + (4.5 if at == ActionType.PICK_AUGMENT else 1.5)
+                                    self.augment_hud_signal.emit([])
+                                elif at == ActionType.MIRROR_BOARD:
+                                    if isinstance(self.llm_advisor.last_plan, dict):
+                                        self.llm_advisor.last_plan["mirror_side"] = False
+                                    self.mirror_flipped = not self.mirror_flipped
+                                    self.refresh_ghost_board()
                                 self.emit_log(f"🤖 [Agent {res.latency_ms}ms] {chosen.label} — {res.detail}")
-                            elif res.status in ("failed_verify", "cooldown", "blocked_invariant"):
+                                break
+                            elif res.status == "blocked_invariant":
                                 self.emit_log(f"⚠️ [Agent] {chosen.label}: {res.detail}")
+                                continue
+                            elif res.status in ("failed_verify", "cooldown"):
+                                self.emit_log(f"⚠️ [Agent] {chosen.label}: {res.detail}")
+                                break
                             elif res.status == "blocked_user_busy":
                                 last_agent_step_ts = time.time() - 0.15
+                                break
+                            else:
+                                break
 
                 # Mode B: Classic Fast Shop Buy & Xả Vàng Roll-Down (when Xả Vàng ON or Agent Autoplay OFF)
-                elif self.auto_running and self.target_champs:
-                    shop_bgr = grab_region_bgr(shop_rect)
-                    if shop_bgr is not None:
-                        hits = self.shop_scanner.scan_shop(
-                            shop_bgr,
-                            target_keys=self.target_champs,
-                            threshold=self.cfg.match_threshold,
-                        )
-                        bought_any = False
-                        for slot_idx, match in enumerate(hits):
-                            if match is None:
-                                continue
-                            ck, score = match
-                            if not self.controller.can_act():
-                                break
-                            if self.controller.buy_shop_slot(slot_idx, shop_slots):
-                                bought_any = True
-                                xa_fail_streak = 0
-                                info = self.live_pool.record_midround_buy(ck)
-                                self.state.record_buy(ck)
-                                self.emit_log(
-                                    f"🛒 Đã mua {info['display_name']} (ô #{slot_idx + 1}, {int(score * 100)}%) "
-                                    f"• Sở hữu {info['bought']}/9 • Còn bể {info['remaining']}/{info['pool_total']}"
-                                )
-                                if info["reached_3star"] and ck in self.target_champs:
-                                    self.target_champs.remove(ck)
-                                    self.emit_log(f"⭐⭐⭐ [{info['display_name']}] đã đủ 9/9 bản sao — tự bỏ chọn!")
-                                time.sleep(0.06)
+                elif self.auto_running:
+                    targets_snap, _comp_snap = self._get_targets_snapshot()
+                    if targets_snap:
+                        shop_bgr = grab_region_bgr(shop_rect, reject_black=True)
+                        if shop_bgr is not None and not ShopTemplateScanner.is_sell_banner(shop_bgr):
+                            hits = self.shop_scanner.scan_shop(
+                                shop_bgr,
+                                target_keys=targets_snap,
+                                threshold=self.cfg.match_threshold,
+                            )
+                            bought_any = False
+                            for slot_idx, match in enumerate(hits):
+                                if match is None:
+                                    continue
+                                ck, score = match
+                                if not self.controller.can_act():
+                                    break
+                                if self.controller.buy_shop_slot(slot_idx, shop_slots):
+                                    bought_any = True
+                                    xa_fail_streak = 0
+                                    info = self.live_pool.record_midround_buy(ck)
+                                    self.state.record_buy(ck)
+                                    self.emit_log(
+                                        f"🛒 Đã mua {info['display_name']} (ô #{slot_idx + 1}, {int(score * 100)}%) "
+                                        f"• Sở hữu {info['bought']}/9 • Còn bể {info['remaining']}/{info['pool_total']}"
+                                    )
+                                    if info["reached_3star"]:
+                                        self._remove_target_champ(ck)
+                                        self.emit_log(f"⭐⭐⭐ [{info['display_name']}] đã đủ 9/9 bản sao — tự bỏ chọn!")
+                                    time.sleep(0.06)
 
-                        # Roll / Xả Vàng logic
-                        now = time.time()
-                        delay_s = max(0.12, self.cfg.roll_delay_ms / 1000.0)
-                        if not bought_any and (now - last_roll_ts) >= delay_s:
-                            if self.xa_running:
-                                if self.current_gold is not None and self.current_gold < 2:
-                                    xa_fail_streak += 1
-                                    if xa_fail_streak >= 3:
-                                        self.xa_running = False
-                                        self.emit_log("🛑 Tự dừng Xả Vàng (hết vàng / bắt thất bại 3 lần).")
-                                elif self.controller.can_act():
-                                    self.controller.press_roll()
-                                    last_roll_ts = now
-                            elif self.auto_roll and self.current_gold is not None:
-                                if self.current_gold > self.cfg.eco_threshold and self.controller.can_act():
-                                    self.controller.press_roll()
-                                    last_roll_ts = now
+                            # Roll / Xả Vàng logic
+                            now = time.time()
+                            delay_s = max(0.12, self.cfg.roll_delay_ms / 1000.0)
+                            if not bought_any and (now - last_roll_ts) >= delay_s:
+                                if self.xa_running:
+                                    if self.current_gold is not None and self.current_gold < 2:
+                                        xa_fail_streak += 1
+                                        if xa_fail_streak >= 3:
+                                            self.xa_running = False
+                                            self.emit_log("🛑 Tự dừng Xả Vàng (hết vàng / bắt thất bại 3 lần).")
+                                    elif self.controller.can_act():
+                                        self.controller.press_roll(win.get("roll_btn_pt"))
+                                        last_roll_ts = now
+                                elif self.auto_roll and self.current_gold is not None:
+                                    if self.current_gold > self.cfg.eco_threshold and self.controller.can_act():
+                                        self.controller.press_roll(win.get("roll_btn_pt"))
+                                        last_roll_ts = now
 
                 # Optional Orb Pickup during planning (when Agent Autoplay OFF)
                 if self.orb_pickup_enabled and not self.agent_autoplay_enabled and (time.time() - last_orb_ts) >= 0.45:
@@ -684,28 +856,38 @@ class BotRunner(QObject):
 
         while not self._stop_event.is_set():
             try:
-                updated = self.live_pool.poll(self.target_champs)
+                targets_snap, comp_snap = self._get_targets_snapshot()
+                updated = self.live_pool.poll(targets_snap)
                 win = self.roi.find_tft_window()
+                eff_win = self._make_effective_window(win)
+                is_fg = bool(win.get("found") and self.roi.is_tft_foreground())
 
                 # Check 3-star opponent warnings & sync live local HP/Augments from TFTEoGStats.json
-                if updated:
+                if updated and not self.live_pool.is_match_finished:
                     me_pl = next((pl for pl in self.live_pool.players if pl.is_me), None)
                     if me_pl is not None:
                         self.state.update_hud(hp=me_pl.hp)
-                        if self.live_pool.local_augments:
-                            self.state.augments_picked = list(self.live_pool.local_augments)
+                        for aug_name in self.live_pool.local_augments:
+                            self.state.add_augment(aug_name)
                     for w_msg in self.live_pool.get_three_star_warnings():
                         if w_msg not in warned_3star:
                             warned_3star.add(w_msg)
                             self.emit_log(w_msg)
 
                 now = time.time()
-                # Passive 5-slot shop badge & instant manual purchase detection (even when F2 Auto is OFF)
-                if win.get("found") and self.cfg.show_pool_hud and (now - last_shop_badge_scan) >= 0.65:
+                # Passive 5-slot shop badge & instant manual purchase detection (skip when Agent Autoplay already scanning!)
+                if (
+                    win.get("found")
+                    and is_fg
+                    and self.cfg.show_pool_hud
+                    and not (self.agent_autoplay_enabled and not self.safe_mode)
+                    and (now - last_shop_badge_scan) >= 0.65
+                ):
                     last_shop_badge_scan = now
                     shop_rect, _slots, _grect = self._get_active_shop_and_gold_rects(win)
-                    shop_bgr = grab_region_bgr(shop_rect)
-                    if shop_bgr is not None:
+                    cap_ts_shop = time.time()
+                    shop_bgr = grab_region_bgr(shop_rect, reject_black=True)
+                    if shop_bgr is not None and not ShopTemplateScanner.is_sell_banner(shop_bgr):
                         hits = self.shop_scanner.scan_shop(
                             shop_bgr,
                             target_keys=None,
@@ -719,139 +901,190 @@ class BotRunner(QObject):
                                 self.live_pool.record_midround_buy(bought_ck)
                                 self.state.record_buy(bought_ck)
                         self._last_shop_keys = curr_keys
-                        self.state.update_hud(shop=curr_keys)
+                        self.state.update_hud(shop=curr_keys, capture_ts=cap_ts_shop)
 
-                # Scan item bench & 3-Augment Vietnamese OCR periodically when TFT window found
+                # Scan item bench, HUD OCR, board/bench units & 3-Augment OCR when TFT window is foreground
                 bench_comps: List[str] = []
-                if win.get("found") and (now - last_item_scan) >= 1.2:
+                if win.get("found") and is_fg and (now - last_item_scan) >= 1.2:
                     last_item_scan = now
-                    win_bgr = grab_region_bgr([win["left"], win["top"], win["width"], win["height"]])
+                    cap_ts = time.time()
+                    win_bgr = grab_region_bgr([win["left"], win["top"], win["width"], win["height"]], reject_black=True)
                     if win_bgr is not None:
                         items = self.item_scanner.scan_slots(win_bgr, win["left"], win["top"], win["item_slots"])
-                        self.state.update_hud(item_bench=items)
+                        self.state.update_hud(item_bench=items, capture_ts=cap_ts)
                         bench_comps = [it["key"] for it in items if it.get("is_component")]
                         advice = self.item_planner.get_item_craft_advice(
                             items,
-                            self.active_comp,
+                            comp_snap,
                             owned_board_champs=list(self.live_pool.live_own_board_copies.keys()),
                             equipped_counts=self.state.equipped_counts,
                         )
                         self.item_hud_signal.emit(advice)
 
-                        # Live 3-Augment OCR advice tags via ddddocr
-                        if self.ocr.has_ddddocr and (now - last_aug_scan) >= 1.4:
-                            last_aug_scan = now
-                            titles = self.ocr.detect_and_read_augment_cards(
-                                win_bgr, win["left"], win["top"], win["augment_cards"]
-                            )
-                            if titles:
-                                self._latest_aug_titles = list(titles)
-                                sig = "|".join(titles)
-                                if sig != last_aug_sig:
-                                    last_aug_sig = sig
-                                    aug_res = self.augment_advisor.score_choices(titles, self.active_comp, self.state.stage)
-                                    tags = []
-                                    for ch in aug_res["choices"]:
-                                        idx = ch["index"]
-                                        col = "#34D399" if ch["tier"] == "S" else ("#38BDF8" if ch["tier"] == "A" else ("#FBBF24" if ch["tier"] == "B" else "#FB7185"))
-                                        tags.append((win["augment_cards"][idx]["title_rect"], f"{ch['badge']} • {int(ch['score'])}đ", col))
-                                    self.augment_hud_signal.emit(tags)
-                                    self.emit_log(
-                                        f"✨ Gợi ý 3 Lõi: 1) {aug_res['choices'][0]['name']} | "
-                                        f"2) {aug_res['choices'][1]['name']} | 3) {aug_res['choices'][2]['name']} "
-                                        f"→ Chọn #{aug_res['best_idx'] + 1} ({aug_res['best_name']})"
-                                    )
-                            elif last_aug_sig:
-                                self._latest_aug_titles = []
-                                last_aug_sig = ""
-                                self.augment_hud_signal.emit([])
-
-                        # Passive HUD OCR (Stage, Gold, Level, XP) so Safe Co-Pilot & Shadow HUD stay live
                         def _crop(r):
                             cx0 = max(0, r[0] - win["left"])
                             cy0 = max(0, r[1] - win["top"])
                             return win_bgr[cy0 : cy0 + r[3], cx0 : cx0 + r[2]]
 
+                        # Passive HUD OCR (Stage, Gold, Level, XP) with capture_ts freshness guard
                         st_val = self.ocr.read_stage(_crop(win["stage_rect"]))
-                        g_val = self.ocr.read_gold_with_coin_anchor(_crop(win["gold_wide_rect"]))
-                        l_val = self.ocr.read_level(_crop(win["level_rect"]))
                         cxp, mxp = self.ocr.read_xp(_crop(win["xp_rect"]))
-                        if g_val is not None:
-                            self.current_gold = g_val
-                        if l_val is not None:
-                            self.current_level = l_val
+                        g_val = None
+                        l_val = None
+                        if not (self.agent_autoplay_enabled and not self.safe_mode):
+                            g_val = self.ocr.read_gold_with_coin_anchor(_crop(win["gold_wide_rect"]))
+                            l_val = self.ocr.read_level(_crop(win["level_rect"]))
+                            if g_val is not None:
+                                self.current_gold = g_val
+                                self._last_gold_ok_ts = cap_ts
+                            if l_val is not None:
+                                self.current_level = max(self.current_level, l_val)
                         self.state.update_hud(
                             stage=st_val,
                             gold=g_val,
                             level=l_val,
                             cur_xp=cxp,
                             max_xp=mxp,
+                            capture_ts=cap_ts,
                         )
                         if g_val is not None or l_val is not None:
                             self._emit_status()
 
-                        # Detect enemy red HP bars (combat phase), ally board/bench units & loot orbs
-                        cs_rect = win["combat_scan_rect"]
-                        cx0 = max(0, cs_rect[0] - win["left"])
-                        cy0 = max(0, cs_rect[1] - win["top"])
-                        cs_crop = win_bgr[cy0 : cy0 + cs_rect[3], cx0 : cx0 + cs_rect[2]]
-                        if cs_crop.size > 0:
-                            red_bars = BoardVisionScanner.detect_red_hp_bars(cs_crop, cs_rect[0], cs_rect[1], win["scale"])
-                            self.state.update_hud(in_combat=len(red_bars) >= 2)
-                        bs_rect = win["board_scan_rect"]
-                        bx0 = max(0, bs_rect[0] - win["left"])
-                        by0 = max(0, bs_rect[1] - win["top"])
-                        bs_crop = win_bgr[by0 : by0 + bs_rect[3], bx0 : bx0 + bs_rect[2]]
-                        occ_hexes: List[Tuple[int, int]] = []
-                        if bs_crop.size > 0:
-                            orbs = BoardVisionScanner.detect_loot_orbs(bs_crop, bs_rect[0], bs_rect[1], win["scale"])
-                            self._latest_orbs_xy = [(ox, oy) for ox, oy, _c in orbs]
-                            g_bars = BoardVisionScanner.detect_green_hp_bars(bs_crop, bs_rect[0], bs_rect[1], win["scale"])
-                            occ_hexes = BoardVisionScanner.map_bars_to_hexes(g_bars, self._get_active_board_hexes(win), win["scale"])
-                            if occ_hexes:
-                                self.detected_board_hexes = occ_hexes
-                                self.board_scan_signal.emit(occ_hexes)
-                        bcs_rect = win.get("bench_scan_rect")
-                        occ_bench: List[int] = []
-                        if bcs_rect:
-                            bcx0 = max(0, bcs_rect[0] - win["left"])
-                            bcy0 = max(0, bcs_rect[1] - win["top"])
-                            bcs_crop = win_bgr[bcy0 : bcy0 + bcs_rect[3], bcx0 : bcx0 + bcs_rect[2]]
-                            if bcs_crop.size > 0:
-                                b_bars = BoardVisionScanner.detect_green_hp_bars(bcs_crop, bcs_rect[0], bcs_rect[1], win["scale"])
-                                occ_bench = BoardVisionScanner.map_bars_to_bench(b_bars, win["bench_slots"], win["scale"])
+                        # Only update arena vision when camera is on home board (not scouting!)
+                        if not self.agent_executor.camera_away:
+                            cs_rect = win["combat_scan_rect"]
+                            cs_crop = _crop(cs_rect)
+                            red_bars: List[Tuple[int, int, int, int]] = []
+                            if cs_crop.size > 0:
+                                red_bars = BoardVisionScanner.detect_red_hp_bars(cs_crop, cs_rect[0], cs_rect[1], win["scale"])
+                                # Hysteresis: >=1 red bar enters/holds combat; >=2 consecutive 0-bar ticks exit combat
+                                if len(red_bars) >= 1 or self.live_pool.phase == "combat":
+                                    self._combat_zero_streak = 0
+                                    self.state.update_hud(in_combat=True)
+                                else:
+                                    self._combat_zero_streak += 1
+                                    if self._combat_zero_streak >= 2 or self.live_pool.phase == "planning":
+                                        self.state.update_hud(in_combat=False)
 
-                        # Sync live board & bench into TFTGameStateTracker so FSM Planner sees real units mid-match!
-                        me_pl = next((pl for pl in self.live_pool.players if pl.is_me), None)
-                        eog_units = list(me_pl.units) if me_pl is not None else []
-                        champ_roles = {k: ch.role for k, ch in self.db.champions.items()}
-                        self.state.sync_live_board_and_bench(occ_hexes, eog_units, occ_bench, champ_roles)
+                            bs_rect = win["board_scan_rect"]
+                            bs_crop = _crop(bs_rect)
+                            occ_hexes: List[Tuple[int, int]] = []
+                            g_bars: List[Tuple[int, int, int, int]] = []
+                            if bs_crop.size > 0:
+                                g_bars = BoardVisionScanner.detect_green_hp_bars(bs_crop, bs_rect[0], bs_rect[1], win["scale"])
+                                occ_hexes = BoardVisionScanner.map_bars_to_hexes(g_bars, self._get_active_board_hexes(win), win["scale"])
+                                if occ_hexes:
+                                    self.detected_board_hexes = occ_hexes
+                                    self.board_scan_signal.emit(occ_hexes)
 
-                # Computer-Use Tactical FSM Planning & Shadow Dry-Run HUD emit (works 100% read-only in Safe Mode!)
-                if win.get("found") and (self.shadow_hud_enabled or self.agent_autoplay_enabled) and (now - last_plan_ts) >= 0.85:
-                    last_plan_ts = now
-                    phase = "combat" if self.state.in_combat else "planning"
-                    planned = self.fsm_planner.plan(
-                        self.state,
-                        win,
-                        target_comp=self.active_comp,
-                        target_champs=self.target_champs,
-                        phase=phase,
-                        augment_choices=self._latest_aug_titles or None,
-                        loot_orbs_xy=self._latest_orbs_xy or None,
-                        llm_plan=self.llm_advisor.last_plan,
-                        enemy_side=self.enemy_carry_side,
-                        mirror_side=self.mirror_flipped,
-                        max_board_override=self.agent_executor.max_board_override,
-                    )
-                    self._latest_agent_plan = planned
-                    if self.shadow_hud_enabled:
-                        self.shadow_plan_signal.emit({
-                            "window": win,
-                            "actions": planned,
-                            "phase": phase,
-                            "safe_mode": self.safe_mode,
-                        })
+                                # Planning-only Loot Orb scan with 2-frame persistence + HP-bar exclusion + blacklist
+                                if not self.state.in_combat and self.live_pool.phase != "carousel":
+                                    raw_orbs = BoardVisionScanner.detect_loot_orbs(
+                                        bs_crop,
+                                        bs_rect[0],
+                                        bs_rect[1],
+                                        win["scale"],
+                                        exclude_bars=g_bars + red_bars,
+                                    )
+                                    cur_pts = [(ox, oy) for ox, oy, _c in raw_orbs]
+                                    rad = max(22.0, 28.0 * win["scale"])
+                                    persisted: List[Tuple[int, int]] = []
+                                    for ox, oy in cur_pts:
+                                        bkey = (ox // 55, oy // 55)
+                                        if now < self._orb_suppress_until.get(bkey, 0.0):
+                                            continue
+                                        if any(abs(ox - bx) <= 65 and abs(oy - by) <= 65 for bx, by in self._orb_blacklist):
+                                            continue
+                                        if any(abs(ox - px) <= rad and abs(oy - py) <= rad for px, py in self._orb_prev_frame):
+                                            persisted.append((ox, oy))
+                                    self._orb_prev_frame = cur_pts
+                                    self._latest_orbs_xy = persisted[:2]
+                                else:
+                                    self._orb_prev_frame = []
+                                    self._latest_orbs_xy = []
+
+                            bcs_rect = win.get("bench_scan_rect")
+                            occ_bench: List[int] = []
+                            if bcs_rect:
+                                bcs_crop = _crop(bcs_rect)
+                                if bcs_crop.size > 0:
+                                    b_bars = BoardVisionScanner.detect_green_hp_bars(bcs_crop, bcs_rect[0], bcs_rect[1], win["scale"])
+                                    occ_bench = BoardVisionScanner.map_bars_to_bench(b_bars, win["bench_slots"], win["scale"])
+
+                            # Sync live board & bench into TFTGameStateTracker (skip stale completed EoG files!)
+                            eog_units: List[Dict[str, Any]] = []
+                            if not self.live_pool.is_match_finished:
+                                me_pl = next((pl for pl in self.live_pool.players if pl.is_me), None)
+                                if me_pl is not None:
+                                    eog_units = list(me_pl.units)
+                            champ_roles = {k: ch.role for k, ch in self.db.champions.items()}
+                            self.state.sync_live_board_and_bench(
+                                occ_hexes, eog_units, occ_bench, champ_roles, capture_ts=cap_ts
+                            )
+
+                        # Live 3-Augment OCR (planning only, requires >=2 DB matches >=0.55 to reject combat noise!)
+                        if (
+                            self.ocr.has_ddddocr
+                            and not self.state.in_combat
+                            and now >= self._aug_suppress_until
+                            and (now - last_aug_scan) >= 1.4
+                        ):
+                            last_aug_scan = now
+                            titles = self.ocr.detect_and_read_augment_cards(
+                                win_bgr, win["left"], win["top"], win["augment_cards"]
+                            )
+                            if titles:
+                                aug_res = self.augment_advisor.score_choices(titles, comp_snap, self.state.stage)
+                                matched_cnt = sum(1 for ch in aug_res["choices"] if float(ch.get("confidence", 0.0)) >= 0.55)
+                                if matched_cnt >= 2:
+                                    self._latest_aug_titles = list(titles)
+                                    sig = "|".join(titles)
+                                    if sig != last_aug_sig:
+                                        last_aug_sig = sig
+                                        tags = []
+                                        for ch in aug_res["choices"]:
+                                            idx = ch["index"]
+                                            col = "#34D399" if ch["tier"] == "S" else ("#38BDF8" if ch["tier"] == "A" else ("#FBBF24" if ch["tier"] == "B" else "#FB7185"))
+                                            tags.append((win["augment_cards"][idx]["title_rect"], f"{ch['badge']} • {int(ch['score'])}đ", col))
+                                        self.augment_hud_signal.emit(tags)
+                                        self.emit_log(
+                                            f"✨ Gợi ý 3 Lõi: 1) {aug_res['choices'][0]['name']} | "
+                                            f"2) {aug_res['choices'][1]['name']} | 3) {aug_res['choices'][2]['name']} "
+                                            f"→ Chọn #{aug_res['best_idx'] + 1} ({aug_res['best_name']})"
+                                        )
+                                elif last_aug_sig:
+                                    self._latest_aug_titles = []
+                                    last_aug_sig = ""
+                                    self.augment_hud_signal.emit([])
+                            elif last_aug_sig:
+                                self._latest_aug_titles = []
+                                last_aug_sig = ""
+                                self.augment_hud_signal.emit([])
+
+                # Passive Shadow Dry-Run HUD emit (only when Agent Autoplay is NOT emitting, or TFT lost focus to hide HUD)
+                if (self.shadow_hud_enabled or self.agent_autoplay_enabled) and (now - last_plan_ts) >= 0.85:
+                    if not (self.agent_autoplay_enabled and not self.safe_mode and is_fg):
+                        last_plan_ts = now
+                        if win.get("found") and is_fg:
+                            phase = self._compute_active_phase()
+                            planned, _ = self._plan_with_context(eff_win, phase)
+                            self._latest_agent_plan = planned
+                            if self.shadow_hud_enabled:
+                                self.shadow_plan_signal.emit({
+                                    "window": eff_win,
+                                    "actions": planned,
+                                    "phase": phase,
+                                    "safe_mode": self.safe_mode,
+                                    "foreground": True,
+                                })
+                        elif self.shadow_hud_enabled:
+                            self.shadow_plan_signal.emit({
+                                "window": eff_win,
+                                "actions": [],
+                                "phase": "planning",
+                                "safe_mode": self.safe_mode,
+                                "foreground": False,
+                            })
 
                 # Update top 3 S-Tier 1-click comps every 4s
                 if (now - last_s_tier_ts) >= 4.0 and self.db.comps:
@@ -867,20 +1100,23 @@ class BotRunner(QObject):
                     level=self.current_level,
                     gold=self.current_gold or 0,
                     hp=self.state.hp,
-                    target_comp=self.active_comp,
+                    target_comp=comp_snap,
                 )
-                odds = self.live_pool.calc_targets_roll_odds(self.current_level, self.target_champs)
+                odds = self.live_pool.calc_targets_roll_odds(self.current_level, targets_snap)
                 summary["roll_odds"] = odds
-                summary["window"] = win
-                summary["target_champs"] = list(self.target_champs)
+                summary["window"] = eff_win
+                summary["foreground"] = is_fg
+                summary["target_champs"] = list(targets_snap)
                 summary["shop_badges"] = [
                     self.live_pool.get_pool_info(ck) if ck else None
                     for ck in self._last_shop_keys
                 ]
                 self.pool_hud_signal.emit(summary)
 
-            except Exception:
-                pass
+            except Exception as exc:
+                if (time.time() - self._last_tracker_err_ts) >= 10.0:
+                    self._last_tracker_err_ts = time.time()
+                    self.emit_log(f"⚠️ Luồng quan sát tự phục hồi: {exc}")
 
             time.sleep(0.20 if self.roi.last_window.get("found") else 0.75)
 
@@ -894,8 +1130,13 @@ class BotRunner(QObject):
                 riot_id, client_name = self.riot.get_player_identity()
                 phase = self.riot.get_gameflow_phase()
                 # TFT Standalone UE 5.7 keeps Riot Client REST at 'Lobby' even during live matches;
-                # infer live 'InProgress' when TFTEoGStats.json was recently updated + TFT window is open!
-                if phase in ("Lobby", "None", None) and self.live_pool.game_length_s > 0 and self.live_pool._eog_mtime > 0:
+                # infer live 'InProgress' ONLY when TFTEoGStats.json is fresh, active (alive > 1), & TFT window open!
+                if (
+                    phase in ("Lobby", "None", None)
+                    and not self.live_pool.is_match_finished
+                    and self.live_pool.game_length_s > 0
+                    and self.live_pool._eog_mtime > 0
+                ):
                     if (time.time() - self.live_pool._eog_mtime) < 95.0 and self.roi.last_window.get("found"):
                         phase = "InProgress"
 
@@ -923,41 +1164,46 @@ class BotRunner(QObject):
                     "uipi_msg": uipi_msg,
                 })
 
-                # Auto Accept Ready Check (strictly disabled in Safe Co-Pilot mode)
+                # Auto Accept Ready Check (strictly disabled in Safe Co-Pilot mode; requires TFT foreground!)
                 if not self.safe_mode and self.cfg.auto_accept and phase == "ReadyCheck" and (time.time() - last_accept_ts) > 2.5:
                     if self.riot.accept_ready_check_lcu():
                         last_accept_ts = time.time()
                         self.emit_log("🎯 Tự động chấp nhận trận đấu thành công (LCU)!")
                     else:
                         win = self.roi.find_tft_window()
-                        if win.get("found"):
-                            img = grab_region_bgr([win["left"], win["top"], win["width"], win["height"]])
+                        if win.get("found") and self.roi.is_tft_foreground():
+                            img = grab_region_bgr([win["left"], win["top"], win["width"], win["height"]], reject_black=True)
                             pt = BoardVisionScanner.detect_accept_button(img, win["left"], win["top"]) if img is not None else None
-                            if pt is None:
-                                # Center-bottom TFT Standalone Accept modal fallback
-                                pt = (win["left"] + int(win["width"] * 0.50), win["top"] + int(win["height"] * 0.665))
-                            if self.controller.left_click(pt[0], pt[1]):
+                            if pt is not None and self.controller.left_click(pt[0], pt[1]):
                                 last_accept_ts = time.time()
-                                self.emit_log("🎯 Phát hiện có trận (TFT Standalone) — Đã bấm Tự động chấp nhận!")
+                                self.emit_log("🎯 Phát hiện nút Chấp Nhận (TFT Standalone) — Đã bấm!")
 
-                # Auto Toggle Bot on Match Start / End (strictly disabled in Safe Co-Pilot mode)
-                if not self.safe_mode and self.cfg.auto_match_toggle and phase != last_phase:
-                    if phase == "InProgress" and not self.auto_running:
-                        self.live_pool.reset_match()
-                        self.state.reset()
-                        if self.target_champs:
+                # Auto Toggle Bot & Full Match Lifecycle Reset on Match Start / End
+                if phase != last_phase:
+                    if phase == "InProgress":
+                        self.reset_match_state()
+                        if not self.safe_mode and self.cfg.auto_match_toggle and not self.auto_running:
+                            self._ensure_autoplay_targets()
                             self.auto_running = True
-                            self.emit_log("🚀 Vào trận đấu — Tự động bật Auto Bot!")
+                            self.agent_autoplay_enabled = True
+                            self.agent_executor.shadow_only = False
+                            self.emit_log("🚀 Vào trận đấu — Tự động bật Autoplay Agent (26 thao tác)!")
                             self._emit_status()
                     elif phase in ("WaitingForStats", "Lobby") and last_phase == "InProgress":
-                        if self.auto_running or self.xa_running:
-                            self.auto_running = False
-                            self.xa_running = False
-                            self.emit_log("🏁 Kết thúc trận — Tự động dừng Auto Bot!")
+                        was_active = self.auto_running or self.xa_running or self.agent_autoplay_enabled
+                        self.auto_running = False
+                        self.xa_running = False
+                        self.agent_autoplay_enabled = False
+                        self.agent_executor.shadow_only = True
+                        self.reset_match_state()
+                        if was_active:
+                            self.emit_log("🏁 Kết thúc trận — Tự động dừng Autoplay & đặt lại trạng thái cho ván mới!")
                             self._emit_status()
 
                 last_phase = phase
-            except Exception:
-                pass
+            except Exception as exc:
+                if (time.time() - self._last_riot_err_ts) >= 15.0:
+                    self._last_riot_err_ts = time.time()
+                    self.emit_log(f"⚠️ Luồng Riot Client tự phục hồi: {exc}")
 
             time.sleep(2.0)

@@ -55,6 +55,9 @@ PLANNING_ONLY_ACTIONS = {
 }
 
 
+_VOLATILE_SIG_KEYS = {"gold", "level", "cost", "item_name"}
+
+
 @dataclass
 class AgentAction:
     action_type: ActionType
@@ -68,10 +71,20 @@ class AgentAction:
 
     @property
     def signature(self) -> str:
-        """Stable key used by Anti-Loop Watchdog to track consecutive failures."""
+        """Stable key used by Anti-Loop Watchdog (excludes volatile OCR fields & buckets xy to 48px grid)."""
         key_parts = [self.action_type.value]
         for k in sorted(self.params.keys()):
-            key_parts.append(f"{k}={self.params[k]}")
+            if k in _VOLATILE_SIG_KEYS:
+                continue
+            v = self.params[k]
+            if (k == "xy" or k.endswith("_xy")) and isinstance(v, (list, tuple)) and len(v) == 2:
+                try:
+                    v_str = f"({int(v[0]) // 48},{int(v[1]) // 48})"
+                except (TypeError, ValueError):
+                    v_str = str(v)
+            else:
+                v_str = str(v)
+            key_parts.append(f"{k}={v_str}")
         return "|".join(key_parts)
 
 
@@ -124,10 +137,13 @@ class ActionInvariantValidator:
             if gold < 4:
                 return False, "Không đủ 4 vàng để mua XP"
 
-        # 3) Deploy board capacity guard
+        # 3) Deploy / Bench / Swap board & bench geometry & capacity guards
         elif at == ActionType.DEPLOY_BENCH_TO_BOARD:
-            b_idx = str(p.get("bench_idx", -1))
+            b_idx_int = int(p.get("bench_idx", -1))
+            b_idx = str(b_idx_int)
             r, c = int(p.get("row", -1)), int(p.get("col", -1))
+            if not (0 <= b_idx_int <= 8):
+                return False, f"Ô hàng chờ không hợp lệ: {b_idx_int}"
             if not (0 <= r <= 3 and 0 <= c <= 6):
                 return False, f"Tọa độ hex không hợp lệ: ({r},{c})"
             dst_key = f"{r},{c}"
@@ -136,6 +152,22 @@ class ActionInvariantValidator:
                 return False, f"Sân đã đủ tối đa {len(board)}/{max_board_size} tướng"
             if b_idx not in bench and p.get("require_tracked", False):
                 return False, f"Hàng chờ #{b_idx} trống"
+        elif at == ActionType.BENCH_FROM_BOARD:
+            b_idx_int = int(p.get("bench_idx", -1))
+            r, c = int(p.get("row", -1)), int(p.get("col", -1))
+            if not (0 <= b_idx_int <= 8):
+                return False, f"Ô hàng chờ không hợp lệ: {b_idx_int}"
+            if not (0 <= r <= 3 and 0 <= c <= 6):
+                return False, f"Tọa độ hex không hợp lệ: ({r},{c})"
+            if str(b_idx_int) not in bench and len(bench) >= 9:
+                return False, "Hàng chờ đã đầy 9/9 — không thể rút tướng về Bench"
+        elif at == ActionType.SWAP_BOARD_UNITS:
+            sr, sc = int(p.get("src_row", -1)), int(p.get("src_col", -1))
+            dr, dc = int(p.get("dst_row", -1)), int(p.get("dst_col", -1))
+            if not (0 <= sr <= 3 and 0 <= sc <= 6 and 0 <= dr <= 3 and 0 <= dc <= 6):
+                return False, f"Tọa độ hoán đổi hex không hợp lệ: ({sr},{sc}) -> ({dr},{dc})"
+            if (sr, sc) == (dr, dc):
+                return False, f"Ô nguồn và ô đích trùng nhau: ({sr},{sc})"
 
         # 4) Protect 2★/3★ carries and itemized units from accidental sell
         elif at in (ActionType.SELL_BENCH, ActionType.SELL_BOARD):
@@ -150,17 +182,34 @@ class ActionInvariantValidator:
                 if (u.get("items") or []) and not allow_item_holder:
                     return False, f"Bảo vệ tướng đang cầm đồ ({u.get('key')}) — cấm bán!"
 
-        # 5) Magnetic Remover item-bench overflow guard (max 10 slots!)
+        # 5) Item slot bounds & Magnetic Remover item-bench overflow guard (max 10 slots!)
+        elif at in (ActionType.EQUIP_ITEM, ActionType.OPEN_ANVIL):
+            slot_idx = int(p.get("slot_idx", -1))
+            if not (0 <= slot_idx <= 9):
+                return False, f"Ô kho đồ không hợp lệ: {slot_idx}"
+        elif at == ActionType.CRAFT_BIS_PAIR:
+            sa = int(p.get("slot_a", -1))
+            sb = int(p.get("slot_b", -1))
+            if not (0 <= sa <= 9 and 0 <= sb <= 9) or sa == sb:
+                return False, f"Cặp ô kho đồ không hợp lệ: ({sa}, {sb})"
+        elif at == ActionType.USE_REFORGER:
+            if "slot_idx" in p and not (0 <= int(p.get("slot_idx", -1)) <= 9):
+                return False, f"Ô kho đồ không hợp lệ: {p.get('slot_idx')}"
         elif at == ActionType.USE_MAGNETIC_REMOVER:
+            if "slot_idx" in p and not (0 <= int(p.get("slot_idx", -1)) <= 9):
+                return False, f"Ô kho đồ không hợp lệ: {p.get('slot_idx')}"
             zone = p.get("zone", "board")
             loc = p.get("loc")
             u = board.get(f"{loc[0]},{loc[1]}") if (zone == "board" and isinstance(loc, (list, tuple))) else bench.get(str(loc))
             n_held = len((u or {}).get("items") or [])
-            if len(items) + max(0, n_held - 1) > 10:
+            # Conservative check (len(items) + n_held > 10) handles stacked x2+ Removers whose slot is not freed
+            if len(items) + n_held > 10:
                 return False, f"Kho đồ không đủ chỗ trống ({len(items)}/10) để gỡ {n_held} món!"
 
         # 6) Duplicator tier legality check (Small <=2g, Lesser <=3g, Large 1-5g)
         elif at == ActionType.USE_DUPLICATOR:
+            if "slot_idx" in p and not (0 <= int(p.get("slot_idx", -1)) <= 9):
+                return False, f"Ô kho đồ không hợp lệ: {p.get('slot_idx')}"
             dup_key = str(p.get("duplicator_key", "")).lower()
             unit_cost = int(p.get("unit_cost", 1))
             if "small" in dup_key and unit_cost > 2:

@@ -118,18 +118,28 @@ ITEM_VI_NAMES: Dict[str, str] = {
     "magneticremover": "Nam Châm Ma Thuật",
     "reforger": "Búa Rèn",
     "championduplicator": "Máy Nhân Bản Lớn (1-5v)",
+    "lesserchampionduplicator": "Máy Nhân Bản Thường (≤3v)",
+    "smallchampionduplicator": "Máy Nhân Bản Cỡ Bé (≤2v)",
     "lesserduplicator": "Máy Nhân Bản Thường (≤3v)",
     "smallduplicator": "Máy Nhân Bản Cỡ Bé (≤2v)",
+    "masterworkupgrade": "Nâng Cấp Tuyệt Phẩm",
+    "itemanvil": "Gói Trang Bị Hoàn Chỉnh",
+    "componentanvil": "Gói Trang Bị Thành Phần",
+    "tomeoftraits": "Sách Chọn Ấn",
 }
 
 CONSUMABLE_KEYS = {
     "magneticremover",
     "reforger",
     "championduplicator",
+    "lesserchampionduplicator",
+    "smallchampionduplicator",
     "lesserduplicator",
     "smallduplicator",
+    "masterworkupgrade",
     "itemanvil",
     "componentanvil",
+    "tomeoftraits",
 }
 
 # Ornn / Artifact recommendations grouped by carry/tank role

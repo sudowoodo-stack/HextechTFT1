@@ -8,6 +8,8 @@ import json
 import os
 import re
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -83,12 +85,12 @@ def is_tft_process_elevated() -> Optional[bool]:
             pid = int(proc.info["pid"])
             h_proc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
             if not h_proc:
-                # Access denied on OpenProcess for another process usually means it IS elevated
-                return True
+                # Do NOT assume elevated on generic OpenProcess failure / Vanguard PPL
+                continue
             try:
                 h_tok = ctypes.c_void_p()
                 if not advapi32.OpenProcessToken(h_proc, TOKEN_QUERY, ctypes.byref(h_tok)):
-                    return True
+                    continue
                 try:
                     elev = ctypes.c_uint32(0)
                     ret_len = ctypes.c_uint32(0)
@@ -138,7 +140,9 @@ class RiotClientBridge:
         self.riot_id: str = ""
         self.puuid: str = ""
         self.last_phase: Optional[str] = None
-        self._last_teamplanner_save_count: int = 0
+        self._last_tp_save_line: str = ""
+        self._last_id_log_scan_ts: float = 0.0
+        self._session_lock = threading.Lock()
         self._session = requests.Session()
         self._session.verify = False
 
@@ -182,14 +186,15 @@ class RiotClientBridge:
         token = base64.b64encode(f"riot:{password}".encode()).decode()
         url = f"https://127.0.0.1:{port}{endpoint}"
         try:
-            r = self._session.request(
-                method,
-                url,
-                headers={"Authorization": f"Basic {token}"},
-                timeout=timeout,
-            )
-            if r.status_code == 200:
-                return r.json() if r.text else {}
+            with self._session_lock:
+                r = self._session.request(
+                    method,
+                    url,
+                    headers={"Authorization": f"Basic {token}"},
+                    timeout=timeout,
+                )
+                if r.status_code == 200:
+                    return r.json() if r.text else {}
         except Exception:
             pass
         return None
@@ -222,17 +227,18 @@ class RiotClientBridge:
                 for mf in sdk.rglob("patchline_manifest.json"):
                     try:
                         txt = mf.read_text(encoding="utf-8", errors="ignore")
-                        m = re.search(r"(?:Set|rls-)(\d+)", txt, flags=re.I)
+                        m = re.search(r"\b(?:TFTSet|Set|rls-)(\d+)", txt, flags=re.I)
                         if m:
                             return m.group(1)
                     except Exception:
                         pass
 
-        # Fallback: parse rls-19.x.x directly from TFT.log
+        # Fallback: parse rls-19.x.x directly from bounded TFT.log header
         log_p = find_tft_log_path()
         if log_p:
             try:
-                head = log_p.read_text(encoding="utf-8", errors="ignore")[:180000]
+                with log_p.open("rb") as f:
+                    head = f.read(180000).decode("utf-8", errors="ignore")
                 m = re.search(r"rls-(\d+)\.\d+\.\d+", head)
                 if m:
                     return m.group(1)
@@ -249,31 +255,38 @@ class RiotClientBridge:
             return "Lobby"
         try:
             size = log_p.stat().st_size
-            read_from = max(0, size - 65536)
+            read_from = max(0, size - 262144)
             with log_p.open("rb") as f:
                 f.seek(read_from)
                 tail = f.read().decode("utf-8", errors="ignore")
 
             for line in reversed(tail.splitlines()):
-                ll = line.lower()
-                if "match found, showing afk check modal" in ll or "afk check modal" in ll:
-                    return "ReadyCheck"
-                if "entering game" in ll or "gamephase: inprogress" in ll or "tft_round_planning" in ll or "tft_round_combat" in ll:
-                    return "InProgress"
-                if "waitingforstats" in ll or "endofgame" in ll or "eogstats" in ll:
-                    return "WaitingForStats"
-                if "matchmaking" in ll and "search" in ll:
-                    return "Matchmaking"
-                if "updated phase from" in ll and "to inprogress" in ll:
-                    return "InProgress"
-                if "updated phase from" in ll and "to idle" in ll:
+                if "Exiting LobbyState[ETFTLobbyState::EndOfGameSummary]" in line:
                     return "Lobby"
+                if "Entering LobbyState[ETFTLobbyState::EndOfGameSummary]" in line or "GameState[TERMINATED]" in line:
+                    return "WaitingForStats"
+                if "updated phase from Gameplay to Idle" in line:
+                    return "Lobby"
+                if (
+                    "updated phase from Idle to Gameplay" in line
+                    or "Entering LobbyState[ETFTLobbyState::InGame]" in line
+                    or "game-update/IN_PROGRESS" in line
+                    or "ETFTPhaseType::" in line
+                ):
+                    return "InProgress"
+                if "Match found, showing AFK Check Modal" in line:
+                    return "ReadyCheck"
+                if (
+                    "Entered matchmaking" in line
+                    or "Entering LobbyState[ETFTLobbyState::Matchmaking]" in line
+                ):
+                    return "Matchmaking"
             return "Lobby"
         except Exception:
             return "Lobby"
 
     def check_teamplanner_saved_event(self) -> bool:
-        """Detect new 'Saved TeamPlanner PlayerPreferences.' events in TFT.log for auto re-sync."""
+        """Detect new 'Saved TeamPlanner PlayerPreferences' events in TFT.log for auto re-sync."""
         log_p = find_tft_log_path()
         if not log_p:
             return False
@@ -282,9 +295,13 @@ class RiotClientBridge:
             with log_p.open("rb") as f:
                 f.seek(max(0, size - 65536))
                 tail = f.read().decode("utf-8", errors="ignore")
-            cnt = tail.count("Saved TeamPlanner PlayerPreferences")
-            if cnt > self._last_teamplanner_save_count:
-                self._last_teamplanner_save_count = cnt
+            latest_line = ""
+            for line in reversed(tail.splitlines()):
+                if "Saved TeamPlanner PlayerPreferences" in line:
+                    latest_line = line.strip()
+                    break
+            if latest_line and latest_line != self._last_tp_save_line:
+                self._last_tp_save_line = latest_line
                 return True
         except Exception:
             pass
@@ -331,27 +348,26 @@ class RiotClientBridge:
                         tl = str(acct.get("tag_line") or "").strip()
                         self.riot_id = f"{gn}#{tl}" if tl else gn
 
-        # 3) Fallback: parse Riot ID & PUUID from TFT.log
+        # 3) Fallback: parse Riot ID & PUUID from bounded TFT.log head with 20s cache backoff
         if not self.riot_id or not self.puuid:
-            log_p = find_tft_log_path()
-            if log_p:
-                try:
-                    txt = log_p.read_text(encoding="utf-8", errors="ignore")[:350000]
-                    if not self.riot_id:
-                        m = re.search(r'"game_name"\s*:\s*"([^"]+)"[^}]{0,120}"tag_line"\s*:\s*"([^"]+)"', txt)
-                        if m:
-                            self.riot_id = f"{m.group(1)}#{m.group(2)}"
-                        else:
-                            # Match escaped JSON or plain 'Name#Tag' in TFT.log player payload
-                            m2 = re.search(r'([A-Za-z0-9 _.-]{3,24}#[A-Za-z0-9]{2,6})', txt)
-                            if m2:
-                                self.riot_id = m2.group(1).strip()
-                    if not self.puuid:
-                        mp = re.search(r'puuid\\?"\s*:\s*\\?"([0-9a-fA-F-]{32,40})\\?"', txt)
-                        if mp:
-                            self.puuid = mp.group(1)
-                except Exception:
-                    pass
+            now = time.monotonic()
+            if (now - self._last_id_log_scan_ts) >= 20.0:
+                self._last_id_log_scan_ts = now
+                log_p = find_tft_log_path()
+                if log_p:
+                    try:
+                        with log_p.open("rb") as f:
+                            txt = f.read(65536).decode("utf-8", errors="ignore")
+                        if not self.riot_id:
+                            m = re.search(r'"game_name"\s*:\s*"([^"]+)"[^}]{0,120}"tag_line"\s*:\s*"([^"]+)"', txt)
+                            if m:
+                                self.riot_id = f"{m.group(1)}#{m.group(2)}"
+                        if not self.puuid:
+                            mp = re.search(r'puuid\\?"\s*:\s*\\?"([0-9a-fA-F-]{32,40})\\?"', txt)
+                            if mp:
+                                self.puuid = mp.group(1)
+                    except Exception:
+                        pass
 
         if is_tft_standalone_running():
             client = "TFT Standalone"
@@ -471,8 +487,8 @@ class RiotClientBridge:
         if gus.exists():
             try:
                 txt = gus.read_text(encoding="utf-8", errors="ignore")
-                w = re.search(r"ResolutionSizeX\s*=\s*(\d+)", txt)
-                h = re.search(r"ResolutionSizeY\s*=\s*(\d+)", txt)
+                w = re.search(r"^ResolutionSizeX\s*=\s*(\d+)", txt, flags=re.M)
+                h = re.search(r"^ResolutionSizeY\s*=\s*(\d+)", txt, flags=re.M)
                 fm = re.search(r"^FullscreenMode\s*=\s*(\d+)", txt, flags=re.M)
                 mode_num = int(fm.group(1)) if fm else 1
                 mode_label = {0: "Fullscreen (Độc quyền)", 1: "Không viền (Borderless)", 2: "Cửa sổ (Windowed)"}.get(

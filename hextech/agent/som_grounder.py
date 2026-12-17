@@ -139,10 +139,16 @@ class SetOfMarksGrounder:
     def resolve_unit_point(self, win: Dict[str, Any], zone: str, loc: Any, torso: bool = False) -> Optional[Tuple[int, int]]:
         pt: Optional[Tuple[int, int]] = None
         if zone == "board" and isinstance(loc, (list, tuple)) and len(loc) == 2:
-            pt = (win.get("board_hexes") or {}).get((int(loc[0]), int(loc[1])))
+            try:
+                pt = (win.get("board_hexes") or {}).get((int(loc[0]), int(loc[1])))
+            except (TypeError, ValueError):
+                pt = None
         elif zone == "bench":
             slots = win.get("bench_slots") or []
-            idx = int(loc)
+            try:
+                idx = int(loc)
+            except (TypeError, ValueError):
+                return None
             if 0 <= idx < len(slots):
                 pt = slots[idx]
         if pt is None:
@@ -202,6 +208,7 @@ class SetOfMarksGrounder:
                 action.src_xy = pt("board:3,0")
                 action.dst_xy = pt("board:3,6")
         elif at == ActionType.INSPECT_UNIT:
+            # Ground to torso for Shadow HUD ring; ClosedLoopExecutor passes foot point (torso=False) to inspect_unit_at()
             action.dst_xy = self.resolve_unit_point(win, str(p.get("zone", "board")), p.get("loc", (0, 0)), torso=True)
         elif at == ActionType.CLOSE_INSPECT:
             action.dst_xy = pt("inspect_close")

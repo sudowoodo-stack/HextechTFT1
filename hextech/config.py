@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import threading
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Dict, List, Tuple
+
+_CONFIG_SAVE_LOCK = threading.Lock()
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
@@ -94,10 +97,11 @@ class BotConfig:
     overlay_h: int = 268
 
     def save(self, path: Path = CONFIG_FILE) -> None:
-        ensure_dirs()
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(asdict(self), ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(path)
+        with _CONFIG_SAVE_LOCK:
+            ensure_dirs()
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(asdict(self), ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(path)
 
     @classmethod
     def load(cls, path: Path = CONFIG_FILE) -> "BotConfig":

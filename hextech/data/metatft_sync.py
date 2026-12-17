@@ -256,8 +256,10 @@ class MetaTFTDatabase:
                 trait_names_set.add(name)
         self.all_traits_vi = sorted(trait_names_set)
 
-        # Units (keep shop units with cost >= 1)
+        # Units (keep shop units with cost >= 1; skip non-shop summons/forms like nidaleecougar)
         for u in raw.get("units", []):
+            if "shopUnit" in u and u.get("shopUnit") is False:
+                continue
             cost = int(u.get("cost") or 0)
             traits = u.get("traits") or []
             if cost < 1 or not traits:

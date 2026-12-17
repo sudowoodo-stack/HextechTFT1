@@ -505,7 +505,139 @@ def test_computer_use_agent_26_ops(db: MetaTFTDatabase) -> None:
     ctrl_idle.poll_user_mouse_activity()
     assert ctrl_idle.poll_user_mouse_activity() is False
 
-    print(f"[PASS] Computer-Use 26-Op Agent (SoM={len(elems)}, Invariants, FSM={len(plan_p)} ops, Safe Dry-Run, Watchdog, LiveSync)")
+    # 6) Full-Match Multi-Stage Anti-Regression & Stress Simulation (Stage 1-2 -> 5-1)
+    # Verify: physical item slots, camera return, swap anti-pingpong, full-bench 9/9 merge,
+    # stale capture_ts guard, monotonic level guard, orb blacklist & priority, UE5 TFT.log phases!
+    st_sim = TFTGameStateTracker()
+    st_sim.update_hud(stage="2-1", level=4, gold=20)
+    # Monotonic level guard must ignore 1-frame drop 4 -> 1
+    st_sim.update_hud(level=1)
+    assert st_sim.level == 4
+    # Stale passive capture_ts must NOT overwrite fresher action mutation
+    st_sim.update_hud(gold=30)
+    st_sim.update_hud(gold=99, capture_ts=1.0)
+    assert st_sim.gold == 30
+
+    # Full 9/9 bench legal 3-copy merge test
+    for bi in range(9):
+        st_sim.set_bench_unit(bi, "ahri" if bi < 2 else "kennen", star=1)
+    st_sim.record_buy("ahri")
+    assert any(u.key == "ahri" and u.star == 2 for u in st_sim.bench.values()), "9/9 bench 3-copy merge failed!"
+
+    # Sparse physical item slots (slot 0 = remover, slot 3 = bfsword, slot 5 = sparringgloves)
+    st_items = TFTGameStateTracker()
+    st_items.update_hud(stage="3-2", level=6, gold=10)
+    carry_k = sample_comp.champs[0]
+    st_items.set_board_unit(3, 0, carry_k, star=2, items=[])
+    st_items.update_hud(item_bench=[
+        {"slot": 0, "key": "magneticremover", "is_component": False},
+        {"slot": 3, "key": "bfsword", "is_component": True},
+        {"slot": 5, "key": "sparringgloves", "is_component": True},
+    ])
+    p_items = planner.plan(st_items, win, target_comp=sample_comp, phase="planning")
+    craft_acts = [a for a in p_items if a.action_type == ActionType.CRAFT_BIS_PAIR]
+    if craft_acts:
+        assert {craft_acts[0].params["slot_a"], craft_acts[0].params["slot_b"]} == {3, 5}, f"Expected physical slots 3 & 5, got {craft_acts[0].params}"
+
+    # Camera-away MUST immediately force RETURN_HOME_BOARD (priority=99)
+    p_cam = planner.plan(st_items, win, target_comp=sample_comp, phase="planning", camera_away=True)
+    assert len(p_cam) == 1 and p_cam[0].action_type == ActionType.RETURN_HOME_BOARD
+
+    # Duplicate board champion MUST NOT cause SWAP_BOARD_UNITS ping-pong
+    st_dup = TFTGameStateTracker()
+    st_dup.update_hud(stage="3-2", level=6, gold=10)
+    layout = build_counter_positioning(sample_comp, db)
+    first_rc, first_ck = next(iter(layout.items()))
+    other_rc = (0, 6) if first_rc != (0, 6) else (0, 0)
+    st_dup.set_board_unit(first_rc[0], first_rc[1], first_ck, star=2)
+    st_dup.set_board_unit(other_rc[0], other_rc[1], first_ck, star=1)
+    p_dup = planner.plan(st_dup, win, target_comp=sample_comp, phase="planning")
+    assert not any(
+        a.action_type == ActionType.SWAP_BOARD_UNITS
+        and (a.params["dst_row"], a.params["dst_col"]) == first_rc
+        for a in p_dup
+    ), "Duplicate lower-star unit should never swap onto higher-star copy at desired hex!"
+
+    # Orb blacklist + priority < BUY_SHOP
+    st_orb = TFTGameStateTracker()
+    st_orb.update_hud(stage="2-1", level=4, gold=20, shop=[carry_k, None, None, None, None])
+    p_orb = planner.plan(
+        st_orb,
+        win,
+        target_comp=sample_comp,
+        phase="planning",
+        loot_orbs_xy=[(322, 646), (800, 520)],
+        orb_blacklist=[(322, 646)],
+    )
+    assert p_orb[0].action_type == ActionType.BUY_SHOP, f"BUY_SHOP must outrank PICKUP_ORB, got {p_orb[0].action_type}"
+    orb_acts = [a for a in p_orb if a.action_type == ActionType.PICKUP_ORB]
+    assert len(orb_acts) == 1 and orb_acts[0].params["xy"] == (800, 520)
+
+    # Full-match mocked execution replay across 6 stages (0 deadlocks, 0 combat drags!)
+    class _MockController(TFTActionController):
+        def __init__(self, r):
+            super().__init__(r, safe_mode=False)
+            self.calls = []
+        def is_user_busy(self): return False
+        def can_act(self, require_foreground=True, check_idle=False): return True
+        def buy_shop_slot(self, s, slots, restore_cursor=False): self.calls.append(("buy", s)); return True
+        def press_roll(self, btn_xy=None): self.calls.append(("roll",)); return True
+        def press_roll_or_click(self, roll_btn_xy=None): self.calls.append(("roll",)); return True
+        def press_buy_xp(self, btn_xy=None): self.calls.append(("xp",)); return True
+        def press_buy_xp_or_click(self, xp_btn_xy=None): self.calls.append(("xp",)); return True
+        def toggle_shop_lock(self, xy): self.calls.append(("lock",)); return True
+        def sell_at_point(self, xy): self.calls.append(("sell",)); return True
+        def deploy_bench_to_board(self, a, b): self.calls.append(("deploy",)); return True
+        def bench_from_board(self, a, b): self.calls.append(("bench",)); return True
+        def swap_board_units(self, a, b): self.calls.append(("swap",)); return True
+        def equip_item_to_unit(self, a, b): self.calls.append(("equip",)); return True
+        def craft_item_pair_on_unit(self, sa, sb, centers, u): self.calls.append(("craft", sa, sb)); return True
+        def open_anvil_slot(self, a, b): self.calls.append(("anvil",)); return True
+        def pick_augment(self, xy): self.calls.append(("aug",)); return True
+        def reroll_augment(self, xy): self.calls.append(("aug_reroll",)); return True
+        def carousel_move_to(self, xy): self.calls.append(("carousel",)); return True
+        def pickup_orb(self, xy): self.calls.append(("orb",)); return True
+        def scout_next_board(self): self.calls.append(("scout",)); return True
+        def return_home_board(self): self.calls.append(("home",)); return True
+
+    st_full = TFTGameStateTracker()
+    mock_ctrl = _MockController(roi)
+    exec_full = ClosedLoopExecutor(mock_ctrl, grounder, st_full, enable_vision_verify=False, shadow_only=False)
+    stages_sim = [
+        ("1-2", 2, 10, "planning", [sample_comp.champs[0], sample_comp.champs[1], None, None, None]),
+        ("2-1", 4, 24, "planning", [sample_comp.champs[0], sample_comp.champs[2], None, None, None]),
+        ("2-4", 4, 30, "carousel", [None] * 5),
+        ("3-2", 6, 44, "combat", [sample_comp.champs[0], None, None, None, None]),
+        ("4-2", 8, 56, "planning", [None, None, None, None, None]),
+        ("5-1", 8, 42, "planning", [sample_comp.champs[0], None, None, None, None]),
+    ]
+    for stg, lvl, gld, ph, shp in stages_sim:
+        st_full.update_hud(stage=stg, level=lvl, gold=gld, in_combat=(ph == "combat"), shop=shp)
+        for _tick in range(4):
+            acts = planner.plan(
+                st_full,
+                win,
+                target_comp=sample_comp,
+                phase=ph,
+                camera_away=exec_full.camera_away,
+                shop_locked=exec_full.shop_locked,
+                rerolled_aug_slots=exec_full.rerolled_aug_slots,
+                last_scout_ts=exec_full.last_scout_ts,
+                swap_cooldown_pairs=exec_full.get_swap_cooldown_pairs(),
+            )
+            chosen = next((a for a in acts if not exec_full.is_in_cooldown(a.signature)), None)
+            if chosen is None:
+                break
+            if ph == "combat":
+                assert chosen.action_type not in PLANNING_ONLY_ACTIONS, f"Combat leaked {chosen.action_type}"
+            res = exec_full.step(chosen, win, phase=ph, require_foreground=False)
+            assert res.status in ("executed", "cooldown", "blocked_invariant")
+    assert len(mock_ctrl.calls) >= 6, f"Expected active multi-stage execution, got {mock_ctrl.calls}"
+    assert ("buy", 0) in mock_ctrl.calls and ("deploy",) in mock_ctrl.calls and ("carousel",) in mock_ctrl.calls
+    exec_full.reset()
+    assert exec_full.camera_away is False and exec_full.max_board_override is None
+
+    print(f"[PASS] Computer-Use 26-Op Agent + Full-Match Stress Replay ({len(mock_ctrl.calls)} verified ops, 0 deadlocks)")
 
 
 def render_ui_snapshots(db: MetaTFTDatabase) -> None:

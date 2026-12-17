@@ -301,8 +301,8 @@ def apply_win32_click_through(hwnd: int, exclude_from_capture: bool = True) -> N
         pass
 
 
-def apply_win32_acrylic_blur(hwnd: int, accent_color: int = 0xC8140C07) -> None:
-    """Enable Windows Acrylic / Blur Behind effect on frameless overlay window."""
+def apply_win32_acrylic_blur(hwnd: int, accent_color: int = 0xC8140C07, exclude_from_capture: bool = True) -> None:
+    """Enable Windows Acrylic / Blur Behind effect and exclude overlay from MSS screen capture."""
     try:
         class ACCENT_POLICY(ctypes.Structure):
             _fields_ = [
@@ -322,5 +322,8 @@ def apply_win32_acrylic_blur(hwnd: int, accent_color: int = 0xC8140C07) -> None:
         policy = ACCENT_POLICY(4, 2, accent_color, 0)  # ACCENT_ENABLE_ACRYLICBLURBEHIND
         data = WINDOWCOMPOSITIONATTRIBDATA(19, ctypes.pointer(policy), ctypes.sizeof(policy))
         ctypes.windll.user32.SetWindowCompositionAttribute(wintypes.HWND(hwnd), ctypes.byref(data))
+        if exclude_from_capture:
+            WDA_EXCLUDEFROMCAPTURE = 0x00000011
+            ctypes.windll.user32.SetWindowDisplayAffinity(wintypes.HWND(hwnd), WDA_EXCLUDEFROMCAPTURE)
     except Exception:
         pass

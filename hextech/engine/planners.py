@@ -55,7 +55,11 @@ class AugmentDirectives:
     bonus_team_size: int = 0
 
     @classmethod
-    def from_augments(cls, picked: List[str]) -> "AugmentDirectives":
+    def from_augments(
+        cls,
+        picked: List[str],
+        equipped_items: Optional[Any] = None,
+    ) -> "AugmentDirectives":
         d = cls()
         joined = " | ".join(strip_accents(a).lower() for a in picked)
         if any(k in joined for k in ("quy phong ho", "hedge fund")):
@@ -82,8 +86,22 @@ class AugmentDirectives:
             d.lucky_gloves = True
         if any(k in joined for k in ("vuong mien hac hoa", "cursed crown")):
             d.bonus_team_size += 2
-        if any(k in joined for k in ("tan binh", "new recruit", "tactician")):
+        # Narrow match so Tactician's Kitchen never triggers +1 team size
+        if any(k in joined for k in ("tan binh", "new recruit")):
             d.bonus_team_size += 1
+        if any(k in joined for k in ("tactician's crown", "tacticians crown", "vuong mien chien thuat")):
+            d.bonus_team_size += 1
+
+        # Count equipped Tactician's Crown / Cape / Shield (+1 team size each)
+        tactician_keys = {"tacticianscrown", "tacticianscape", "tacticiansshield"}
+        if isinstance(equipped_items, dict):
+            for k, cnt in equipped_items.items():
+                if normalize_item_key(str(k)) in tactician_keys:
+                    d.bonus_team_size += max(0, int(cnt or 0))
+        elif equipped_items:
+            for item in equipped_items:
+                if normalize_item_key(str(item)) in tactician_keys:
+                    d.bonus_team_size += 1
         return d
 
 
@@ -231,11 +249,13 @@ class LevelingPlanner:
         if cap == 0 and gold >= 4:
             return True, f"Lõi không lợi tức ({gold}g) -> đẩy XP lên Lv{level + 1}"
 
-        # Slow Roll comps: protect 50g interest floor at target reroll level
+        # Slow Roll comps: protect interest floor at target reroll level, then allow late-game leveling at Stage 5+
         for target_lvl in (5, 6, 7):
             if f"lvl {target_lvl}" in ps or f"lv{target_lvl}" in ps:
                 if level < target_lvl and gold >= cap + 4:
                     return True, f"Dư lãi ({gold}g) -> đẩy lên mốc Slow Roll Lv{target_lvl}"
+                if s_num >= 5 and gold >= cap + 4:
+                    return True, f"Cuối trận (Vòng {s_num}+) dư lãi ({gold}g) -> đẩy XP lên Lv{level + 1}"
                 return False, ""
 
         # Standard / Fast 8 / Fast 9 breakpoints
@@ -268,13 +288,17 @@ class RollPlanner:
         play_style: str = "Fast 8",
         has_unbought_target_in_shop: bool = False,
         directives: Optional[AugmentDirectives] = None,
+        bench_full: bool = False,
     ) -> Tuple[bool, str]:
         if has_unbought_target_in_shop or gold < 2:
+            return False, ""
+        # Prevent wasteful rolling onto a full 9/9 bench unless emergency all-in
+        if bench_full and hp > 25:
             return False, ""
         d = directives or AugmentDirectives()
         s_num, r_num = parse_stage(stage) or (2, 1)
         ps = (play_style or "Fast 8").lower()
-        floor = max(20, d.interest_cap - (10 if d.lower_roll_floor else 0))
+        floor = 0 if d.interest_cap == 0 else max(20, d.interest_cap - (10 if d.lower_roll_floor else 0))
 
         # Emergency All-In
         if (s_num >= 4 and hp <= 30) or (s_num >= 3 and hp <= 15):
@@ -331,12 +355,15 @@ class ItemCraftPlanner:
 
         advice: List[Dict[str, Any]] = []
         used_comp_indices: set[int] = set()
+        used_completed_indices: set[int] = set()
 
         # 1) Already completed BIS items on bench -> suggest equipping immediately
-        for ik in bench_completed:
+        for ci, ik in enumerate(bench_completed):
             for ck, bis_list in comp_items.items():
                 if ik in [normalize_item_key(x) for x in bis_list]:
                     if equipped[ik] < 2:
+                        equipped[ik] += 1
+                        used_completed_indices.add(ci)
                         ch = self.db.champions.get(ck)
                         cname = ch.name if ch else ck.title()
                         tag = "BIS" if ck in owned_set else "TẠM GIỮ"
@@ -369,6 +396,7 @@ class ItemCraftPlanner:
                     continue
                 used_comp_indices.add(idx1)
                 used_comp_indices.add(idx2)
+                equipped[ik] += 1
                 ch = self.db.champions.get(ck)
                 cname = ch.name if ch else ck.title()
                 advice.append({
@@ -381,11 +409,63 @@ class ItemCraftPlanner:
                     "priority": 90,
                 })
 
+        # 2b) Unmapped completed items on bench (e.g. Carousel / Anvil / Orbs) -> equip on best role-matching board unit
+        artifact_roles = {normalize_item_key(a["key"]): a["role"] for a in ORNN_ARTIFACTS}
+        skip_equip_keys = {"tacticianscrown", "tacticianscape", "tacticiansshield"}
+        comp_champ_set = set(target_comp.champs) if target_comp else set()
+        known_board = [ck for ck in (owned_board_champs or []) if ck and ck != "unknown"]
+        for ci, ik in enumerate(bench_completed):
+            if ci in used_completed_indices:
+                continue
+            if ik in skip_equip_keys or "anvil" in ik or "tomeoftraits" in ik:
+                continue
+            role = ITEM_ROLE_MAP.get(ik) or artifact_roles.get(ik) or "flex"
+            best_ck = ""
+            best_score = -1
+            for ck in known_board:
+                ch = self.db.champions.get(ck)
+                u_role = ch.role if ch else "ad"
+                cost = int(ch.cost) if ch else 1
+                sc = cost * 3 + (10 if ck in comp_champ_set else 0)
+                if role == "tank":
+                    sc += 30 if u_role == "tank" else (15 if u_role == "bruiser" else 0)
+                elif role == "ap":
+                    sc += 30 if u_role == "ap" else 0
+                elif role == "ad":
+                    sc += 30 if u_role == "ad" else (15 if u_role == "bruiser" else 0)
+                elif role == "bruiser":
+                    sc += 30 if u_role == "bruiser" else (15 if u_role in ("tank", "ad") else 0)
+                else:
+                    sc += 10
+                if sc > best_score:
+                    best_score = sc
+                    best_ck = ck
+            if best_ck:
+                ch = self.db.champions.get(best_ck)
+                cname = ch.name if ch else best_ck.title()
+            else:
+                cname = {"tank": "Tank trên sân", "ap": "Carry Phép trên sân", "ad": "Carry STVL trên sân", "bruiser": "Đấu Sĩ trên sân"}.get(role, "Tướng trên sân")
+            equipped[ik] += 1
+            advice.append({
+                "champ_key": best_ck,
+                "champ_name": cname,
+                "item_key": ik,
+                "item_name": ITEM_VI_NAMES.get(ik, ik),
+                "components": [],
+                "tag": "LẮP ĐỒ",
+                "priority": 74,
+            })
+
         # 3) Role-based Tempo Slam fallback if >= 2 unused components remain
         rem_comps = [k for i, k in enumerate(bench_comps) if i not in used_comp_indices]
+        used_rem: set[int] = set()
         if len(rem_comps) >= 2 and len(advice) < 3:
             for i in range(len(rem_comps)):
+                if i in used_rem:
+                    continue
                 for j in range(i + 1, len(rem_comps)):
+                    if j in used_rem:
+                        continue
                     pair = tuple(sorted((rem_comps[i], rem_comps[j])))
                     rec = CRAFT_RECIPES.get(pair)
                     if not rec:
@@ -393,6 +473,9 @@ class ItemCraftPlanner:
                     ik, vi_name, role = rec
                     if equipped[ik] >= 2:
                         continue
+                    used_rem.add(i)
+                    used_rem.add(j)
+                    equipped[ik] += 1
                     role_label = {"tank": "Tank trên sân", "ap": "Carry Phép tạm", "ad": "Carry STVL tạm"}.get(role, "Tướng giữ đồ")
                     advice.append({
                         "champ_key": "",

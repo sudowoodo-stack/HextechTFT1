@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import os
 from typing import Any, Dict, List, Optional, Tuple
 
 import psutil
@@ -13,6 +14,17 @@ TFT_PROCESS_NAMES = {
     "tftclient-win64-shipping.exe",
     "tftclient.exe",
     "league of legends.exe",
+}
+EXCLUDED_PROCESS_NAMES = {
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "browser.exe",
+    "opera.exe",
+    "brave.exe",
+    "obs64.exe",
+    "code.exe",
+    "discord.exe",
 }
 TFT_TITLE_HINTS = ("teamfight tactics", "đấu trường chân lý", "league of legends (tm) client", "tft")
 
@@ -37,57 +49,113 @@ class TFTAutoROI:
         self.nudge_x = int(nudge_x)
         self.nudge_y = int(nudge_y)
         self.last_window: Dict[str, Any] = {}
+        self._cached_hwnd: int = 0
+        self._cached_pid: int = 0
+        self._cached_process: str = ""
 
     def set_nudge(self, dx: int, dy: int) -> None:
         self.nudge_x = int(dx)
         self.nudge_y = int(dy)
 
     def find_tft_window(self) -> Dict[str, Any]:
-        """Locate the active TFT game window and return full ROI geometry dict."""
+        """Locate the active TFT game window (with fast cached-HWND path) and return full ROI geometry dict."""
         found_info: Optional[Dict[str, Any]] = None
 
-        def _enum_cb(hwnd: int, _extra: Any) -> bool:
-            nonlocal found_info
-            if not win32gui.IsWindowVisible(hwnd):
-                return True
+        # Fast path: reuse last valid HWND without EnumWindows + psutil scans
+        if self._cached_hwnd:
             try:
-                title = (win32gui.GetWindowText(hwnd) or "").strip()
-                _, pid = win32process.GetWindowThreadProcessId(hwnd)
-                proc_name = ""
+                hwnd = self._cached_hwnd
+                if (
+                    win32gui.IsWindow(hwnd)
+                    and win32gui.IsWindowVisible(hwnd)
+                    and not win32gui.IsIconic(hwnd)
+                ):
+                    _, pid = win32process.GetWindowThreadProcessId(hwnd)
+                    if not self._cached_pid or pid == self._cached_pid:
+                        cl_rect = win32gui.GetClientRect(hwnd)
+                        w = cl_rect[2] - cl_rect[0]
+                        h = cl_rect[3] - cl_rect[1]
+                        if w >= 640 and h >= 400:
+                            left, top = win32gui.ClientToScreen(hwnd, (0, 0))
+                            found_info = {
+                                "found": True,
+                                "hwnd": hwnd,
+                                "process": self._cached_process,
+                                "title": (win32gui.GetWindowText(hwnd) or "").strip(),
+                                "left": int(left),
+                                "top": int(top),
+                                "width": int(w),
+                                "height": int(h),
+                            }
+                if found_info is None:
+                    self._cached_hwnd = 0
+                    self._cached_pid = 0
+                    self._cached_process = ""
+            except Exception:
+                self._cached_hwnd = 0
+                self._cached_pid = 0
+                self._cached_process = ""
+
+        if found_info is None:
+            my_pid = os.getpid()
+            candidates: List[Tuple[int, int, int, Dict[str, Any]]] = []
+
+            def _enum_cb(hwnd: int, _extra: Any) -> bool:
+                if not win32gui.IsWindowVisible(hwnd) or win32gui.IsIconic(hwnd):
+                    return True
                 try:
-                    proc_name = (psutil.Process(pid).name() or "").lower()
+                    _, pid = win32process.GetWindowThreadProcessId(hwnd)
+                    if pid == my_pid:
+                        return True
+                    proc_name = ""
+                    try:
+                        proc_name = (psutil.Process(pid).name() or "").lower()
+                    except Exception:
+                        pass
+                    if proc_name in EXCLUDED_PROCESS_NAMES:
+                        return True
+                    is_proc = proc_name in TFT_PROCESS_NAMES
+                    title = (win32gui.GetWindowText(hwnd) or "").strip()
+                    tl = title.lower()
+                    is_title = tl in ("tft", "teamfight tactics", "đấu trường chân lý") or any(
+                        h in tl for h in ("teamfight tactics", "đấu trường chân lý", "league of legends (tm) client")
+                    )
+                    if not (is_proc or is_title):
+                        return True
+                    cl_rect = win32gui.GetClientRect(hwnd)
+                    w = cl_rect[2] - cl_rect[0]
+                    h = cl_rect[3] - cl_rect[1]
+                    if w < 640 or h < 400:
+                        return True
+                    left, top = win32gui.ClientToScreen(hwnd, (0, 0))
+                    info = {
+                        "found": True,
+                        "hwnd": hwnd,
+                        "process": proc_name,
+                        "title": title,
+                        "left": int(left),
+                        "top": int(top),
+                        "width": int(w),
+                        "height": int(h),
+                    }
+                    # Strictly prioritize actual TFT game processes over title-only matches
+                    priority = 1 if is_proc else 0
+                    candidates.append((priority, w * h, pid, info))
                 except Exception:
                     pass
-                is_proc = proc_name in TFT_PROCESS_NAMES
-                is_title = title.lower() in ("tft", "teamfight tactics", "đấu trường chân lý") or any(
-                    h in title.lower() for h in ("teamfight tactics", "đấu trường chân lý", "league of legends (tm) client")
-                )
-                if not (is_proc or is_title):
-                    return True
-                cl_rect = win32gui.GetClientRect(hwnd)
-                w = cl_rect[2] - cl_rect[0]
-                h = cl_rect[3] - cl_rect[1]
-                if w < 640 or h < 400:
-                    return True
-                left, top = win32gui.ClientToScreen(hwnd, (0, 0))
-                found_info = {
-                    "found": True,
-                    "hwnd": hwnd,
-                    "process": proc_name,
-                    "title": title,
-                    "left": int(left),
-                    "top": int(top),
-                    "width": int(w),
-                    "height": int(h),
-                }
-                return False
-            except Exception:
                 return True
 
-        try:
-            win32gui.EnumWindows(_enum_cb, None)
-        except Exception:
-            pass
+            try:
+                win32gui.EnumWindows(_enum_cb, None)
+            except Exception:
+                pass
+
+            if candidates:
+                candidates.sort(key=lambda c: (c[0], c[1]), reverse=True)
+                _, _, best_pid, found_info = candidates[0]
+                self._cached_hwnd = int(found_info["hwnd"])
+                self._cached_pid = int(best_pid)
+                self._cached_process = str(found_info["process"])
 
         if found_info is None:
             sw, sh = _get_primary_screen_size()
@@ -113,15 +181,12 @@ class TFTAutoROI:
         return found_info
 
     def is_tft_foreground(self) -> bool:
-        """Return True if the foreground window is TFT/LoL."""
+        """Return True if the foreground window is TFT/LoL (strictly by cached HWND or game process)."""
         try:
             fg = win32gui.GetForegroundWindow()
             if not fg:
                 return False
             if self.last_window.get("found") and fg == self.last_window.get("hwnd"):
-                return True
-            title = (win32gui.GetWindowText(fg) or "").strip().lower()
-            if title == "tft" or any(h in title for h in ("teamfight tactics", "đấu trường chân lý", "league of legends (tm) client")):
                 return True
             _, pid = win32process.GetWindowThreadProcessId(fg)
             pname = (psutil.Process(pid).name() or "").lower()
@@ -200,10 +265,10 @@ class TFTAutoROI:
         # Stage header top-center (live-verified: '2-2' spans dx_ref=-205..-133, y_ref=4..42)
         stage_rect = top_hud_rect(-205, 4, 76, 38)
 
-        # Board + Bench + Combat unified scan boxes (separate board y=150..665 from bench y=665..830!)
-        board_scan_rect = arena_rect(-620, 150, 1240, 515)
-        bench_scan_rect = arena_rect(-620, 665, 1240, 165)
-        combat_scan_rect = arena_rect(-620, 160, 1240, 460)
+        # Board + Bench + Combat unified scan boxes (separate board y=150..675 from bench y=675..835!)
+        board_scan_rect = arena_rect(-620, 150, 1240, 525)
+        bench_scan_rect = arena_rect(-620, 675, 1240, 160)
+        combat_scan_rect = arena_rect(-620, 150, 1240, 540)
 
         board_hexes = self.compute_board_hexes(left, top, width, height)
         bench_slots = self.compute_bench_slots(left, top, width, height)
@@ -303,7 +368,7 @@ class TFTAutoROI:
 
     def compute_augment_cards(self, left: int, top: int, width: int, height: int) -> List[Dict[str, Any]]:
         """Compute 3 Augment choice cards (title rect, click center, reroll button center)."""
-        s = min(width / 1920.0, height / 1080.0)
+        s = min(height / 1080.0, width / 1480.0)
         cx = left + width / 2.0
         cy_ref = top + height / 2.0
         card_dx = [-350.0, 0.0, 350.0]
@@ -334,7 +399,7 @@ class TFTAutoROI:
 
     def compute_armory_slots(self, left: int, top: int, width: int, height: int) -> List[Dict[str, Any]]:
         """Compute 5 centered Armory / Anvil modal choice cards."""
-        s = min(width / 1920.0, height / 1080.0)
+        s = min(height / 1080.0, width / 1480.0)
         cx = left + width / 2.0
         cy = top + height * 0.52
         slot_w = int(round(146 * s))

@@ -50,11 +50,66 @@ class ClosedLoopExecutor:
         self.cooldown_seconds = float(cooldown_seconds)
         self.max_failures_before_cooldown = int(max_failures_before_cooldown)
 
-        self.max_board_override: Optional[int] = None
+        self._max_board_override: Optional[int] = None
+        self._max_board_override_lvl: int = 0
+        self._max_board_override_exp: float = 0.0
         self.bench_full_detected: bool = False
+        self.camera_away: bool = False
+        self.shop_locked: bool = False
+        self.last_scout_ts: float = 0.0
+        self.rerolled_aug_slots: set[int] = set()
+        self._swap_cooldowns: Dict[Tuple[Tuple[int, int], Tuple[int, int]], float] = {}
         self.history: List[ActionResult] = []
         self._fail_counts: Dict[str, int] = {}
         self._cooldowns: Dict[str, float] = {}
+
+    @property
+    def max_board_override(self) -> Optional[int]:
+        """Temporary (8s TTL) & level-scoped board cap override — auto-clears on level-up or expiry."""
+        if self._max_board_override is None:
+            return None
+        now = time.time()
+        cur_lvl = int(getattr(self.state, "level", 1) or 1)
+        if now >= self._max_board_override_exp or cur_lvl > self._max_board_override_lvl:
+            self._max_board_override = None
+            self._max_board_override_lvl = 0
+            self._max_board_override_exp = 0.0
+            return None
+        return self._max_board_override
+
+    @max_board_override.setter
+    def max_board_override(self, value: Optional[int]) -> None:
+        if value is None:
+            self._max_board_override = None
+            self._max_board_override_lvl = 0
+            self._max_board_override_exp = 0.0
+        else:
+            self._max_board_override = max(1, int(value))
+            self._max_board_override_lvl = int(getattr(self.state, "level", 1) or 1)
+            self._max_board_override_exp = time.time() + 8.0
+
+    def get_swap_cooldown_pairs(self, now: Optional[float] = None) -> set[Tuple[Tuple[int, int], Tuple[int, int]]]:
+        """Return currently active recently-swapped hex pairs to suppress ping-pong swaps."""
+        t = time.time() if now is None else now
+        expired = [k for k, exp in self._swap_cooldowns.items() if t >= exp]
+        for k in expired:
+            del self._swap_cooldowns[k]
+        return set(self._swap_cooldowns.keys())
+
+    def reset(self) -> None:
+        """Reset all match-scoped executor overrides, flags, Watchdog counters, cooldowns & history."""
+        self._max_board_override = None
+        self._max_board_override_lvl = 0
+        self._max_board_override_exp = 0.0
+        self.bench_full_detected = False
+        self.camera_away = False
+        self.shop_locked = False
+        self.last_scout_ts = 0.0
+        self.rerolled_aug_slots.clear()
+        self._swap_cooldowns.clear()
+        self._fail_counts.clear()
+        self._cooldowns.clear()
+        self.history.clear()
 
     def is_in_cooldown(self, signature: str, now: Optional[float] = None) -> bool:
         t = time.time() if now is None else now
@@ -128,10 +183,11 @@ class ClosedLoopExecutor:
         )
         ok_inv, inv_reason = ActionInvariantValidator.validate(action, phase, state_dict, eff_max_board)
         if not ok_inv:
+            triggered = self.record_failure(sig)
             return self._record_history(
                 ActionResult(
                     action=action,
-                    status="blocked_invariant",
+                    status="cooldown" if triggered else "blocked_invariant",
                     verified=False,
                     detail=inv_reason,
                     latency_ms=int((time.perf_counter() - t0) * 1000),
@@ -174,6 +230,12 @@ class ClosedLoopExecutor:
 
         # 5) Capture pre-action baseline for post-action verification
         pre_shop = self._grab_rect(win.get("shop_rect")) if action.action_type == ActionType.ROLL_SHOP else None
+        pre_slot_bgr: Optional[np.ndarray] = None
+        if action.action_type == ActionType.BUY_SHOP and self._grab_fn is not None:
+            slots = win.get("shop_slots") or []
+            s_idx = int(action.params.get("slot", -1))
+            if 0 <= s_idx < len(slots):
+                pre_slot_bgr = self._grab_rect(slots[s_idx])
         pre_board_count: Optional[int] = None
         if action.action_type == ActionType.DEPLOY_BENCH_TO_BOARD and self._grab_fn is not None:
             b_img = self._grab_rect(win.get("board_scan_rect"))
@@ -196,7 +258,9 @@ class ClosedLoopExecutor:
             )
 
         # 7) Post-action vision verification & state reconciliation
-        verified, verify_detail = self._verify_and_update_state(action, win, pre_shop, pre_board_count)
+        verified, verify_detail = self._verify_and_update_state(
+            action, win, pre_shop, pre_board_count, pre_slot_bgr=pre_slot_bgr
+        )
         if verified:
             self.record_success(sig)
         else:
@@ -228,11 +292,15 @@ class ClosedLoopExecutor:
         c = self.controller
 
         if at == ActionType.BUY_SHOP:
-            return c.buy_shop_slot(int(p.get("slot", 0)), win.get("shop_slots") or []), "Mua tướng trong Shop"
+            return c.buy_shop_slot(int(p.get("slot", 0)), win.get("shop_slots") or [], restore_cursor=False), "Mua tướng trong Shop"
         if at == ActionType.ROLL_SHOP:
             return c.press_roll(), "Nhấn phím D đổi Shop"
         if at == ActionType.BUY_XP:
-            return c.press_buy_xp(), "Nhấn phím F mua XP"
+            ok = c.press_buy_xp()
+            if not ok and win.get("xp_btn_pt"):
+                xpt = win["xp_btn_pt"]
+                ok = c.press_buy_xp_or_click((int(xpt[0]), int(xpt[1])))
+            return ok, "Nhấn phím F / Click nút mua XP"
         if at == ActionType.LOCK_SHOP:
             return (c.toggle_shop_lock(action.dst_xy) if action.dst_xy else False), "Khóa/Mở khóa Shop"
         if at in (ActionType.SELL_BENCH, ActionType.SELL_BOARD):
@@ -254,7 +322,10 @@ class ClosedLoopExecutor:
             swaps = c.mirror_board_units(occ, win.get("board_hexes") or {})
             return swaps > 0, f"Lật cánh {swaps} cặp tướng"
         if at == ActionType.INSPECT_UNIT:
-            return (c.inspect_unit_at(action.dst_xy) if action.dst_xy else False), "Chuột phải soi thông tin tướng"
+            # Note: controller.inspect_unit_at applies -24*sc torso offset, so pass foot point (torso=False)!
+            foot_xy = self.grounder.resolve_unit_point(win, str(p.get("zone", "board")), p.get("loc", (0, 0)), torso=False)
+            target_xy = foot_xy or action.dst_xy
+            return (c.inspect_unit_at(target_xy) if target_xy else False), "Chuột phải soi thông tin tướng"
         if at == ActionType.CLOSE_INSPECT:
             return (c.close_inspect_panel(action.dst_xy) if action.dst_xy else False), "Đóng bảng Inspect"
         if at in (
@@ -305,24 +376,43 @@ class ClosedLoopExecutor:
         win: Dict[str, Any],
         pre_shop: Optional[np.ndarray],
         pre_board_count: Optional[int],
+        pre_slot_bgr: Optional[np.ndarray] = None,
     ) -> Tuple[bool, str]:
         at = action.action_type
         p = action.params
 
-        # Verify BUY_SHOP via post-click shop slot emptiness
+        # Verify BUY_SHOP via multi-step polling (empty slot OR disappearance delta)
         if at == ActionType.BUY_SHOP:
             ck = str(p.get("champ_key", ""))
             slot_idx = int(p.get("slot", 0))
             slots = win.get("shop_slots") or []
             if self._grab_fn is not None and 0 <= slot_idx < len(slots) and win.get("found"):
-                time.sleep(0.11)
-                slot_bgr = self._grab_rect(slots[slot_idx])
-                if slot_bgr is not None and not ShopTemplateScanner.is_slot_empty(slot_bgr):
+                bought_ok = False
+                pre_f = pre_slot_bgr.astype(np.float32) if pre_slot_bgr is not None else None
+                pre_mean = float(pre_f.mean()) if pre_f is not None else 0.0
+                pre_std = float(pre_f.std()) if pre_f is not None else 0.0
+                for _ in range(3):
+                    time.sleep(0.080)
+                    slot_bgr = self._grab_rect(slots[slot_idx])
+                    if slot_bgr is None:
+                        bought_ok = True
+                        break
+                    if ShopTemplateScanner.is_slot_empty(slot_bgr):
+                        bought_ok = True
+                        break
+                    if pre_f is not None and slot_bgr.shape == pre_slot_bgr.shape:
+                        post_f = slot_bgr.astype(np.float32)
+                        mean_abs_diff = float(np.abs(post_f - pre_f).mean())
+                        post_mean = float(post_f.mean())
+                        post_std = float(post_f.std())
+                        if mean_abs_diff >= 18.0 and (post_std < pre_std * 0.60 or post_mean < pre_mean - 16.0):
+                            bought_ok = True
+                            break
+                if not bought_ok:
                     self.bench_full_detected = True
                     return False, "Ô shop vẫn còn tướng sau khi click (có thể đầy hàng chờ hoặc thiếu vàng)"
             self.bench_full_detected = False
-            if 0 <= slot_idx < len(self.state.shop):
-                self.state.shop[slot_idx] = None
+            self.state.clear_shop_slot(slot_idx)
             cost = int(p.get("cost") or 0)
             if cost > 0:
                 self.state.update_hud(gold=max(0, self.state.gold - cost))
@@ -330,31 +420,53 @@ class ClosedLoopExecutor:
                 self.state.record_buy(ck)
             return True, f"Đã xác minh mua {ck or f'ô {slot_idx + 1}'}"
 
-        # Verify DEPLOY_BENCH_TO_BOARD via green HP bar count increase
+        # Verify DEPLOY_BENCH_TO_BOARD via green HP bar count increase (3 x 90ms poll + TTL-scoped override)
         if at == ActionType.DEPLOY_BENCH_TO_BOARD:
             b_idx = int(p.get("bench_idx", 0))
             rc = (int(p.get("row", 0)), int(p.get("col", 0)))
             is_swap = f"{rc[0]},{rc[1]}" in (self.state.to_dict().get("board") or {})
             if self._grab_fn is not None and pre_board_count is not None and not is_swap and win.get("found"):
-                time.sleep(0.13)
-                b_img = self._grab_rect(win.get("board_scan_rect"))
-                if b_img is not None:
-                    post_count = len(self.board_scanner.detect_green_hp_bars(b_img, scale=float(win.get("scale") or 1.0)))
-                    if post_count <= pre_board_count:
-                        self.max_board_override = max(1, post_count)
-                        return False, f"Số tướng trên sân không tăng ({post_count}) — giới hạn max_board={self.max_board_override}"
+                increased = False
+                last_count = pre_board_count
+                for _ in range(3):
+                    time.sleep(0.090)
+                    b_img = self._grab_rect(win.get("board_scan_rect"))
+                    if b_img is not None:
+                        last_count = len(self.board_scanner.detect_green_hp_bars(b_img, scale=float(win.get("scale") or 1.0)))
+                        if last_count > pre_board_count:
+                            increased = True
+                            break
+                if not increased:
+                    self.max_board_override = max(1, last_count)
+                    return False, f"Số tướng trên sân không tăng ({last_count}) — tạm giới hạn max_board={self.max_board_override} (8s)"
             self.state.move_unit(("bench", b_idx), ("board", rc))
+            self.bench_full_detected = False
             return True, f"Đã đưa tướng từ Bench #{b_idx + 1} lên ({rc[0]},{rc[1]})"
 
-        # Verify ROLL_SHOP via mean pixel delta on shop banner
+        # Verify ROLL_SHOP via 3 x 85ms polling + single calibrated Roll button click fallback on UE5 focus drop
         if at == ActionType.ROLL_SHOP:
             if self._grab_fn is not None and pre_shop is not None and win.get("found"):
-                time.sleep(0.14)
-                post_shop = self._grab_rect(win.get("shop_rect"))
-                if post_shop is not None and post_shop.shape == pre_shop.shape:
-                    diff = float(np.abs(post_shop.astype(np.float32) - pre_shop.astype(np.float32)).mean())
-                    if diff < 3.5:
-                        return False, "Shop không đổi sau khi nhấn D (hết vàng hoặc đang bị khóa)"
+                pre_f = pre_shop.astype(np.float32)
+                changed = False
+                for _ in range(3):
+                    time.sleep(0.085)
+                    post_shop = self._grab_rect(win.get("shop_rect"))
+                    if post_shop is not None and post_shop.shape == pre_shop.shape:
+                        diff = float(np.abs(post_shop.astype(np.float32) - pre_f).mean())
+                        if diff >= 3.5:
+                            changed = True
+                            break
+                if not changed and win.get("roll_btn_pt"):
+                    rpt = win["roll_btn_pt"]
+                    if self.controller.press_roll_or_click((int(rpt[0]), int(rpt[1]))):
+                        time.sleep(0.180)
+                        post_shop = self._grab_rect(win.get("shop_rect"))
+                        if post_shop is not None and post_shop.shape == pre_shop.shape:
+                            diff = float(np.abs(post_shop.astype(np.float32) - pre_f).mean())
+                            if diff >= 3.5:
+                                changed = True
+                if not changed:
+                    return False, "Shop không đổi sau khi nhấn D & click nút Roll (hết vàng hoặc đang bị khóa)"
             self.state.update_hud(gold=max(0, self.state.gold - 2), shop=[None] * 5)
             return True, "Đã xác minh đổi Shop"
 
@@ -363,18 +475,83 @@ class ClosedLoopExecutor:
             self.state.update_hud(gold=max(0, self.state.gold - 4))
             return True, f"Đã mua XP (còn ~{self.state.gold}g)"
 
-        # Local state updates for remaining deterministic moves
-        if at == ActionType.BENCH_FROM_BOARD:
+        # Local state updates for all remaining deterministic moves
+        if at == ActionType.SELL_BENCH:
+            b_idx = int(p.get("bench_idx", -1))
+            removed = self.state.remove_bench_unit(b_idx)
+            self.bench_full_detected = False
+            if removed is not None:
+                unit_cost = max(1, int(p.get("cost") or 1))
+                refund = unit_cost if removed.star <= 1 else (unit_cost * 3 if unit_cost == 1 else max(1, unit_cost * 3 - 1))
+                self.state.update_hud(gold=self.state.gold + refund)
+        elif at == ActionType.SELL_BOARD:
+            rc = (int(p.get("row", -1)), int(p.get("col", -1)))
+            removed = self.state.remove_board_unit(rc)
+            self.bench_full_detected = False
+            if removed is not None:
+                unit_cost = max(1, int(p.get("cost") or 1))
+                refund = unit_cost if removed.star <= 1 else (unit_cost * 3 if unit_cost == 1 else max(1, unit_cost * 3 - 1))
+                self.state.update_hud(gold=self.state.gold + refund)
+        elif at == ActionType.BENCH_FROM_BOARD:
             rc = (int(p.get("row", 0)), int(p.get("col", 0)))
             self.state.move_unit(("board", rc), ("bench", int(p.get("bench_idx", 0))))
         elif at == ActionType.SWAP_BOARD_UNITS:
             src_rc = (int(p.get("src_row", 0)), int(p.get("src_col", 0)))
             dst_rc = (int(p.get("dst_row", 0)), int(p.get("dst_col", 0)))
             self.state.move_unit(("board", src_rc), ("board", dst_rc))
+            self._swap_cooldowns[(src_rc, dst_rc)] = time.time() + 6.0
+        elif at == ActionType.MIRROR_BOARD:
+            self.state.mirror_board_state()
+        elif at == ActionType.EQUIP_ITEM:
+            slot_idx = int(p.get("slot_idx", -1))
+            if slot_idx >= 0:
+                self.state.consume_item_slots([slot_idx])
+            item_key = str(p.get("item_key") or "")
+            if item_key:
+                self.state.add_unit_item(str(p.get("zone", "board")), p.get("loc"), item_key)
+        elif at == ActionType.CRAFT_BIS_PAIR:
+            sa = int(p.get("slot_a", -1))
+            sb = int(p.get("slot_b", -1))
+            consumed = [s for s in (sa, sb) if s >= 0]
+            if consumed:
+                self.state.consume_item_slots(consumed)
+            item_key = str(p.get("item_key") or "")
+            if item_key:
+                self.state.add_unit_item(str(p.get("zone", "board")), p.get("loc"), item_key)
+        elif at == ActionType.USE_DUPLICATOR:
+            slot_idx = int(p.get("slot_idx", -1))
+            if slot_idx >= 0:
+                self.state.consume_item_slots([slot_idx])
+            ck = str(p.get("champ_key") or "")
+            if ck:
+                self.state.record_buy(ck)
         elif at == ActionType.USE_MAGNETIC_REMOVER:
+            slot_idx = int(p.get("slot_idx", -1))
+            if slot_idx >= 0:
+                self.state.consume_item_slots([slot_idx])
             self.state.clear_unit_items(str(p.get("zone", "board")), p.get("loc"))
-        elif at == ActionType.PICK_AUGMENT and p.get("name"):
-            if p["name"] not in self.state.augments_picked:
-                self.state.augments_picked.append(str(p["name"]))
+        elif at == ActionType.USE_REFORGER:
+            slot_idx = int(p.get("slot_idx", -1))
+            if slot_idx >= 0:
+                self.state.consume_item_slots([slot_idx])
+            self.state.clear_unit_items(str(p.get("zone", "board")), p.get("loc"))
+        elif at == ActionType.OPEN_ANVIL:
+            slot_idx = int(p.get("slot_idx", -1))
+            if slot_idx >= 0:
+                self.state.consume_item_slots([slot_idx])
+        elif at == ActionType.SCOUT_NEXT_BOARD:
+            self.camera_away = True
+            self.last_scout_ts = time.time()
+        elif at == ActionType.RETURN_HOME_BOARD:
+            self.camera_away = False
+        elif at == ActionType.LOCK_SHOP:
+            self.shop_locked = not self.shop_locked
+        elif at == ActionType.REROLL_AUGMENT:
+            if "index" in p:
+                self.rerolled_aug_slots.add(int(p["index"]))
+        elif at == ActionType.PICK_AUGMENT:
+            if p.get("name"):
+                self.state.add_augment(str(p["name"]))
+            self.rerolled_aug_slots.clear()
 
         return True, f"Đã thực thi {action.label or at.value}"

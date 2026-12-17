@@ -29,6 +29,17 @@ class _ClickThroughLayer(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
 
+    def set_physical_geometry(self, left: int, top: int, width: int, height: int) -> float:
+        """Convert Win32 physical pixels into Qt logical geometry (fixes 125%/150% DPI scaling shift)."""
+        dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
+        self.setGeometry(
+            int(round(left / dpr)),
+            int(round(top / dpr)),
+            max(1, int(round(width / dpr))),
+            max(1, int(round(height / dpr))),
+        )
+        return dpr
+
     def showEvent(self, ev) -> None:
         super().showEvent(ev)
         apply_win32_click_through(int(self.winId()), exclude_from_capture=True)
@@ -51,10 +62,10 @@ class PoolWinOverlay(_ClickThroughLayer):
     def update_snapshot(self, summary: Dict[str, Any]) -> None:
         self._data = summary
         win = summary.get("window") or {}
-        if not win.get("found"):
+        if not win.get("found") or not summary.get("foreground", True):
             self.hide()
             return
-        self.setGeometry(int(win["left"]), int(win["top"]), int(win["width"]), int(win["height"]))
+        self._dpr = self.set_physical_geometry(int(win["left"]), int(win["top"]), int(win["width"]), int(win["height"]))
         if not self.isVisible():
             self.show()
         self.update()
@@ -76,7 +87,8 @@ class PoolWinOverlay(_ClickThroughLayer):
         if not self._data:
             return
         win = self._data.get("window") or {}
-        sc = float(win.get("scale") or 1.0)
+        dpr = max(1.0, float(getattr(self, "_dpr", 1.0) or 1.0))
+        sc = float(win.get("scale") or 1.0) / dpr
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
 
@@ -160,8 +172,8 @@ class PoolWinOverlay(_ClickThroughLayer):
             info = shop_badges[i]
             if not info:
                 continue
-            sx = shop_slots[i][0] - wl + 8
-            sy = shop_slots[i][1] - wt + 6
+            sx = (shop_slots[i][0] - wl) / dpr + 8 * sc
+            sy = (shop_slots[i][1] - wt) / dpr + 6 * sc
             txt = f"{info['remaining']}" + (f" ({info['own_copies']})" if info["own_copies"] else "")
             r = QRectF(sx, sy, 52 * sc, 20 * sc)
             p.setBrush(QColor(8, 16, 30, 215))
@@ -439,6 +451,7 @@ class HUDManager:
             payload.get("actions") or [],
             phase=str(payload.get("phase") or "planning"),
             safe_mode=bool(payload.get("safe_mode", True)),
+            foreground=bool(payload.get("foreground", True)),
         )
 
     def close_all(self) -> None:
