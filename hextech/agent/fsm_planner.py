@@ -409,7 +409,9 @@ class TacticalFSMPlanner:
         free_bench_slots = [i for i in range(9) if str(i) not in bench]
         bought_slots_planned: Set[int] = set()
         need_units_for_empty_board = (len(board) < max_board and not bench)
-        is_slow_roll = any(f"lvl {tl}" in play_style.lower() or f"lv{tl}" in play_style.lower() for tl in (5, 6, 7))
+        ps_low = play_style.lower()
+        slow_roll_lvl = next((tl for tl in (5, 6, 7) if f"lvl {tl}" in ps_low or f"lv{tl}" in ps_low), 0)
+        is_slow_roll = slow_roll_lvl > 0
         raw_stars = (
             (getattr(target_comp, "star_targets", None) or getattr(target_comp, "stars", None) or [])
             if target_comp is not None
@@ -425,14 +427,28 @@ class TacticalFSMPlanner:
             c1, c2 = self._copy_count(state_dict, ck)
             completes_merge = (c1 >= 2)
             is_core = ck in (target_set | llm_buy_set)
+            is_star_carry = ck in star_targets
 
             # Fast 8/9 4th+ copy guard: avoid clogging bench buying extra copies of already-2★ units
             if (
                 not is_slow_roll
                 and len(board) >= max_board
                 and c2 >= 1
-                and ck not in star_targets
+                and not is_star_carry
                 and (cost <= 3 or len(bench) >= 6 or gold < 40)
+            ):
+                continue
+
+            # Slow-Roll 3★ eco discipline: at/below roll level, keep 50g interest by skipping non-star 4-5g copies that break interest
+            if (
+                is_slow_roll
+                and level <= slow_roll_lvl
+                and not is_star_carry
+                and cost >= 4
+                and gold_known
+                and breaks_interest(gold, cost, directives.interest_cap)
+                and not completes_merge
+                and hp > 35
             ):
                 continue
 
@@ -450,16 +466,17 @@ class TacticalFSMPlanner:
             has_unbought_target = True
             if gold >= cost and ((free_bench_slots and not bench_full_hint) or completes_merge):
                 bought_slots_planned.add(slot_idx)
+                buy_prio = 93 if (completes_merge and is_star_carry) else (92 if completes_merge else (91 if is_star_carry else (90 if is_core else 89)))
                 raw_actions.append(
                     AgentAction(
                         action_type=ActionType.BUY_SHOP,
                         params={"slot": slot_idx, "champ_key": ck, "cost": cost},
-                        priority=92 if completes_merge else (90 if is_core else 89),
+                        priority=buy_prio,
                         label=f"Mua {self._champ_name(ck)} (ô {slot_idx + 1})",
                         reason=(
                             "Lên sao ngay!"
                             if completes_merge
-                            else ("Tướng mục tiêu trong đội hình" if is_core else f"Tướng đầu trận MetaTFT Lv{level}")
+                            else ("Tướng chủ lực 3★ Slow Roll" if is_star_carry else ("Tướng mục tiêu trong đội hình" if is_core else f"Tướng đầu trận MetaTFT Lv{level}"))
                         ),
                     )
                 )
@@ -510,6 +527,7 @@ class TacticalFSMPlanner:
                     and free_bench_slots
                     and not bench_full_hint
                     and directives.bench_mode != "clear"
+                    and not (is_slow_roll and (len(bench) >= 5 or level >= slow_roll_lvl - 1))
                 ):
                     if (
                         (stage_num, round_num) > (2, 3)
@@ -1109,24 +1127,31 @@ class TacticalFSMPlanner:
                     emitted_sell_bench = True
                     break
 
+        # Slow-Roll 3★ protection: only trigger bench overflow at 9/9 (not 8/9), NEVER sell unknown/target/star_targets!
+        bench_overflow_limit = 9 if is_slow_roll else 8
         need_sell_bench = (
             directives.bench_mode == "clear"
-            or len(bench) >= 8
-            or bench_full_hint
+            or len(bench) >= bench_overflow_limit
+            or (bench_full_hint and len(bench) >= bench_overflow_limit)
             or bool(llm_sell_set)
         )
-        # C5: Never let bench_full_hint override is_target protection when len(bench) < 8!
-        can_override_target_protection = (len(bench) >= 9) or (bench_full_hint and len(bench) >= 8)
-        if not emitted_sell_bench and need_sell_bench and bench:
+        # Never override target protection in Slow-Roll 3★ comps (never sell 3★ carry copies for space or eco!)
+        can_override_target_protection = (not is_slow_roll) and (
+            (len(bench) >= 9) or (bench_full_hint and len(bench) >= 8)
+        )
+        allow_sell_phase = (active_phase == "planning") or (len(bench) >= 9) or (directives.bench_mode == "clear")
+        if not emitted_sell_bench and need_sell_bench and allow_sell_phase and bench:
             sell_cands: List[Tuple[Tuple[int, int, int, int], int, Dict[str, Any]]] = []
             for b_str, u in bench.items():
-                uk = u.get("key", "")
+                uk = normalize_champ_key(u.get("key", ""))
                 star = int(u.get("star", 1))
-                if star >= 3 or (u.get("items") or []):
+                # Hard law: NEVER sell unidentified ('unknown'), 3★, or itemized bench units!
+                if not uk or uk == "unknown" or star >= 3 or (u.get("items") or []):
                     continue
-                is_target = 1 if uk in target_set else 0
-                # C9: Never sell 2★ target comp carries even under Clear Mind!
-                if is_target and star >= 2:
+                is_star_carry = uk in star_targets
+                is_target = 1 if (uk in target_set or is_star_carry) else 0
+                # Never sell 2★ target carries or ANY Slow-Roll 3★ star_targets!
+                if is_target and (star >= 2 or is_star_carry):
                     continue
                 is_llm_sell = 0 if uk in llm_sell_set else 1
                 if directives.bench_mode != "clear" and is_target and is_llm_sell == 1 and not can_override_target_protection:
@@ -1181,8 +1206,10 @@ class TacticalFSMPlanner:
                     or not uk
                     or uk == "unknown"
                     or uk in target_set
+                    or uk in star_targets
                     or uk in llm_in_set
                     or (stage_num <= 3 and uk in early_interest_set)
+                    or (is_slow_roll and uk in early_interest_set)
                 ):
                     continue
                 c1, c2 = self._copy_count(state_dict, uk)

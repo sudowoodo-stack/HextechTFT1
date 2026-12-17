@@ -519,16 +519,37 @@ class TFTGameStateTracker:
                 self._last_eog_version = float(eog_version)
                 self._item_mutated_units.clear()
 
-            # 1) Sync Bench slots from bench_scan_rect green HP bars (guarded by bench freshness)
+            # 1) Sync Bench slots from bench_scan_rect green HP bars (preserve identities across merges/slot shifts!)
             if not self._is_stale("bench", capture_ts):
                 vis_bench = set(occupied_bench_slots)
+                # Guard combat-exit transition where UE 5.7 temporarily hides bench HP bars (occ_bench=[])
+                req_bench_ticks = 4 if (not vis_bench and len(self.bench) >= 1) else 2
+                missing_known: List[Tuple[int, TrackedUnit]] = []
+                to_drop: List[int] = []
                 for idx in list(self.bench.keys()):
                     if idx in vis_bench:
                         self.bench[idx].missing_ticks = 0
                     else:
                         self.bench[idx].missing_ticks += 1
-                        if self.bench[idx].missing_ticks >= 2:
-                            del self.bench[idx]
+                        if self.bench[idx].missing_ticks >= req_bench_ticks:
+                            u_m = self.bench[idx]
+                            if u_m.key and u_m.key != "unknown":
+                                missing_known.append((idx, u_m))
+                            to_drop.append(idx)
+                for idx in to_drop:
+                    del self.bench[idx]
+                # Re-map displaced known units (e.g. after buy-index offset or 2★ merge) onto new OR 'unknown' bench slots!
+                remap_slots = [
+                    idx for idx in occupied_bench_slots
+                    if idx not in self.bench or self.bench[idx].key == "unknown"
+                ]
+                for old_idx, u_m in missing_known:
+                    if not remap_slots:
+                        break
+                    best_new = min(remap_slots, key=lambda ni: abs(ni - old_idx))
+                    remap_slots.remove(best_new)
+                    u_m.missing_ticks = 0
+                    self.bench[best_new] = u_m
                 for idx in occupied_bench_slots:
                     if idx not in self.bench:
                         self.bench[idx] = TrackedUnit(key="unknown", star=1, items=[])

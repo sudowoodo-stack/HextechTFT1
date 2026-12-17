@@ -648,6 +648,7 @@ def test_round1_round2_regressions(db: MetaTFTDatabase) -> None:
     """Verify all Round 1 & Round 2 P0/P1/P2 fixes: CRAFT_RECIPES, DND cold-start & F3 guard, Armory, Carousel, OCR spikes, BUY_XP diff."""
     import time as _time
     from hextech.engine.bot_runner import BotRunner
+    from hextech.engine.controller import TFTActionController
 
     # 1) All 39 CRAFT_RECIPES keys strictly sorted & reachable
     assert len(CRAFT_RECIPES) == 39, f"Expected 39 recipes, got {len(CRAFT_RECIPES)}"
@@ -831,7 +832,50 @@ def test_round1_round2_regressions(db: MetaTFTDatabase) -> None:
     p_low_t = runner.fsm_planner.plan(st_tm, win, target_comp=sample_comp, phase="planning", round_timer_s=2)
     assert not any(a.action_type == ActionType.ROLL_SHOP for a in p_low_t), "Should not roll with <=3s left on planning timer!"
 
-    print("[PASS] Round 1, Round 2 & Live-Match Round 3 Regression Suite (39 sorted recipes, DND, Armory, Carousel, TG rule, stale-EoG, timer)")
+    # 10) Slow-Roll 3★ Bench Protection & Unknown-Sell Hard Ban + Bench Identity Remap + Item-Drag Verify
+    unk_state = {"gold": 47, "level": 6, "board": {}, "bench": {"0": {"key": "unknown", "star": 1, "items": []}}, "item_bench": []}
+    assert ActionInvariantValidator.validate(
+        AgentAction(ActionType.SELL_BENCH, {"bench_idx": 0, "champ_key": "unknown"}), "planning", unk_state, 6
+    )[0] is False, "ActionInvariantValidator must NEVER allow selling 'unknown' bench units!"
+
+    sr_comp = next((c for c in db.comps if "lvl 6" in c.play_style.lower() and c.stars), sample_comp)
+    st_sr = TFTGameStateTracker()
+    st_sr.update_hud(stage="4-1", level=6, gold=47, hp=85, in_combat=False)
+    for bi in range(6):
+        st_sr.set_board_unit(0, bi, sr_comp.champs[bi % len(sr_comp.champs)], star=1)
+    # Fill 8/9 bench slots with 3★ star_targets + target_champs + unknown units at 47g (3g shy of 50g!)
+    for bi in range(8):
+        ck_b = "unknown" if bi < 4 else (sr_comp.stars[0] if bi < 6 else sr_comp.champs[bi % len(sr_comp.champs)])
+        st_sr.set_bench_unit(bi, ck_b, star=1)
+    p_sr = runner.fsm_planner.plan(st_sr, win, target_comp=sr_comp, phase="planning", gold_known=True)
+    assert not any(a.action_type == ActionType.SELL_BENCH for a in p_sr), (
+        f"Slow-Roll 3★ comp at 8/9 bench & 47g MUST NOT sell targets/unknowns! Got {[a.label for a in p_sr]}"
+    )
+
+    # Bench slot identity remap (Jax at slot 7 shifts to slot 6 -> keeps 'jax', NOT 'unknown'!)
+    st_rm = TFTGameStateTracker()
+    st_rm.set_bench_unit(7, "jax", star=2)
+    st_rm.sync_live_board_and_bench([], [], [6])
+    st_rm.sync_live_board_and_bench([], [], [6])
+    assert 6 in st_rm.bench and st_rm.bench[6].key == "jax" and st_rm.bench[6].star == 2, f"Bench remap failed: {st_rm.bench}"
+
+    # EQUIP_ITEM post-action vision verify fails when item bench slot pixels are unchanged (stops infinite item drags!)
+    st_eq = TFTGameStateTracker()
+    st_eq.set_board_unit(0, 3, "jax", star=2, items=[])
+    st_eq.update_hud(item_bench=[{"slot": 0, "key": "infinityedge", "is_component": False}])
+    static_slot = np.full((50, 50, 3), 120, dtype=np.uint8)
+    class _NoOpEquipCtrl(TFTActionController):
+        def __init__(self, r): super().__init__(r, safe_mode=False)
+        def is_user_busy(self): return False
+        def can_act(self, require_foreground=True, check_idle=False): return True
+        def equip_item_to_unit(self, a, b): return True
+    exec_eq = ClosedLoopExecutor(_NoOpEquipCtrl(runner.roi), SetOfMarksGrounder(), st_eq, grab_fn=lambda _r: static_slot.copy(), shadow_only=False)
+    eq_act = AgentAction(ActionType.EQUIP_ITEM, {"slot_idx": 0, "zone": "board", "loc": (0, 3), "item_key": "infinityedge"}, label="Lắp IE")
+    res_eq = exec_eq.step(eq_act, win, phase="planning", require_foreground=False)
+    assert res_eq.status == "failed_verify", f"Expected failed_verify when item didn't leave slot, got {res_eq}"
+    assert len(st_eq.item_bench) == 1 and st_eq.board[(0, 3)].items == []
+
+    print("[PASS] Round 1, Round 2, Live-Match Round 3 & Slow-Roll/Item-Verify Suite (all assertions passed)")
 
 
 def render_ui_snapshots(db: MetaTFTDatabase) -> None:

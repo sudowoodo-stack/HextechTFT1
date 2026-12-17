@@ -300,6 +300,18 @@ class ClosedLoopExecutor:
             pre_xp_img = self._grab_rect(win.get("xp_rect"))
             pre_gold_img = self._grab_rect(win.get("gold_wide_rect") or win.get("gold_rect"))
             pre_lvl_img = self._grab_rect(win.get("level_rect"))
+        pre_item_slot_img: Optional[np.ndarray] = None
+        item_verify_rect: Optional[List[int]] = None
+        if action.action_type in (ActionType.EQUIP_ITEM, ActionType.CRAFT_BIS_PAIR) and self._grab_fn is not None:
+            i_slots = win.get("item_slots") or []
+            chk_slot = (
+                int(action.params.get("slot_idx", -1))
+                if action.action_type == ActionType.EQUIP_ITEM
+                else max(int(action.params.get("slot_a", -1)), int(action.params.get("slot_b", -1)))
+            )
+            if 0 <= chk_slot < len(i_slots):
+                item_verify_rect = list(i_slots[chk_slot])
+                pre_item_slot_img = self._grab_rect(item_verify_rect)
         armory_crop_rect: Optional[List[int]] = None
         pre_armory_img: Optional[np.ndarray] = None
         if action.action_type == ActionType.PICK_ARMORY and self._grab_fn is not None:
@@ -366,6 +378,8 @@ class ClosedLoopExecutor:
             pre_armory_img=pre_armory_img,
             armory_crop_rect=armory_crop_rect,
             pre_bench_count=pre_bench_count,
+            pre_item_slot_img=pre_item_slot_img,
+            item_verify_rect=item_verify_rect,
         )
         if verified:
             self.record_success(sig)
@@ -491,6 +505,8 @@ class ClosedLoopExecutor:
         pre_armory_img: Optional[np.ndarray] = None,
         armory_crop_rect: Optional[List[int]] = None,
         pre_bench_count: Optional[int] = None,
+        pre_item_slot_img: Optional[np.ndarray] = None,
+        item_verify_rect: Optional[List[int]] = None,
     ) -> Tuple[bool, str]:
         at = action.action_type
         p = action.params
@@ -707,6 +723,17 @@ class ClosedLoopExecutor:
         elif at == ActionType.MIRROR_BOARD:
             self.state.mirror_board_state()
         elif at == ActionType.EQUIP_ITEM:
+            # Verify item actually left its bench slot before mutating state (prevents repeated drag loops!)
+            if self._grab_fn is not None and pre_item_slot_img is not None and item_verify_rect is not None and win.get("found"):
+                moved_ok = False
+                for _ in range(2):
+                    time.sleep(0.085)
+                    post_it = self._grab_rect(item_verify_rect)
+                    if self._img_diff_exceeds(pre_item_slot_img, post_it, 8.0):
+                        moved_ok = True
+                        break
+                if not moved_ok:
+                    return False, "Món đồ vẫn còn nguyên trên khay sau khi kéo (có thể lệch ô tướng hoặc tướng đã đủ đồ)"
             slot_idx = int(p.get("slot_idx", -1))
             if slot_idx >= 0:
                 self.state.consume_item_slots([slot_idx])
@@ -714,6 +741,16 @@ class ClosedLoopExecutor:
             if item_key:
                 self.state.add_unit_item(str(p.get("zone", "board")), p.get("loc"), item_key)
         elif at == ActionType.CRAFT_BIS_PAIR:
+            if self._grab_fn is not None and pre_item_slot_img is not None and item_verify_rect is not None and win.get("found"):
+                moved_ok = False
+                for _ in range(2):
+                    time.sleep(0.085)
+                    post_it = self._grab_rect(item_verify_rect)
+                    if self._img_diff_exceeds(pre_item_slot_img, post_it, 8.0):
+                        moved_ok = True
+                        break
+                if not moved_ok:
+                    return False, "Mảnh ghép vẫn còn nguyên trên khay sau khi kéo ghép BIS"
             sa = int(p.get("slot_a", -1))
             sb = int(p.get("slot_b", -1))
             consumed = [s for s in (sa, sb) if s >= 0]

@@ -169,7 +169,7 @@ class ActionInvariantValidator:
             if (sr, sc) == (dr, dc):
                 return False, f"Ô nguồn và ô đích trùng nhau: ({sr},{sc})"
 
-        # 4) Protect 2★/3★ carries and itemized units from accidental sell
+        # 4) Protect 3★ carries, itemized units, and unidentified ('unknown') units from accidental sell
         elif at in (ActionType.SELL_BENCH, ActionType.SELL_BOARD):
             allow_item_holder = bool(p.get("allow_item_holder", False))
             if at == ActionType.SELL_BENCH:
@@ -177,6 +177,9 @@ class ActionInvariantValidator:
             else:
                 u = board.get(f"{p.get('row', -1)},{p.get('col', -1)}")
             if u:
+                uk_sell = str(u.get("key") or "").strip().lower()
+                if not uk_sell or uk_sell == "unknown":
+                    return False, "Cấm bán tướng chưa rõ danh tính (unknown) — tránh bán nhầm tướng 2★/3★ slowroll!"
                 if int(u.get("star", 1)) >= 3:
                     return False, f"Bảo vệ tướng 3★ ({u.get('key')}) — cấm bán!"
                 if (u.get("items") or []) and not allow_item_holder:
