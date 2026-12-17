@@ -65,6 +65,9 @@ class TFTGameStateTracker:
             "board": 0.0,
             "bench": 0.0,
         }
+        # Pending 2-frame confirmation for multi-level / multi-stage passive OCR jumps [H3]
+        self._pending_level: Optional[Tuple[int, int]] = None
+        self._pending_stage: Optional[Tuple[str, int]] = None
 
     def _touch_domain(self, *domains: str, ts: Optional[float] = None) -> None:
         stamp = time.time() if ts is None else float(ts)
@@ -76,6 +79,11 @@ class TFTGameStateTracker:
         if capture_ts is None:
             return False
         return float(capture_ts) < self._domain_ts.get(domain, 0.0)
+
+    def stage_tuple(self) -> Tuple[int, int]:
+        """Return parsed (stage_num, round_num) tuple, defaulting to (2, 1) if unparseable."""
+        with self._lock:
+            return _parse_stage_tuple(self.stage) or (2, 1)
 
     def reset(self) -> None:
         with self._lock:
@@ -95,6 +103,8 @@ class TFTGameStateTracker:
             self.equipped_counts.clear()
             for k in self._domain_ts:
                 self._domain_ts[k] = 0.0
+            self._pending_level = None
+            self._pending_stage = None
 
     def update_hud(
         self,
@@ -117,8 +127,29 @@ class TFTGameStateTracker:
             if stage is not None:
                 cur_st = _parse_stage_tuple(self.stage)
                 new_st = _parse_stage_tuple(stage)
-                if allow_stage_decrease or cur_st is None or new_st is None or new_st >= cur_st:
+                if allow_stage_decrease or cur_st is None or new_st is None:
                     self.stage = stage
+                    self._pending_stage = None
+                elif new_st >= cur_st:
+                    # Passive OCR multi-stage or multi-round jump: require 2 consecutive identical readings [H3 / P2-3]
+                    old_s, old_r = cur_st
+                    new_s, new_r = new_st
+                    is_stage_jump = (new_s > old_s + 1) or (new_s == old_s and new_r > old_r + 1)
+                    if capture_ts is not None and is_stage_jump:
+                        if self._pending_stage is not None and self._pending_stage[0] == stage:
+                            cnt = self._pending_stage[1] + 1
+                            if cnt >= 2:
+                                self.stage = stage
+                                self._pending_stage = None
+                            else:
+                                self._pending_stage = (stage, cnt)
+                        else:
+                            self._pending_stage = (stage, 1)
+                    else:
+                        self.stage = stage
+                        self._pending_stage = None
+                else:
+                    self._pending_stage = None
             if hp is not None:
                 self.hp = hp
             if gold is not None and not self._is_stale("gold", capture_ts):
@@ -126,8 +157,34 @@ class TFTGameStateTracker:
                 self._touch_domain("gold", ts=capture_ts)
             if level is not None:
                 lvl_int = int(level)
-                if allow_level_decrease or lvl_int >= self.level:
+                if allow_level_decrease:
                     self.level = lvl_int
+                    self._pending_level = None
+                elif lvl_int >= self.level:
+                    # Passive OCR multi-level jump or premature +1 jump with >8 XP remaining: require 2 consecutive identical readings [H3 / P2-3]
+                    is_level_jump = (
+                        lvl_int > self.level + 1
+                        or (
+                            lvl_int == self.level + 1
+                            and self.max_xp > 0
+                            and (self.max_xp - self.cur_xp) > 8
+                        )
+                    )
+                    if capture_ts is not None and is_level_jump:
+                        if self._pending_level is not None and self._pending_level[0] == lvl_int:
+                            cnt = self._pending_level[1] + 1
+                            if cnt >= 2:
+                                self.level = lvl_int
+                                self._pending_level = None
+                            else:
+                                self._pending_level = (lvl_int, cnt)
+                        else:
+                            self._pending_level = (lvl_int, 1)
+                    else:
+                        self.level = lvl_int
+                        self._pending_level = None
+                else:
+                    self._pending_level = None
             if cur_xp is not None:
                 self.cur_xp = cur_xp
             if max_xp is not None:
@@ -355,13 +412,61 @@ class TFTGameStateTracker:
             self._recount_equipped()
             self._touch_domain("bench" if src[0] == "bench" else "board", "bench" if dst[0] == "bench" else "board")
 
-    def clear_unit_items(self, zone: str, loc: Any) -> None:
+    def clear_unit_items(self, zone: str, loc: Any) -> List[str]:
+        """Normalize loc, clear items from the target unit, recount equipped items, and return removed item keys."""
         with self._lock:
-            target = self.board.get(loc) if zone == "board" else self.bench.get(loc)
-            if target is not None:
-                target.items.clear()
-                self._recount_equipped()
-                self._touch_domain("board" if zone == "board" else "bench")
+            target: Optional[TrackedUnit] = None
+            if zone == "board" and isinstance(loc, (list, tuple)) and len(loc) == 2:
+                target = self.board.get((int(loc[0]), int(loc[1])))
+            elif zone == "bench":
+                try:
+                    target = self.bench.get(int(loc))
+                except (TypeError, ValueError):
+                    target = None
+            if target is None:
+                return []
+            removed_items = [normalize_item_key(x) for x in target.items if normalize_item_key(x)]
+            target.items.clear()
+            self._recount_equipped()
+            self._touch_domain("board" if zone == "board" else "bench")
+            return removed_items
+
+    def return_items_to_bench(self, item_keys: List[str]) -> None:
+        """Append stripped/sold item keys into free physical item_bench slots (0..9) and decrement equipped_counts cleanly."""
+        if not item_keys:
+            return
+        with self._lock:
+            used_slots = {int(it.get("slot", i)) for i, it in enumerate(self.item_bench)}
+            added_any = False
+            for raw_ik in item_keys:
+                ik = normalize_item_key(raw_ik)
+                if not ik:
+                    continue
+                free_s = next((s for s in range(10) if s not in used_slots), None)
+                if free_s is not None:
+                    used_slots.add(free_s)
+                    self.item_bench.append({
+                        "slot": free_s,
+                        "key": ik,
+                        "is_component": ik in BASE_COMPONENTS_VI,
+                        "stacked": False,
+                    })
+                    added_any = True
+                actual_on_units = sum(
+                    1
+                    for u in list(self.board.values()) + list(self.bench.values())
+                    for it in u.items
+                    if normalize_item_key(it) == ik
+                )
+                cur_cnt = int(self.equipped_counts.get(ik, 0))
+                if cur_cnt > actual_on_units:
+                    new_cnt = max(actual_on_units, cur_cnt - 1)
+                    if new_cnt > 0:
+                        self.equipped_counts[ik] = new_cnt
+                    else:
+                        self.equipped_counts.pop(ik, None)
+            if added_any:
+                self._touch_domain("item_bench")
 
     def reconcile_vision_board(self, visible_hexes: List[Tuple[int, int]], capture_ts: Optional[float] = None) -> None:
         """During planning phase, clear tracked board units absent for 2 consecutive vision ticks."""

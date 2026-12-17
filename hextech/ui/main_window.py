@@ -6,8 +6,8 @@ import threading
 import time
 from typing import Dict, List, Optional, Set
 
-from PySide6.QtCore import QEasingCurve, QPropertyAnimation, Property, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import QEasingCurve, QEvent, QPropertyAnimation, Property, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QColor, QFont, QGuiApplication, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
@@ -16,11 +16,13 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
     QSlider,
     QSpinBox,
+    QSystemTrayIcon,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -185,6 +187,8 @@ class ChampionCard(QFrame):
         self.db = db
         self.sound = sound
         self.selected = selected
+        self._last_rem: Optional[int] = None
+        self._last_own: Optional[int] = None
         self.setFixedSize(124, 144)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
@@ -271,6 +275,10 @@ class ChampionCard(QFrame):
         self._apply_style()
 
     def set_pool_remaining(self, rem: int, own: int = 0) -> None:
+        if self._last_rem == rem and self._last_own == own:
+            return
+        self._last_rem = rem
+        self._last_own = own
         if own > 0:
             self.pool_badge.setText(f"{own}/{rem}")
             self.pool_badge.setStyleSheet(
@@ -296,7 +304,9 @@ class ChampionCard(QFrame):
             )
 
     def enterEvent(self, ev) -> None:
-        self.sound.play("hover")
+        win = self.window()
+        if win is not None and win.isActiveWindow():
+            self.sound.play("hover")
         super().enterEvent(ev)
 
     def mousePressEvent(self, ev) -> None:
@@ -320,7 +330,14 @@ class HextechMainWindow(QMainWindow):
         self.cfg = cfg
         self.db = db
         self.runner = runner
-        self.sound = SoundManager(enabled=cfg.sound_enabled)
+        self._last_is_tft_fg: bool = False
+        self._last_is_app_fg: bool = True
+        self._board_dialog_dnd_hidden: bool = False
+        self._closing: bool = False
+        self.sound = SoundManager(
+            enabled=cfg.sound_enabled,
+            dnd_muted=bool(cfg.dnd_mode and not (self._last_is_tft_fg or self._last_is_app_fg)),
+        )
 
         self.selected_champs: Set[str] = set()
         self.all_teams: List[MetaComp] = []
@@ -332,21 +349,115 @@ class HextechMainWindow(QMainWindow):
         self.board_dialog: Optional[TacticalBoardDialog] = None
         self.floating_overlay = None
         self.hud_manager = None
+        self.tray_icon: Optional[QSystemTrayIcon] = None
+        self._tray_dnd_act: Optional[QAction] = None
 
         self.setWindowTitle(tr(cfg.language, "app_title", season=cfg.season))
         self.setWindowIcon(make_svg_icon("hex", "#38BDF8", 24))
-        self.resize(1176, 842)
+        self.resize(1176, 868)
         self.setStyleSheet(LIQUID_GLASS_QSS)
 
         self._build_ui()
+        self._setup_system_tray()
         self._connect_signals()
         self._apply_safe_mode_ui(self.cfg.safe_copilot_mode)
+        app = QGuiApplication.instance()
+        if app is not None:
+            app.applicationStateChanged.connect(self._on_app_state_changed)
 
     def attach_overlays(self, floating_overlay, hud_manager) -> None:
         self.floating_overlay = floating_overlay
         self.hud_manager = hud_manager
         if self.floating_overlay:
             self.floating_overlay.set_safe_mode_visual(self.cfg.safe_copilot_mode)
+            if hasattr(self.floating_overlay, "set_dnd_visual"):
+                self.floating_overlay.set_dnd_visual(self.cfg.dnd_mode)
+            if hasattr(self.floating_overlay, "dnd_toggled_signal"):
+                self.floating_overlay.dnd_toggled_signal.connect(self._apply_dnd_state)
+        if self.hud_manager and hasattr(self.hud_manager, "set_dnd_mode"):
+            self.hud_manager.set_dnd_mode(self.cfg.dnd_mode)
+
+    def _setup_system_tray(self) -> None:
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        self.tray_icon = QSystemTrayIcon(make_svg_icon("hex", "#38BDF8", 24), self)
+        self.tray_icon.setToolTip(tr(self.cfg.language, "app_title", season=self.cfg.season))
+
+        menu = QMenu(self)
+        act_show = QAction("Hiện Hextech TFT", self)
+        act_show.triggered.connect(self._restore_from_tray)
+        menu.addAction(act_show)
+
+        self._tray_dnd_act = QAction("🌙 Không làm phiền (DND)", self)
+        self._tray_dnd_act.setCheckable(True)
+        self._tray_dnd_act.setChecked(bool(self.cfg.dnd_mode))
+        self._tray_dnd_act.toggled.connect(self._on_dnd_mode_toggled)
+        menu.addAction(self._tray_dnd_act)
+
+        menu.addSeparator()
+
+        act_stop = QAction("⏹ Dừng Autoplay", self)
+        act_stop.triggered.connect(self._stop_all_automation)
+        menu.addAction(act_stop)
+
+        act_quit = QAction("Thoát", self)
+        act_quit.triggered.connect(self.close)
+        menu.addAction(act_quit)
+
+        self.tray_icon.setContextMenu(menu)
+        self.tray_icon.activated.connect(self._on_tray_activated)
+        self.tray_icon.show()
+
+    def _restore_from_tray(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            if self.isVisible() and not self.isMinimized() and self.isActiveWindow():
+                self.hide()
+            else:
+                self._restore_from_tray()
+
+    def _stop_all_automation(self) -> None:
+        if self.runner.auto_running:
+            self.runner.toggle_auto()
+        if self.runner.xa_running:
+            self.runner.toggle_xa()
+        if self.runner.auto_roll:
+            self.runner.toggle_roll()
+        if self.runner.agent_autoplay_enabled:
+            self.runner.toggle_agent_autoplay()
+        self.append_log("⏹ Đã dừng toàn bộ Autoplay từ khay hệ thống.")
+
+    def _on_app_state_changed(self, state: Qt.ApplicationState) -> None:
+        if self._closing:
+            return
+        if state != Qt.ApplicationState.ApplicationActive:
+            if self.cfg.dnd_mode:
+                is_tft_fg = self.runner.roi.is_tft_foreground()
+                if not is_tft_fg:
+                    self._on_foreground_changed(False, False)
+                else:
+                    self._on_foreground_changed(True, False)
+        else:
+            is_tft_fg = self.runner.roi.is_tft_foreground()
+            self._on_foreground_changed(is_tft_fg, True)
+
+    def changeEvent(self, ev) -> None:
+        super().changeEvent(ev)
+        if ev.type() == QEvent.Type.WindowStateChange and self.isMinimized() and self.cfg.dnd_mode:
+            self._on_foreground_changed(self.runner.roi.is_tft_foreground(), False)
+            if (
+                self.cfg.dnd_minimize_to_tray
+                and self.tray_icon is not None
+                and self.tray_icon.isVisible()
+            ):
+                QTimer.singleShot(0, self.hide)
 
     # ---- Layout ----
     def _build_ui(self) -> None:
@@ -364,15 +475,15 @@ class HextechMainWindow(QMainWindow):
         panel.setObjectName("sidebar")
         panel.setFixedWidth(322)
         lay = QVBoxLayout(panel)
-        lay.setContentsMargins(14, 14, 14, 14)
-        lay.setSpacing(10)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(8)
 
         # Card 1: Edition / Safe Co-Pilot Mode Card
         ed_card = QFrame()
         ed_card.setObjectName("glass_card")
         el = QVBoxLayout(ed_card)
-        el.setContentsMargins(14, 11, 14, 11)
-        el.setSpacing(5)
+        el.setContentsMargins(13, 9, 13, 9)
+        el.setSpacing(4)
         self.ed_tag = QLabel("🛡️ SAFE CO-PILOT  •  CHỈ ĐỌC (0 INPUT)")
         self.ed_tag.setStyleSheet("font-size: 10px; font-weight: 900; color: #34D399; letter-spacing: 0.6px;")
         ed_main = QLabel(f"HEXTECH TFT  •  MÙA {self.cfg.season}")
@@ -392,14 +503,22 @@ class HextechMainWindow(QMainWindow):
         )
         self.row_safe_mode.switch.toggled.connect(self._on_safe_mode_toggled)
         el.addWidget(self.row_safe_mode)
+
+        self.row_dnd_mode = ToggleRow(
+            "🌙 Không làm phiền (DND)",
+            self.cfg.dnd_mode,
+            tooltip="Ẩn toàn bộ Overlay/HUD, tắt âm & chặn phím tắt khi bạn đang làm việc ngoài TFT; tự nhường tay 1.5s.",
+        )
+        self.row_dnd_mode.switch.toggled.connect(self._on_dnd_mode_toggled)
+        el.addWidget(self.row_dnd_mode)
         lay.addWidget(ed_card)
 
         # Card 2: Riot Client Status + Auto Accept / Auto Match Toggle Switches
         riot_card = QFrame()
         riot_card.setObjectName("glass_card")
         rl = QVBoxLayout(riot_card)
-        rl.setContentsMargins(14, 11, 14, 11)
-        rl.setSpacing(7)
+        rl.setContentsMargins(13, 9, 13, 9)
+        rl.setSpacing(6)
         self.riot_id_lbl = QLabel(tr(self.cfg.language, "riot_checking"))
         self.riot_id_lbl.setStyleSheet("font-size: 12px; font-weight: 700; color: #F8FAFC;")
         self.riot_phase_lbl = QLabel(tr(self.cfg.language, "riot_offline"))
@@ -445,8 +564,8 @@ class HextechMainWindow(QMainWindow):
         param_card = QFrame()
         param_card.setObjectName("glass_card")
         pl = QVBoxLayout(param_card)
-        pl.setContentsMargins(14, 12, 14, 12)
-        pl.setSpacing(10)
+        pl.setContentsMargins(13, 10, 13, 10)
+        pl.setSpacing(8)
 
         r_season = QHBoxLayout()
         lbl_s = QLabel(tr(self.cfg.language, "season"))
@@ -500,8 +619,8 @@ class HextechMainWindow(QMainWindow):
         tog_card = QFrame()
         tog_card.setObjectName("glass_card")
         tl = QVBoxLayout(tog_card)
-        tl.setContentsMargins(14, 10, 14, 10)
-        tl.setSpacing(8)
+        tl.setContentsMargins(13, 9, 13, 9)
+        tl.setSpacing(6)
 
         self.row_auto_roll = ToggleRow(f"Tự đổi shop [{self.cfg.hotkey_roll.upper()}]", self.cfg.auto_roll_eco)
         self.row_auto_roll.switch.toggled.connect(self._on_auto_roll_chk)
@@ -762,6 +881,10 @@ class HextechMainWindow(QMainWindow):
         self.runner.ghost_board_signal.connect(self._on_ghost_board_update)
         self.runner.teamplanner_changed_signal.connect(self._on_teamplanner_saved)
         self.runner.hotkey_action_signal.connect(self._on_hotkey_ui_action)
+        if hasattr(self.runner, "auto_pivot_signal"):
+            self.runner.auto_pivot_signal.connect(self.apply_comp)
+        if hasattr(self.runner, "foreground_signal"):
+            self.runner.foreground_signal.connect(self._on_foreground_changed)
         self.icons_ready_signal.connect(self._on_icons_downloaded)
         self.sync_done_signal.connect(self._on_sync_done)
         self.comp_details_ready_signal.connect(self._on_comp_details_ready)
@@ -826,7 +949,7 @@ class HextechMainWindow(QMainWindow):
         for card in self._cards.values():
             card.refresh_pixmap()
         if self.floating_overlay:
-            self.floating_overlay.refresh_target_strip()
+            self.floating_overlay.refresh_target_strip(force=True)
 
     def _populate_comp_dropdown(self) -> None:
         self.comp_cb.blockSignals(True)
@@ -1074,6 +1197,74 @@ class HextechMainWindow(QMainWindow):
         self.runner.set_safe_copilot_mode(checked)
         self._apply_safe_mode_ui(checked)
 
+    def _on_dnd_mode_toggled(self, checked: bool) -> None:
+        enabled = bool(checked)
+        if hasattr(self.runner, "set_dnd_mode"):
+            self.runner.set_dnd_mode(enabled)
+        else:
+            self.cfg.dnd_mode = enabled
+            self.cfg.save()
+            self.append_log(
+                "🌙 Đã BẬT Không làm phiền (DND): tự ẩn Overlay/HUD, tắt âm & chặn phím tắt khi làm việc ngoài TFT."
+                if enabled
+                else "☀️ Đã TẮT Không làm phiền (DND): Overlay/HUD hoạt động bình thường."
+            )
+        self._apply_dnd_state(enabled)
+
+    def _sync_board_dialog_dnd(self) -> None:
+        if self.board_dialog is None:
+            return
+        suppress = bool(self.cfg.dnd_mode and not (self._last_is_tft_fg or self._last_is_app_fg))
+        if suppress:
+            if self.board_dialog.isVisible():
+                self._board_dialog_dnd_hidden = True
+                self.board_dialog.hide()
+        elif self._board_dialog_dnd_hidden:
+            self._board_dialog_dnd_hidden = False
+            prev_no_act = self.board_dialog.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+            self.board_dialog.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+            self.board_dialog.show()
+            self.board_dialog.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, prev_no_act)
+
+    def _apply_dnd_state(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        self.cfg.dnd_mode = enabled
+        self.sound.dnd_muted = bool(self.cfg.dnd_mode and not (self._last_is_tft_fg or self._last_is_app_fg))
+        if hasattr(self, "row_dnd_mode") and self.row_dnd_mode.switch.isChecked() != enabled:
+            self.row_dnd_mode.switch.blockSignals(True)
+            self.row_dnd_mode.switch.setChecked(enabled)
+            self.row_dnd_mode.switch.blockSignals(False)
+        if self._tray_dnd_act is not None and self._tray_dnd_act.isChecked() != enabled:
+            self._tray_dnd_act.blockSignals(True)
+            self._tray_dnd_act.setChecked(enabled)
+            self._tray_dnd_act.blockSignals(False)
+        if self.hud_manager and hasattr(self.hud_manager, "set_dnd_mode"):
+            self.hud_manager.set_dnd_mode(enabled)
+        self._sync_board_dialog_dnd()
+        if self.floating_overlay:
+            if hasattr(self.floating_overlay, "set_dnd_visual"):
+                self.floating_overlay.set_dnd_visual(enabled)
+            if hasattr(self.floating_overlay, "set_foreground_state"):
+                self.floating_overlay.set_foreground_state(
+                    self._last_is_tft_fg,
+                    self._last_is_app_fg,
+                    enabled,
+                )
+
+    def _on_foreground_changed(self, is_tft_fg: bool, is_app_fg: bool) -> None:
+        self._last_is_tft_fg = bool(is_tft_fg)
+        self._last_is_app_fg = bool(is_app_fg)
+        self.sound.dnd_muted = bool(self.cfg.dnd_mode and not (self._last_is_tft_fg or self._last_is_app_fg))
+        if self.hud_manager and hasattr(self.hud_manager, "set_foreground"):
+            self.hud_manager.set_foreground(self._last_is_tft_fg)
+        self._sync_board_dialog_dnd()
+        if self.floating_overlay and hasattr(self.floating_overlay, "set_foreground_state"):
+            self.floating_overlay.set_foreground_state(
+                self._last_is_tft_fg,
+                self._last_is_app_fg,
+                self.cfg.dnd_mode,
+            )
+
     def _apply_safe_mode_ui(self, safe: bool) -> None:
         if safe:
             self.ed_tag.setText("🛡️ SAFE CO-PILOT  •  CHỈ ĐỌC (0 INPUT)")
@@ -1158,7 +1349,16 @@ class HextechMainWindow(QMainWindow):
         self.cfg.show_overlay_on_start = checked
         self.cfg.save()
         if self.floating_overlay:
-            self.floating_overlay.setVisible(checked)
+            self.floating_overlay._suppressed_by_dnd = False
+            if checked:
+                if not self.cfg.dnd_mode or self._last_is_tft_fg or self._last_is_app_fg:
+                    self.floating_overlay.show()
+                else:
+                    self.floating_overlay.set_foreground_state(
+                        self._last_is_tft_fg, self._last_is_app_fg, self.cfg.dnd_mode
+                    )
+            else:
+                self.floating_overlay.hide()
 
     def _on_auto_roi_chk(self, checked: bool) -> None:
         self.cfg.auto_roi_standalone = checked
@@ -1207,9 +1407,11 @@ class HextechMainWindow(QMainWindow):
                 on_mirror=self.runner.trigger_mirror_board,
                 initial_nudge=(self.cfg.board_nudge_x, self.cfg.board_nudge_y),
                 parent=None,
+                stay_on_top=not self.cfg.dnd_mode,
             )
             self.board_dialog.nudge_changed.connect(self._on_board_nudge)
             self.board_dialog.grid_overlay_toggled.connect(self._on_grid_overlay_toggle)
+        self._board_dialog_dnd_hidden = False
         self.board_dialog.show()
         self.board_dialog.raise_()
         self.runner.refresh_ghost_board()
@@ -1292,6 +1494,8 @@ class HextechMainWindow(QMainWindow):
 
     # ---- Runtime Signal Slots ----
     def _on_status_update(self, st: dict) -> None:
+        if "dnd_mode" in st and bool(st["dnd_mode"]) != bool(self.cfg.dnd_mode):
+            self._apply_dnd_state(bool(st["dnd_mode"]))
         g_str = str(st["gold"]) if st["gold"] is not None else "--"
         if st.get("safe_mode"):
             self.status_lbl.setText(f"🛡️ SAFE CO-PILOT  •  VÀNG {g_str}  •  ECO {st['eco']}")
@@ -1347,9 +1551,10 @@ class HextechMainWindow(QMainWindow):
             self.btn_elevate_admin.setToolTip(info["uipi_msg"])
 
     def _on_pool_hud_update(self, summary: dict) -> None:
-        for ck, card in self._cards.items():
-            pinfo = self.runner.live_pool.get_pool_info(ck)
-            card.set_pool_remaining(pinfo["remaining"], pinfo["own_copies"])
+        if self.isVisible() and not self.isMinimized():
+            for ck, card in self._cards.items():
+                pinfo = self.runner.live_pool.get_pool_info(ck)
+                card.set_pool_remaining(pinfo["remaining"], pinfo["own_copies"])
         if self.floating_overlay:
             self.floating_overlay.update_pool_summary(summary)
 
@@ -1367,8 +1572,13 @@ class HextechMainWindow(QMainWindow):
         if action == "toggle_overlay":
             if self.floating_overlay:
                 vis = not self.floating_overlay.isVisible()
+                self.cfg.show_overlay_on_start = vis
+                self.cfg.save()
+                self.floating_overlay._suppressed_by_dnd = False
                 self.floating_overlay.setVisible(vis)
+                self.row_overlay.switch.blockSignals(True)
                 self.row_overlay.switch.setChecked(vis)
+                self.row_overlay.switch.blockSignals(False)
         elif action in ("roi_shop", "roi_gold", "roi_board", "capture_tpl"):
             self._start_roi_capture(action)
         elif action in ("prev_team", "next_team") and self.all_teams:
@@ -1382,7 +1592,16 @@ class HextechMainWindow(QMainWindow):
         self.log_console.append(f"<span style='color:#64748B;'>[{ts}]</span> {msg}")
 
     def closeEvent(self, ev) -> None:
+        self._closing = True
+        app = QGuiApplication.instance()
+        if app is not None:
+            try:
+                app.applicationStateChanged.disconnect(self._on_app_state_changed)
+            except (RuntimeError, TypeError):
+                pass
         self.runner.stop()
+        if self.tray_icon:
+            self.tray_icon.hide()
         if self.board_dialog:
             self.board_dialog.close()
         if self.floating_overlay:

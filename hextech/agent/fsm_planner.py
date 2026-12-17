@@ -10,9 +10,11 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from ..data.game_constants import (
     BASE_COMPONENTS_VI,
     CONSUMABLE_KEYS,
+    ITEM_ROLE_MAP,
     ITEM_VI_NAMES,
     normalize_champ_key,
     normalize_item_key,
+    strip_accents,
 )
 from ..data.metatft_sync import MetaComp, MetaTFTDatabase
 from ..engine.game_state import TFTGameStateTracker
@@ -22,7 +24,10 @@ from ..engine.planners import (
     ItemCraftPlanner,
     LevelingPlanner,
     RollPlanner,
+    breaks_interest,
     build_counter_positioning,
+    is_board_stabilized,
+    parse_stage,
     plan_carousel_orbit,
 )
 from .actions import ActionInvariantValidator, ActionType, AgentAction
@@ -70,6 +75,75 @@ class TacticalFSMPlanner:
                 return True
         return False
 
+    def _trait_synergy_delta(
+        self,
+        board: Dict[str, Dict[str, Any]],
+        cand_ck: str,
+        comp_traits: Set[str],
+    ) -> float:
+        """Score trait breakpoint synergy gained by adding `cand_ck` to `board` using `db.trait_breakpoints`."""
+        ck = normalize_champ_key(cand_ck)
+        if not ck or ck == "unknown":
+            return 0.0
+        ch_cand = self.db.champions.get(ck)
+        if not ch_cand or not ch_cand.traits:
+            return 0.0
+        unique_board = {
+            normalize_champ_key(u.get("key", ""))
+            for u in board.values()
+            if u.get("key") and u.get("key") != "unknown"
+        }
+        if ck in unique_board:
+            return 0.0
+
+        trait_counts: Counter[str] = Counter()
+        for b_ck in unique_board:
+            ch_b = self.db.champions.get(b_ck)
+            if ch_b:
+                for tr in ch_b.traits:
+                    trait_counts[tr] += 1
+
+        bp_map = getattr(self.db, "trait_breakpoints", None) or {}
+        delta = 0.0
+        for tr in ch_cand.traits:
+            before = trait_counts[tr]
+            after = before + 1
+            tr_norm = strip_accents(tr).lower()
+            raw_bps = bp_map.get(tr) or bp_map.get(tr_norm) or [2, 4, 6]
+            bps = [int(b) for b in raw_bps if int(b) > 0] if isinstance(raw_bps, (list, tuple, set)) else [2, 4, 6]
+            is_comp_trait = (tr in comp_traits) or (tr_norm in comp_traits)
+            if any(before < bp <= after for bp in bps):
+                delta += 14.0 if is_comp_trait else 9.0
+            elif any(after + 1 == bp for bp in bps):
+                delta += 3.0 if is_comp_trait else 1.5
+        return delta
+
+    def _unit_combat_score(
+        self,
+        unit: Dict[str, Any],
+        board_without: Dict[str, Dict[str, Any]],
+        target_set: Set[str],
+        llm_in_set: Set[str],
+        comp_traits: Set[str],
+    ) -> float:
+        """Unified combat power score combining star level, cost, target/LLM priority, items, and trait breakpoints."""
+        uk = normalize_champ_key(unit.get("key", ""))
+        if not uk or uk == "unknown":
+            return 8.0
+        star = max(1, int(unit.get("star", 1)))
+        cost = self._champ_cost(uk)
+        n_items = len(unit.get("items") or [])
+        star_base = 65.0 if star >= 3 else (28.0 if star == 2 else 10.0)
+        cost_mult = 15.0 if star >= 3 else (9.5 if star == 2 else 5.5)
+        score = star_base + cost * cost_mult
+        if uk in target_set:
+            score += 10.0
+        if uk in llm_in_set:
+            score += 8.0
+        score += n_items * 14.0
+        score += self._trait_synergy_delta(board_without, uk, comp_traits)
+        return score
+
     def _find_best_unit_for_item(
         self,
         board: Dict[str, Dict[str, Any]],
@@ -77,10 +151,13 @@ class TacticalFSMPlanner:
         target_set: Set[str],
         allowed_loose: Optional[Set[str]] = None,
         forbid_unrelated_loose: bool = False,
+        allow_fallback: bool = False,
+        item_key: str = "",
     ) -> Optional[Tuple[int, int]]:
         """Find the best board unit (rc) eligible to receive an item or 2-component craft."""
+        item_role = ITEM_ROLE_MAP.get(normalize_item_key(item_key), "") if item_key else ""
         exact: List[Tuple[Tuple[int, int, int], Tuple[int, int]]] = []
-        fallback: List[Tuple[Tuple[int, int, int, int], Tuple[int, int]]] = []
+        fallback: List[Tuple[Tuple[int, int, int, int, int], Tuple[int, int]]] = []
         for rc_str, u in board.items():
             raw_items = u.get("items") or []
             norm_items = [normalize_item_key(x) for x in raw_items if normalize_item_key(x)]
@@ -100,12 +177,26 @@ class TacticalFSMPlanner:
             if champ_key and uk == champ_key:
                 exact.append(((has_matching_loose, star, cost), rc))
             else:
+                ch = self.db.champions.get(uk)
+                u_role = ch.role if ch else ""
+                role_match = 0
+                if item_role and u_role:
+                    if item_role == u_role:
+                        role_match = 2
+                    elif item_role == "tank" and u_role == "bruiser":
+                        role_match = 1
+                    elif item_role == "bruiser" and u_role in ("tank", "ad"):
+                        role_match = 1
+                    elif item_role == "ad" and u_role in ("bruiser", "ap"):
+                        role_match = 1
+                    elif item_role == "ap" and u_role == "ad":
+                        role_match = 1
                 in_tgt = 1 if uk in target_set else 0
-                fallback.append(((has_matching_loose, in_tgt, star, cost), rc))
+                fallback.append(((has_matching_loose, role_match, in_tgt, star, cost), rc))
         if exact:
             exact.sort(key=lambda x: x[0], reverse=True)
             return exact[0][1]
-        if not champ_key and fallback:
+        if (not champ_key or allow_fallback) and fallback:
             fallback.sort(key=lambda x: x[0], reverse=True)
             return fallback[0][1]
         return None
@@ -135,17 +226,28 @@ class TacticalFSMPlanner:
         orb_blacklist: Optional[List[Tuple[int, int]]] = None,
         swap_cooldown_pairs: Optional[Set[Tuple[Tuple[int, int], Tuple[int, int]]]] = None,
         last_scout_ts: float = 0.0,
+        allow_carousel_fallback: bool = True,
+        anvil_opening_wait: bool = False,
+        overall_win_chance: float = 50.0,
     ) -> List[AgentAction]:
         state_dict = state.to_dict()
         stage = str(state_dict.get("stage") or "2-1")
+        stage_num, round_num = parse_stage(stage) or (2, 1)
         gold = int(state_dict.get("gold") or 0)
         hp = int(state_dict.get("hp") or 100)
         level = max(1, int(state_dict.get("level") or 1))
+        cur_xp = int(getattr(state, "cur_xp", 0) or 0)
+        max_xp = int(getattr(state, "max_xp", 0) or 0)
         shop: List[Optional[str]] = state_dict.get("shop") or [None] * 5
         board: Dict[str, Dict[str, Any]] = state_dict.get("board") or {}
         bench: Dict[str, Dict[str, Any]] = state_dict.get("bench") or {}
         item_bench: List[Dict[str, Any]] = state_dict.get("item_bench") or []
         augs_picked: List[str] = state_dict.get("augments") or []
+        comp_traits: Set[str] = (
+            set(target_comp.traits) | {strip_accents(t).lower() for t in target_comp.traits}
+            if (target_comp and target_comp.traits)
+            else set()
+        )
 
         directives = AugmentDirectives.from_augments(augs_picked, equipped_items=state.equipped_counts)
         max_board = max_board_override if max_board_override is not None else max(1, level + directives.bonus_team_size)
@@ -203,10 +305,13 @@ class TacticalFSMPlanner:
         raw_actions: List[AgentAction] = []
 
         # ===================================================================
-        # A) CAROUSEL PHASE (2-phase Orbit / Grab navigation)
+        # A) CAROUSEL PHASE (2-phase Orbit / Grab navigation — no blind clicks!)
         # ===================================================================
         if active_phase == "carousel":
             ctx = carousel_ctx or {}
+            has_real_ctx = bool(ctx.get("target_xy") and ctx.get("tactician_xy"))
+            if not has_real_ctx and not allow_carousel_fallback:
+                return []
             center = tuple(ctx.get("center_xy") or win.get("arena_center_pt") or (960, 540))
             tac = tuple(ctx.get("tactician_xy") or (center[0] - 260, center[1] + 120))
             tgt = tuple(ctx.get("target_xy") or (center[0] + 180, center[1] - 80))
@@ -225,7 +330,7 @@ class TacticalFSMPlanner:
             return self._finalize(raw_actions, active_phase, state_dict, max_board, win)
 
         # ===================================================================
-        # B) MODAL OVERLAYS: AUGMENT PICK / REROLL & ARMORY PICK
+        # B) MODAL OVERLAYS: AUGMENT PICK / REROLL & ARMORY PICK (Exclusive Modal Guard)
         # ===================================================================
         if augment_choices:
             scored = self.augment_advisor.score_choices(augment_choices, target_comp, stage=stage)
@@ -271,34 +376,74 @@ class TacticalFSMPlanner:
                 top_arm = scored_armory[0]
                 a_idx = int(top_arm.get("slot_idx", top_arm.get("index", 0)))
                 a_name = ITEM_VI_NAMES.get(normalize_item_key(top_arm.get("key", "")), top_arm.get("name", f"Món #{a_idx + 1}"))
-                raw_actions.append(
-                    AgentAction(
-                        action_type=ActionType.PICK_ARMORY,
-                        params={"index": a_idx, "item_key": top_arm.get("key", "")},
-                        priority=97,
-                        label=f"Lò Rèn: Chọn {a_name}",
-                        reason=top_arm.get("reason", "Tối ưu đội hình"),
-                    )
+                arm_params: Dict[str, Any] = {"index": a_idx, "item_key": top_arm.get("key", "")}
+                if top_arm.get("click_pt"):
+                    arm_params["xy"] = tuple(top_arm["click_pt"])
+                if top_arm.get("rect"):
+                    arm_params["rect"] = list(top_arm["rect"])
+                pick_arm_act = AgentAction(
+                    action_type=ActionType.PICK_ARMORY,
+                    params=arm_params,
+                    priority=97,
+                    label=f"Lò Rèn: Chọn {a_name}",
+                    reason=top_arm.get("reason", "Tối ưu đội hình"),
                 )
+                # Armory Modal Exclusivity: return modal action(s) immediately so nothing clicks behind the Armory modal!
+                if raw_actions:
+                    raw_actions.append(pick_arm_act)
+                    return self._finalize(raw_actions, active_phase, state_dict, max_board, win)
+                return self._finalize([pick_arm_act], active_phase, state_dict, max_board, win)
+        elif anvil_opening_wait and not raw_actions:
+            return []
 
         # ===================================================================
-        # C) SHOP BUY & SHOP LOCK (Allowed in Planning & Combat if bench space)
+        # C) SHOP BUY & SHOP LOCK (Core, Early Pairs/2★, Trait Synergy & Interest Protection)
         # ===================================================================
         has_unbought_target = False
         free_bench_slots = [i for i in range(9) if str(i) not in bench]
         bought_slots_planned: Set[int] = set()
+        need_units_for_empty_board = (len(board) < max_board and not bench)
+        is_slow_roll = any(f"lvl {tl}" in play_style.lower() or f"lv{tl}" in play_style.lower() for tl in (5, 6, 7))
+        raw_stars = (
+            (getattr(target_comp, "star_targets", None) or getattr(target_comp, "stars", None) or [])
+            if target_comp is not None
+            else []
+        )
+        star_targets = {normalize_champ_key(c) for c in raw_stars if c}
 
         for slot_idx, raw_ck in enumerate(shop[:5]):
             ck = normalize_champ_key(raw_ck or "")
             if not ck or ck not in buy_interest_set:
                 continue
-            has_unbought_target = True
             cost = self._champ_cost(ck)
             c1, c2 = self._copy_count(state_dict, ck)
-            completes_merge = (c1 >= 2) or (c1 >= 1 and c2 >= 2)
+            completes_merge = (c1 >= 2)
+            is_core = ck in (target_set | llm_buy_set)
+
+            # Fast 8/9 4th+ copy guard: avoid clogging bench buying extra copies of already-2★ units
+            if (
+                not is_slow_roll
+                and len(board) >= max_board
+                and c2 >= 1
+                and ck not in star_targets
+                and (cost <= 3 or len(bench) >= 6 or gold < 40)
+            ):
+                continue
+
+            # Interest protection for non-core (early_interest_set) buys [Track 4A]
+            if (
+                not is_core
+                and gold_known
+                and breaks_interest(gold, cost, directives.interest_cap)
+                and not completes_merge
+                and not need_units_for_empty_board
+                and hp > 35
+            ):
+                continue
+
+            has_unbought_target = True
             if gold >= cost and ((free_bench_slots and not bench_full_hint) or completes_merge):
                 bought_slots_planned.add(slot_idx)
-                is_core = ck in (target_set | llm_buy_set)
                 raw_actions.append(
                     AgentAction(
                         action_type=ActionType.BUY_SHOP,
@@ -316,7 +461,7 @@ class TacticalFSMPlanner:
                 gold_known
                 and gold < cost
                 and not shop_locked
-                and ck in (target_set | llm_buy_set)
+                and is_core
                 and (cost >= 3 or completes_merge)
             ):
                 raw_actions.append(
@@ -329,19 +474,64 @@ class TacticalFSMPlanner:
                     )
                 )
 
-        # H1: Early-game full-board safeguard (Lv <= 6 & total owned < max_board -> buy cheap 1-2g units)
+        # Track 3B: Early-Mid (Stage <= 3, Level <= 6) non-target 2★ completions & 1-2g early pairs
+        if stage_num <= 3 and level <= 6:
+            for slot_idx, raw_ck in enumerate(shop[:5]):
+                if slot_idx in bought_slots_planned:
+                    continue
+                ck = normalize_champ_key(raw_ck or "")
+                if not ck or ck in buy_interest_set or self._has_three_star(state_dict, ck):
+                    continue
+                cost = self._champ_cost(ck)
+                if cost > 3 or gold < cost:
+                    continue
+                c1, _c2 = self._copy_count(state_dict, ck)
+                if c1 >= 2:
+                    # Instant 2★ completion (allowed even if bench full or breaks interest!)
+                    bought_slots_planned.add(slot_idx)
+                    raw_actions.append(
+                        AgentAction(
+                            action_type=ActionType.BUY_SHOP,
+                            params={"slot": slot_idx, "champ_key": ck, "cost": cost},
+                            priority=91,
+                            label=f"Mua lên 2★ {self._champ_name(ck)} (ô {slot_idx + 1})",
+                            reason="Chốt tướng 2★ giữ máu đầu-giữa trận!",
+                        )
+                    )
+                elif (
+                    c1 == 1
+                    and cost <= 2
+                    and free_bench_slots
+                    and not bench_full_hint
+                    and directives.bench_mode != "clear"
+                ):
+                    if (
+                        (stage_num, round_num) > (2, 3)
+                        and gold_known
+                        and breaks_interest(gold, cost, directives.interest_cap)
+                        and not need_units_for_empty_board
+                        and hp > 35
+                    ):
+                        continue
+                    bought_slots_planned.add(slot_idx)
+                    raw_actions.append(
+                        AgentAction(
+                            action_type=ActionType.BUY_SHOP,
+                            params={"slot": slot_idx, "champ_key": ck, "cost": cost},
+                            priority=88,
+                            label=f"Mua giữ cặp {self._champ_name(ck)} (ô {slot_idx + 1})",
+                            reason="Giữ cặp rẻ 1-2v lên 2★ giữ máu",
+                        )
+                    )
+
+        # H1 + Track 3A/4A: Early-game full-board safeguard with trait breakpoint synergy & interest guard
         if (
             level <= 6
             and (len(board) + len(bench) + len(bought_slots_planned)) < max_board
             and free_bench_slots
             and not bench_full_hint
         ):
-            board_traits: Set[str] = set()
-            for u in board.values():
-                ch_u = self.db.champions.get(u.get("key", ""))
-                if ch_u:
-                    board_traits.update(ch_u.traits)
-            filler_cands: List[Tuple[Tuple[int, int, int], int, str, int]] = []
+            filler_cands: List[Tuple[Tuple[int, float, int], int, str, int]] = []
             for slot_idx, raw_ck in enumerate(shop[:5]):
                 if slot_idx in bought_slots_planned:
                     continue
@@ -350,19 +540,25 @@ class TacticalFSMPlanner:
                     continue
                 cost = self._champ_cost(ck)
                 if cost <= 2 and gold >= cost:
+                    if (
+                        gold_known
+                        and breaks_interest(gold, cost, directives.interest_cap)
+                        and not need_units_for_empty_board
+                        and hp > 35
+                    ):
+                        continue
                     c1, _ = self._copy_count(state_dict, ck)
                     is_pair = 1 if c1 >= 1 else 0
-                    ch_s = self.db.champions.get(ck)
-                    trait_hits = len(set(ch_s.traits) & board_traits) if ch_s else 0
-                    filler_cands.append(((is_pair, trait_hits, -cost), slot_idx, ck, cost))
+                    syn_delta = self._trait_synergy_delta(board, ck, comp_traits)
+                    filler_cands.append(((is_pair, syn_delta, -cost), slot_idx, ck, cost))
             if filler_cands:
                 filler_cands.sort(key=lambda x: x[0], reverse=True)
                 needed = max(1, max_board - (len(board) + len(bench) + len(bought_slots_planned)))
-                for (is_pair, trait_hits, _), slot_idx, ck, cost in filler_cands[:needed]:
+                for (is_pair, syn_delta, _), slot_idx, ck, cost in filler_cands[:needed]:
                     reason_f = (
                         "Mua giữ cặp đầu trận cho đủ tướng ra sân"
                         if is_pair
-                        else (f"Kích hệ cùng sân ({trait_hits} hệ) cho đủ đội hình" if trait_hits else "Mua tướng rẻ 1-2v giữ máu đầu trận")
+                        else (f"Kích mốc tộc/hệ (+{syn_delta:.0f}đ) cho đủ đội hình" if syn_delta > 0 else "Mua tướng rẻ 1-2v giữ máu đầu trận")
                     )
                     raw_actions.append(
                         AgentAction(
@@ -398,11 +594,11 @@ class TacticalFSMPlanner:
                 if picked_orbs >= 2:
                     break
 
-            # D2) Open Anvils / Tome of Traits in item bench (C2: physical slot index!)
+            # D2) Open Anvils / Tome of Traits / Lucky Item Chest in item bench (C2: physical slot index!)
             for i_idx, it in enumerate(item_bench):
                 phys_slot = int(it.get("slot", i_idx))
                 ik = normalize_item_key(it.get("key", ""))
-                if "anvil" in ik or "tomeoftraits" in ik:
+                if any(k in ik for k in ("anvil", "tomeoftraits", "luckyitemchest")):
                     raw_actions.append(
                         AgentAction(
                             action_type=ActionType.OPEN_ANVIL,
@@ -428,36 +624,29 @@ class TacticalFSMPlanner:
                 (int(k.split(",")[0]), int(k.split(",")[1])) for k in board.keys()
             }
 
-            # D3) Deploy Bench -> Board (H4: penalize duplicates, protect unknown on board, allow unknown deploy to empty hex)
+            # D3) Deploy Bench -> Board (Unified Combat Power Board Optimizer [Track 3C])
             if bench:
-                board_keys: Set[str] = {
-                    u.get("key", "")
-                    for u in board.values()
-                    if u.get("key", "") and u.get("key", "") != "unknown"
-                }
-                bench_candidates: List[Tuple[Tuple[int, int, int, int, int, int], int, Dict[str, Any]]] = []
+                board_max_star_by_key: Dict[str, int] = {}
+                for bu in board.values():
+                    bk = normalize_champ_key(bu.get("key", ""))
+                    if bk and bk != "unknown":
+                        board_max_star_by_key[bk] = max(board_max_star_by_key.get(bk, 0), int(bu.get("star", 1)))
+                board_keys: Set[str] = set(board_max_star_by_key.keys())
+
+                bench_candidates: List[Tuple[Tuple[int, int, float], int, Dict[str, Any]]] = []
                 for b_str, u in bench.items():
-                    uk = u.get("key", "")
+                    uk = normalize_champ_key(u.get("key", ""))
                     if uk in llm_sell_set:
                         continue
                     already_on_board = 0 if (uk and uk != "unknown" and uk in board_keys) else 1
-                    is_llm_in = 1 if uk in llm_in_set else 0
-                    is_target = 1 if uk in target_set else 0
                     is_known = 1 if (uk and uk != "unknown") else 0
-                    score_tuple = (
-                        already_on_board,
-                        is_llm_in,
-                        is_target,
-                        is_known,
-                        int(u.get("star", 1)),
-                        self._champ_cost(uk),
-                    )
-                    bench_candidates.append((score_tuple, int(b_str), u))
+                    c_score = self._unit_combat_score(u, board, target_set, llm_in_set, comp_traits)
+                    bench_candidates.append(((already_on_board, is_known, c_score), int(b_str), u))
                 bench_candidates.sort(key=lambda x: x[0], reverse=True)
 
                 if len(board) < max_board and bench_candidates:
                     _, b_idx, best_u = bench_candidates[0]
-                    uk = best_u.get("key", "")
+                    uk = normalize_champ_key(best_u.get("key", ""))
                     dst_rc = champ_to_desired_hex.get(uk) if uk and uk != "unknown" else None
                     if dst_rc is None or dst_rc in occupied_rc:
                         free_desired = [rc for rc in desired_pos.keys() if rc not in occupied_rc]
@@ -480,41 +669,50 @@ class TacticalFSMPlanner:
                         )
                     )
                 elif bench_candidates and board:
-                    # Only swap in a unique (non-duplicate) known target/llm_in unit over a known 1★ non-target without items
-                    swap_cand = next(
-                        (
-                            (b_idx, bu)
-                            for _, b_idx, bu in bench_candidates
-                            if bu.get("key", "")
-                            and bu.get("key", "") != "unknown"
-                            and bu.get("key", "") not in board_keys
-                            and bu.get("key", "") in (target_set | llm_in_set)
-                        ),
-                        None,
-                    )
-                    if swap_cand is not None:
-                        b_idx, best_u = swap_cand
-                        uk = best_u.get("key", "")
-                        weak_board = [
-                            (rc_str, bu)
-                            for rc_str, bu in board.items()
-                            if bu.get("key", "") not in target_set
-                            and bu.get("key", "") != "unknown"
-                            and int(bu.get("star", 1)) == 1
-                            and not (bu.get("items") or [])
-                        ]
-                        if weak_board:
-                            rc_str, bu = weak_board[0]
-                            r0, c0 = map(int, rc_str.split(","))
-                            raw_actions.append(
-                                AgentAction(
-                                    action_type=ActionType.DEPLOY_BENCH_TO_BOARD,
-                                    params={"bench_idx": b_idx, "row": r0, "col": c0, "champ_key": uk, "swap_out": bu.get("key", "")},
-                                    priority=84,
-                                    label=f"Thay {self._champ_name(uk)} vào chỗ {self._champ_name(bu.get('key', ''))}",
-                                    reason="Ưu tiên tướng chuẩn đội hình mục tiêu lên sân",
-                                )
+                    # Unified Combat Power Swap: protect 3★, unknown & itemized units; block duplicate swap-ins unless bench_star > board_copy_star; require +6.0 margin
+                    best_swap: Optional[Tuple[float, int, Dict[str, Any], str, Dict[str, Any]]] = None
+                    for _, b_idx, bench_u in bench_candidates:
+                        bk = normalize_champ_key(bench_u.get("key", ""))
+                        if not bk or bk == "unknown":
+                            continue
+                        b_star = max(1, int(bench_u.get("star", 1)))
+                        is_dup_on_board = bk in board_max_star_by_key
+                        if is_dup_on_board and b_star <= board_max_star_by_key[bk]:
+                            continue  # Never swap in duplicate unless strictly higher star!
+
+                        for rc_str, board_u in board.items():
+                            uk = normalize_champ_key(board_u.get("key", ""))
+                            u_star = max(1, int(board_u.get("star", 1)))
+                            u_items = board_u.get("items") or []
+                            if not uk or uk == "unknown" or u_star >= 3:
+                                continue
+                            # Protect itemized units: NEVER bench itemized unit for a 1★ unit (or itemized target unit)
+                            if u_items and (b_star <= 1 or uk in target_set):
+                                continue
+                            # If bench unit is a higher-star duplicate of a board copy, only replace that lower-star copy!
+                            if is_dup_on_board and (uk != bk or u_star >= b_star):
+                                continue
+                            board_without = {k: v for k, v in board.items() if k != rc_str}
+                            cur_sc = self._unit_combat_score(board_u, board_without, target_set, llm_in_set, comp_traits)
+                            new_sc = self._unit_combat_score(bench_u, board_without, target_set, llm_in_set, comp_traits)
+                            gain = new_sc - cur_sc
+                            if gain >= 6.0 and (best_swap is None or gain > best_swap[0]):
+                                best_swap = (gain, b_idx, bench_u, rc_str, board_u)
+
+                    if best_swap is not None:
+                        gain, b_idx, bench_u, rc_str, board_u = best_swap
+                        bk = normalize_champ_key(bench_u.get("key", ""))
+                        uk = normalize_champ_key(board_u.get("key", ""))
+                        r0, c0 = map(int, rc_str.split(","))
+                        raw_actions.append(
+                            AgentAction(
+                                action_type=ActionType.DEPLOY_BENCH_TO_BOARD,
+                                params={"bench_idx": b_idx, "row": r0, "col": c0, "champ_key": bk, "swap_out": uk},
+                                priority=84,
+                                label=f"Thay {self._champ_name(bk)} vào chỗ {self._champ_name(uk)}",
+                                reason=f"Tăng sức mạnh đội hình (+{gain:.0f}đ)",
                             )
+                        )
 
             # D4) Bench from Board (if LLM specifically requests `out` and bench has empty slot)
             if llm_out_set and free_bench_slots:
@@ -577,30 +775,73 @@ class TacticalFSMPlanner:
                     break
 
             # D6) Consumables: Magnetic Remover & Reforger (C2: physical slot index!)
+            emitted_remover = False
+            emitted_reforger = False
             for i_idx, it in enumerate(item_bench):
                 phys_slot = int(it.get("slot", i_idx))
                 ik = normalize_item_key(it.get("key", ""))
-                if ik == "magneticremover":
-                    carry_needs_items = any(
-                        u.get("key", "") in target_set and len(u.get("items") or []) < 3
-                        for u in board.values()
-                    )
-                    if carry_needs_items:
-                        for rc_str, u in board.items():
+                if ik == "magneticremover" and not emitted_remover:
+                    # Collect on-board target units with free item slots + their exact BIS items & roles
+                    board_targets_open: List[Tuple[str, str, Set[str]]] = []
+                    for bu in board.values():
+                        bk = normalize_champ_key(bu.get("key", ""))
+                        if bk and bk in target_set and len(bu.get("items") or []) < 3:
+                            ch_b = self.db.champions.get(bk)
+                            b_role = ch_b.role if ch_b else ""
+                            bis_for_b = {
+                                normalize_item_key(x)
+                                for x in ((target_comp.items or {}).get(bk) or [])
+                                if normalize_item_key(x)
+                            } if target_comp else set()
+                            board_targets_open.append((bk, b_role, bis_for_b))
+
+                    if board_targets_open:
+                        remover_target: Optional[Tuple[str, Any, Dict[str, Any]]] = None
+                        # Prefer stripping benched non-target holders first (zero risk of re-equip ping-pong)
+                        for b_str, u in bench.items():
                             held = u.get("items") or []
-                            if u.get("key", "") not in target_set and len(held) >= 1:
-                                r0, c0 = map(int, rc_str.split(","))
-                                raw_actions.append(
-                                    AgentAction(
-                                        action_type=ActionType.USE_MAGNETIC_REMOVER,
-                                        params={"slot_idx": phys_slot, "zone": "board", "loc": (r0, c0), "champ_key": u.get("key", "")},
-                                        priority=79,
-                                        label=f"Nam Châm gỡ {len(held)} đồ từ {self._champ_name(u.get('key', ''))}",
-                                        reason="Chuyển trang bị sang Carry chính trong đội hình",
-                                    )
-                                )
+                            uk = normalize_champ_key(u.get("key", ""))
+                            if uk not in target_set and len(held) >= 1:
+                                remover_target = ("bench", int(b_str), u)
                                 break
-                elif ik == "reforger":
+                        # On-board non-target holders: strip ONLY if an on-board target unit wants >=1 held item
+                        # (prevents Remover <-> Equip ping-pong when no target unit on board matches the item!)
+                        if remover_target is None:
+                            for rc_str, u in board.items():
+                                held_raw = u.get("items") or []
+                                uk = normalize_champ_key(u.get("key", ""))
+                                if uk in target_set or not held_raw:
+                                    continue
+                                held_norm = [normalize_item_key(x) for x in held_raw if normalize_item_key(x)]
+                                wanted_by_target = False
+                                for h_ik in held_norm:
+                                    if h_ik in BASE_COMPONENTS_VI:
+                                        continue
+                                    h_role = ITEM_ROLE_MAP.get(h_ik, "")
+                                    for _bk, b_role, bis_for_b in board_targets_open:
+                                        if h_ik in bis_for_b or (h_role and (h_role == b_role or h_role == "flex")):
+                                            wanted_by_target = True
+                                            break
+                                    if wanted_by_target:
+                                        break
+                                if wanted_by_target:
+                                    r0, c0 = map(int, rc_str.split(","))
+                                    remover_target = ("board", (r0, c0), u)
+                                    break
+                        if remover_target is not None:
+                            r_zone, r_loc, u = remover_target
+                            held = u.get("items") or []
+                            raw_actions.append(
+                                AgentAction(
+                                    action_type=ActionType.USE_MAGNETIC_REMOVER,
+                                    params={"slot_idx": phys_slot, "zone": r_zone, "loc": r_loc, "champ_key": u.get("key", "")},
+                                    priority=79,
+                                    label=f"Nam Châm gỡ {len(held)} đồ từ {self._champ_name(u.get('key', ''))}",
+                                    reason="Chuyển trang bị sang Carry chính trong đội hình",
+                                )
+                            )
+                            emitted_remover = True
+                elif ik == "reforger" and not emitted_reforger:
                     bis_all: Set[str] = set()
                     if target_comp:
                         for lst in target_comp.items.values():
@@ -618,6 +859,7 @@ class TacticalFSMPlanner:
                                     reason="Trang bị hiện tại không khớp BIS đội hình",
                                 )
                             )
+                            emitted_reforger = True
                             break
 
             # D7) Craft BIS Pairs & Equip Completed Items (C2 physical slots + H5 loose-component collision guard)
@@ -637,6 +879,8 @@ class TacticalFSMPlanner:
                         target_set,
                         allowed_loose={c1, c2},
                         forbid_unrelated_loose=True,
+                        allow_fallback=(adv.get("tag") in ("GIỮ ĐỒ", "TẠM GIỮ", "LẮP ĐỒ") or stage_num >= 4),
+                        item_key=adv.get("item_key", ""),
                     )
                     if target_rc is None:
                         continue
@@ -704,7 +948,13 @@ class TacticalFSMPlanner:
                             )
                             break
                 else:
-                    target_rc = self._find_best_unit_for_item(board, adv.get("champ_key", ""), target_set)
+                    target_rc = self._find_best_unit_for_item(
+                        board,
+                        adv.get("champ_key", ""),
+                        target_set,
+                        allow_fallback=(adv.get("tag") in ("GIỮ ĐỒ", "TẠM GIỮ", "LẮP ĐỒ") or stage_num >= 4),
+                        item_key=adv.get("item_key", ""),
+                    )
                     if target_rc is None:
                         continue
                     s_idx = next(
@@ -799,16 +1049,56 @@ class TacticalFSMPlanner:
                         break
 
         # ===================================================================
-        # E) BENCH OVERFLOW / CLEAR MIND SELL (C9/M2: bench_full_hint + 2★ carry protection)
+        # E) BENCH ITEM-HOLDER TRANSFER / OVERFLOW / CLEAR MIND / INTEREST-BRACKET SELL [C5 / Track 4B]
         # ===================================================================
+        emitted_sell_bench = False
+        has_remover = any(normalize_item_key(it.get("key", "")) == "magneticremover" for it in item_bench)
+        carry_needs_items = any(
+            normalize_champ_key(u.get("key", "")) in target_set and len(u.get("items") or []) < 3
+            for u in board.values()
+        )
+        if not has_remover and carry_needs_items and bench:
+            for b_str, u in bench.items():
+                uk = normalize_champ_key(u.get("key", ""))
+                u_star = int(u.get("star", 1))
+                u_items = u.get("items") or []
+                if (
+                    u_star == 1
+                    and uk
+                    and uk != "unknown"
+                    and uk not in target_set
+                    and len(u_items) >= 1
+                    and len(item_bench) + len(u_items) <= 10
+                ):
+                    b_idx = int(b_str)
+                    raw_actions.append(
+                        AgentAction(
+                            action_type=ActionType.SELL_BENCH,
+                            params={
+                                "bench_idx": b_idx,
+                                "champ_key": uk,
+                                "cost": self._champ_cost(uk),
+                                "star": 1,
+                                "allow_item_holder": True,
+                            },
+                            priority=78,
+                            label=f"Bán {self._champ_name(uk)} thu hồi {len(u_items)} đồ (Bench #{b_idx + 1})",
+                            reason="Không có Nam Châm — bán tướng giữ đồ 1★ trên Bench để chuyển đồ cho Carry!",
+                        )
+                    )
+                    emitted_sell_bench = True
+                    break
+
         need_sell_bench = (
             directives.bench_mode == "clear"
             or len(bench) >= 8
             or bench_full_hint
             or bool(llm_sell_set)
         )
-        if need_sell_bench and bench:
-            sell_cands: List[Tuple[Tuple[int, int, int], int, Dict[str, Any]]] = []
+        # C5: Never let bench_full_hint override is_target protection when len(bench) < 8!
+        can_override_target_protection = (len(bench) >= 9) or (bench_full_hint and len(bench) >= 8)
+        if not emitted_sell_bench and need_sell_bench and bench:
+            sell_cands: List[Tuple[Tuple[int, int, int, int], int, Dict[str, Any]]] = []
             for b_str, u in bench.items():
                 uk = u.get("key", "")
                 star = int(u.get("star", 1))
@@ -819,9 +1109,10 @@ class TacticalFSMPlanner:
                 if is_target and star >= 2:
                     continue
                 is_llm_sell = 0 if uk in llm_sell_set else 1
-                if directives.bench_mode != "clear" and is_target and is_llm_sell == 1 and len(bench) < 9 and not bench_full_hint:
+                if directives.bench_mode != "clear" and is_target and is_llm_sell == 1 and not can_override_target_protection:
                     continue
-                sell_cands.append(((is_llm_sell, is_target, star), int(b_str), u))
+                c1_u, _ = self._copy_count(state_dict, uk)
+                sell_cands.append(((is_llm_sell, is_target, 1 if c1_u >= 2 else 0, star), int(b_str), u))
             if sell_cands:
                 sell_cands.sort(key=lambda x: x[0])
                 _, b_idx, su = sell_cands[0]
@@ -834,52 +1125,128 @@ class TacticalFSMPlanner:
                 raw_actions.append(
                     AgentAction(
                         action_type=ActionType.SELL_BENCH,
-                        params={"bench_idx": b_idx, "champ_key": su_key, "cost": self._champ_cost(su_key)},
+                        params={
+                            "bench_idx": b_idx,
+                            "champ_key": su_key,
+                            "cost": self._champ_cost(su_key),
+                            "star": int(su.get("star", 1)),
+                        },
                         priority=66 if directives.bench_mode == "clear" else 64,
                         label=f"Bán {self._champ_name(su_key)} (Bench #{b_idx + 1})",
                         reason=reason,
                     )
                 )
+                emitted_sell_bench = True
 
-        # ===================================================================
-        # F) ECONOMY: BUY XP ('F') & ROLL SHOP ('D')
-        # ===================================================================
-        do_xp, xp_reason = LevelingPlanner.should_buy_xp(stage, level, gold, hp, play_style, directives)
-        if not do_xp and (llm_action == "level" or llm_economy == "buy_xp") and gold >= 4 and level < 10:
-            do_xp, xp_reason = True, "AI đề xuất lên cấp"
-        if do_xp:
-            raw_actions.append(
-                AgentAction(
-                    action_type=ActionType.BUY_XP,
-                    params={"level": level, "gold": gold},
-                    priority=54,
-                    label=f"Mua XP [F] → Lv{level + 1}",
-                    reason=xp_reason,
-                )
-            )
-
-        is_bench_full = (len(bench) >= 9) or bench_full_hint
-        do_roll, roll_reason = RollPlanner.should_roll(
-            stage, level, gold, hp, play_style, has_unbought_target, directives, bench_full=is_bench_full
-        )
+        # Track 4B: Pre-Combat Interest-Bracket Junk Selling
+        cap = directives.interest_cap
+        interest_gap = (10 - (gold % 10)) % 10
         if (
-            not do_roll
-            and not has_unbought_target
-            and (not is_bench_full or hp <= 25)
-            and (llm_action == "roll" or llm_economy == "roll")
-            and gold >= 2
+            not emitted_sell_bench
+            and active_phase == "planning"
+            and gold_known
+            and cap > 0
+            and gold < cap
+            and len(board) >= max_board
+            and 1 <= interest_gap <= 4
+            and bench
         ):
-            do_roll, roll_reason = True, "AI đề xuất roll tìm bài"
-        if do_roll:
-            raw_actions.append(
-                AgentAction(
-                    action_type=ActionType.ROLL_SHOP,
-                    params={"gold": gold},
-                    priority=48,
-                    label=f"Đổi Shop [D] ({gold}g)",
-                    reason=roll_reason,
+            disposable: List[Tuple[int, int, str]] = []
+            for b_str, u in bench.items():
+                uk = normalize_champ_key(u.get("key", ""))
+                star = int(u.get("star", 1))
+                if (
+                    star != 1
+                    or (u.get("items") or [])
+                    or not uk
+                    or uk == "unknown"
+                    or uk in target_set
+                    or uk in llm_in_set
+                    or (stage_num <= 3 and uk in early_interest_set)
+                ):
+                    continue
+                c1, c2 = self._copy_count(state_dict, uk)
+                if c1 > 1 or c2 > 0:
+                    continue  # Protect pairs / copies of 2★ units
+                disposable.append((self._champ_cost(uk), int(b_str), uk))
+            if disposable and sum(c for c, _, _ in disposable) >= interest_gap:
+                # Prefer exact-gap unit or cheapest disposable unit to cross the 10g bracket cleanly
+                disposable.sort(key=lambda item: (0 if item[0] == interest_gap else 1, item[0]))
+                u_cost, b_idx, su_key = disposable[0]
+                next_bracket = (gold // 10 + 1) * 10
+                raw_actions.append(
+                    AgentAction(
+                        action_type=ActionType.SELL_BENCH,
+                        params={"bench_idx": b_idx, "champ_key": su_key, "cost": u_cost, "star": 1},
+                        priority=65,
+                        label=f"Bán {self._champ_name(su_key)} lấy mốc lãi {next_bracket}g",
+                        reason=f"Thiếu {interest_gap}g để lên mốc lợi tức {next_bracket}g",
+                    )
                 )
+
+        # ===================================================================
+        # F) ECONOMY: BUY XP ('F') & ROLL SHOP ('D') [Track 4C & H3 gold_known Gate]
+        # ===================================================================
+        board_stabilized = is_board_stabilized(
+            state_dict, target_comp, self.db, overall_win_chance=overall_win_chance
+        )
+        if gold_known:
+            if not (max_xp == 0 and level >= 10):
+                do_xp, xp_reason = LevelingPlanner.should_buy_xp(
+                    stage,
+                    level,
+                    gold,
+                    hp,
+                    play_style,
+                    directives,
+                    cur_xp=cur_xp,
+                    max_xp=max_xp,
+                    board_stabilized=board_stabilized,
+                )
+                if not do_xp and (llm_action == "level" or llm_economy == "buy_xp") and gold >= 4 and level < 10:
+                    do_xp, xp_reason = True, "AI đề xuất lên cấp"
+                if do_xp:
+                    raw_actions.append(
+                        AgentAction(
+                            action_type=ActionType.BUY_XP,
+                            params={"level": level, "gold": gold},
+                            priority=54,
+                            label=f"Mua XP [F] → Lv{level + 1}",
+                            reason=xp_reason,
+                        )
+                    )
+
+            is_bench_full = (len(bench) >= 9) or (bench_full_hint and len(bench) >= 7)
+            do_roll, roll_reason = RollPlanner.should_roll(
+                stage,
+                level,
+                gold,
+                hp,
+                play_style,
+                has_unbought_target,
+                directives,
+                bench_full=is_bench_full,
+                board_stabilized=board_stabilized,
             )
+            if (
+                not do_roll
+                and not has_unbought_target
+                and not (board_stabilized and level < 9 and hp > 32)
+                and (not is_bench_full or hp <= 25)
+                and (llm_action == "roll" or llm_economy == "roll")
+                and gold >= 2
+            ):
+                do_roll, roll_reason = True, "AI đề xuất roll tìm bài"
+            if do_roll:
+                raw_actions.append(
+                    AgentAction(
+                        action_type=ActionType.ROLL_SHOP,
+                        params={"gold": gold},
+                        priority=48,
+                        label=f"Đổi Shop [D] ({gold}g)",
+                        reason=roll_reason,
+                    )
+                )
 
         # ===================================================================
         # G) COMBAT SCOUTING (C1: Only if not camera_away and >= 4s since last scout)

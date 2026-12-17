@@ -228,7 +228,10 @@ class SetOfMarksGrounder:
             action.src_xy = pt(f"item:{int(p.get('slot_idx', 0))}")
             action.dst_xy = pt("arena_center")
         elif at == ActionType.PICK_ARMORY:
-            action.dst_xy = pt(f"armory:{int(p.get('index', 0))}")
+            if p.get("xy"):
+                action.dst_xy = (int(p["xy"][0]), int(p["xy"][1]))
+            else:
+                action.dst_xy = pt(f"armory:{int(p.get('index', 0))}")
         elif at == ActionType.PICK_AUGMENT:
             action.dst_xy = pt(f"aug:{int(p.get('index', 0))}")
         elif at == ActionType.REROLL_AUGMENT:

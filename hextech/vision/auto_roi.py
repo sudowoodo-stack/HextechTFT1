@@ -29,6 +29,24 @@ EXCLUDED_PROCESS_NAMES = {
 TFT_TITLE_HINTS = ("teamfight tactics", "đấu trường chân lý", "league of legends (tm) client", "tft")
 
 
+DWMWA_CLOAKED = 14
+
+
+def _is_window_cloaked(hwnd: int) -> bool:
+    """Return True if HWND is DWM-cloaked (e.g. hidden on another Windows Virtual Desktop via Win+Tab)."""
+    try:
+        cloaked = ctypes.c_int(0)
+        hr = ctypes.windll.dwmapi.DwmGetWindowAttribute(
+            ctypes.c_void_p(int(hwnd)),
+            ctypes.c_uint(DWMWA_CLOAKED),
+            ctypes.byref(cloaked),
+            ctypes.sizeof(cloaked),
+        )
+        return bool(cloaked.value) if hr == 0 else False
+    except Exception:
+        return False
+
+
 def _get_primary_screen_size() -> Tuple[int, int]:
     try:
         user32 = ctypes.windll.user32
@@ -69,6 +87,7 @@ class TFTAutoROI:
                     win32gui.IsWindow(hwnd)
                     and win32gui.IsWindowVisible(hwnd)
                     and not win32gui.IsIconic(hwnd)
+                    and not _is_window_cloaked(hwnd)
                 ):
                     _, pid = win32process.GetWindowThreadProcessId(hwnd)
                     if not self._cached_pid or pid == self._cached_pid:
@@ -101,7 +120,7 @@ class TFTAutoROI:
             candidates: List[Tuple[int, int, int, Dict[str, Any]]] = []
 
             def _enum_cb(hwnd: int, _extra: Any) -> bool:
-                if not win32gui.IsWindowVisible(hwnd) or win32gui.IsIconic(hwnd):
+                if not win32gui.IsWindowVisible(hwnd) or win32gui.IsIconic(hwnd) or _is_window_cloaked(hwnd):
                     return True
                 try:
                     _, pid = win32process.GetWindowThreadProcessId(hwnd)
@@ -184,7 +203,7 @@ class TFTAutoROI:
         """Return True if the foreground window is TFT/LoL (strictly by cached HWND or game process)."""
         try:
             fg = win32gui.GetForegroundWindow()
-            if not fg:
+            if not fg or _is_window_cloaked(fg):
                 return False
             if self.last_window.get("found") and fg == self.last_window.get("hwnd"):
                 return True
@@ -193,6 +212,22 @@ class TFTAutoROI:
             return pname in TFT_PROCESS_NAMES
         except Exception:
             return False
+
+    def is_app_foreground(self, app_pid: Optional[int] = None) -> bool:
+        """Return True if the foreground window belongs to our own HextechTFT process (or app_pid)."""
+        try:
+            fg = win32gui.GetForegroundWindow()
+            if not fg:
+                return False
+            _, pid = win32process.GetWindowThreadProcessId(fg)
+            target_pid = os.getpid() if app_pid is None else int(app_pid)
+            return int(pid) == target_pid
+        except Exception:
+            return False
+
+    def is_tft_or_app_foreground(self, app_pid: Optional[int] = None) -> bool:
+        """Return True ONLY when foreground HWND is TFT or our HextechTFT app (scoping global hotkeys)."""
+        return self.is_tft_foreground() or self.is_app_foreground(app_pid=app_pid)
 
     def compute_rois(self, left: int, top: int, width: int, height: int) -> Dict[str, Any]:
         """Compute all UE 5.7 TFT Standalone HUD & Hor+ 3D Arena ROIs (verified on 1920x1200 & 1440x900)."""

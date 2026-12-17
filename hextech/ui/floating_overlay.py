@@ -27,6 +27,7 @@ class FloatingLiquidOverlay(QWidget):
     """Frameless Apple Liquid Glass floating overlay tucked at top edge of screen."""
 
     comp_selected_signal = Signal(object)  # MetaComp
+    dnd_toggled_signal = Signal(bool)
 
     def __init__(
         self,
@@ -47,6 +48,10 @@ class FloatingLiquidOverlay(QWidget):
 
         self.pinned: bool = cfg.overlay_pinned
         self.expanded: bool = self.pinned
+        self.dnd_mode: bool = bool(cfg.dnd_mode)
+        self._suppressed_by_dnd: bool = False
+        self._last_strip_sig: Optional[Tuple] = None
+        self._icon_cache: Dict[str, QPixmap] = {}
         self.all_teams: List[MetaComp] = []
         self.target_champs: List[str] = []
         self.active_comp: Optional[MetaComp] = None
@@ -65,33 +70,92 @@ class FloatingLiquidOverlay(QWidget):
             | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.resize(cfg.overlay_w, cfg.overlay_h)
 
-        # Position centered horizontally at top of primary screen
-        scr = QGuiApplication.primaryScreen().geometry()
-        x = cfg.overlay_x if cfg.overlay_x >= 0 else (scr.x() + (scr.width() - self.width()) // 2)
-        self._target_y = float(scr.y()) if self.pinned else float(scr.y() - self.height() + 14)
+        # Position at saved X clamped into current virtual desktop (or centered on primary if unset / monitor unplugged)
+        primary = QGuiApplication.primaryScreen()
+        scr = primary.geometry() if primary is not None else QRect(0, 0, 1920, 1080)
+        vg = primary.virtualGeometry() if primary is not None else scr
+        default_x = scr.x() + max(0, (scr.width() - self.width()) // 2)
+        if cfg.overlay_x == -1:
+            x = default_x
+        else:
+            vg_min_x = vg.x()
+            vg_max_x = vg.x() + max(0, vg.width() - self.width())
+            if cfg.overlay_x + self.width() <= vg.x() or cfg.overlay_x >= vg.x() + vg.width():
+                x = default_x
+            else:
+                x = max(vg_min_x, min(vg_max_x, cfg.overlay_x))
+        target_scr = QGuiApplication.screenAt(QPoint(x + self.width() // 2, scr.y() + 20)) or primary
+        t_geo = target_scr.geometry() if target_scr is not None else scr
+        if target_scr is None or not vg.contains(QPoint(x + self.width() // 2, t_geo.y() + 20)):
+            x = max(scr.x(), min(scr.x() + max(0, scr.width() - self.width()), default_x))
+            t_geo = scr
+        self._target_y = float(t_geo.y()) if self.pinned else float(t_geo.y() - self.height() + 14)
         self._current_y = self._target_y
         self.move(x, int(self._current_y))
 
         self._build_ui()
 
-        # 40Hz hover detector + 60fps Y-slide animator
+        # 40Hz hover detector + 60fps Y-slide animator (started lazily in showEvent for 0% CPU when hidden)
         self._hover_timer = QTimer(self)
         self._hover_timer.setInterval(25)
         self._hover_timer.timeout.connect(self._poll_cursor_hover)
-        self._hover_timer.start()
 
         self._anim_timer = QTimer(self)
         self._anim_timer.setInterval(16)
         self._anim_timer.timeout.connect(self._step_slide_animation)
-        self._anim_timer.start()
 
         self.runner.s_tier_signal.connect(self._on_s_tier_suggestions)
 
     def showEvent(self, ev) -> None:
         super().showEvent(ev)
         apply_win32_acrylic_blur(int(self.winId()))
+        if not self._hover_timer.isActive():
+            self._hover_timer.start()
+        if not self._anim_timer.isActive():
+            self._anim_timer.start()
+        self.refresh_target_strip()
+
+    def hideEvent(self, ev) -> None:
+        if self._hover_timer.isActive():
+            self._hover_timer.stop()
+        if self._anim_timer.isActive():
+            self._anim_timer.stop()
+        super().hideEvent(ev)
+
+    def set_foreground_state(self, is_tft_fg: bool, is_app_fg: bool, dnd_mode: bool) -> None:
+        """Suppress overlay completely (0% CPU, zero slide-down) when user works outside TFT/App in DND mode."""
+        self.dnd_mode = bool(dnd_mode)
+        self.set_dnd_visual(self.dnd_mode)
+        if self.dnd_mode and not (is_tft_fg or is_app_fg):
+            self._suppressed_by_dnd = True
+            if self._hover_timer.isActive():
+                self._hover_timer.stop()
+            if self._anim_timer.isActive():
+                self._anim_timer.stop()
+            if self.isVisible():
+                self.hide()
+            return
+
+        if self.cfg.show_overlay_on_start:
+            self._suppressed_by_dnd = False
+            if not self.isVisible():
+                self.show()
+            if self.isVisible():
+                if not self._hover_timer.isActive():
+                    self._hover_timer.start()
+                if not self._anim_timer.isActive():
+                    self._anim_timer.start()
+        else:
+            self._suppressed_by_dnd = False
+            if self.isVisible():
+                self.hide()
+            if self._hover_timer.isActive():
+                self._hover_timer.stop()
+            if self._anim_timer.isActive():
+                self._anim_timer.stop()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -164,6 +228,12 @@ class FloatingLiquidOverlay(QWidget):
         r1.addWidget(self.btn_flex)
 
         r1.addStretch()
+
+        self.btn_dnd = self._pill_btn("🌙 DND", "#A5B4FC" if self.dnd_mode else "#94A3B8")
+        self.btn_dnd.setToolTip("Không Làm Phiền (DND): Tự ẩn Overlay/HUD, tắt âm & chặn phím tắt khi làm việc ngoài TFT")
+        self.btn_dnd.clicked.connect(self._on_dnd_btn_clicked)
+        self.set_dnd_visual(self.dnd_mode)
+        r1.addWidget(self.btn_dnd)
 
         btn_qs = self._pill_btn("⚙", "#CBD5E1")
         btn_qs.setToolTip("Cài đặt nhanh")
@@ -427,18 +497,34 @@ class FloatingLiquidOverlay(QWidget):
             b.clicked.connect(lambda _c, cp=comp: self.comp_selected_signal.emit(cp))
             self.s_tier_wrap.addWidget(b)
 
-    def refresh_target_strip(self) -> None:
+    def refresh_target_strip(self, force: bool = False) -> None:
+        if not self.isVisible():
+            return
+
+        entries: List[Tuple[str, dict, bool]] = []
+        sig_items: List[Tuple[str, bool, int, int]] = []
+        for ck in self.target_champs[:12]:
+            pinfo = self.runner.live_pool.get_pool_info(ck)
+            owned = pinfo["own_copies"] > 0 or ck in self.manual_owned
+            sig_items.append((ck, owned, int(pinfo["own_copies"]), int(pinfo["remaining"])))
+            entries.append((ck, pinfo, owned))
+
+        sig = tuple(sig_items)
+        if not force and sig == self._last_strip_sig:
+            return
+        self._last_strip_sig = sig
+        if force:
+            self._icon_cache.clear()
+
         while self.strip_lay.count():
             it = self.strip_lay.takeAt(0)
             if it.widget():
                 it.widget().deleteLater()
 
-        for ck in self.target_champs[:12]:
+        for ck, pinfo, owned in entries:
             ch = self.db.champions.get(ck)
             cost = ch.cost if ch else 1
             cc = COST_COLORS.get(cost, "#94A3B8")
-            pinfo = self.runner.live_pool.get_pool_info(ck)
-            owned = pinfo["own_copies"] > 0 or ck in self.manual_owned
 
             box = QFrame()
             box.setObjectName("mini_champ_box")
@@ -456,9 +542,16 @@ class FloatingLiquidOverlay(QWidget):
             av.setFixedSize(44, 44)
             av.setAlignment(Qt.AlignmentFlag.AlignCenter)
             av.setStyleSheet("border: none; background: transparent;")
-            ip = self.db.get_champ_icon_path(ck)
-            if ip and ip.exists():
-                av.setPixmap(QPixmap(str(ip)).scaled(42, 42, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation))
+            px = self._icon_cache.get(ck)
+            if px is None:
+                ip = self.db.get_champ_icon_path(ck)
+                if ip and ip.exists():
+                    loaded = QPixmap(str(ip))
+                    if not loaded.isNull():
+                        px = loaded.scaled(42, 42, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
+                        self._icon_cache[ck] = px
+            if px is not None:
+                av.setPixmap(px)
             else:
                 av.setText((ch.name[:2] if ch else ck[:2]).upper())
                 av.setStyleSheet(f"color: {cc}; font-weight: 900; font-size: 12px; border: none; background: transparent;")
@@ -490,6 +583,38 @@ class FloatingLiquidOverlay(QWidget):
         else:
             self.manual_owned.add(ck)
         self.refresh_target_strip()
+
+    def _on_dnd_btn_clicked(self) -> None:
+        if hasattr(self.runner, "toggle_dnd_mode"):
+            self.runner.toggle_dnd_mode()
+            new_val = bool(getattr(self.runner, "dnd_mode", self.cfg.dnd_mode))
+        else:
+            new_val = not self.dnd_mode
+            self.cfg.dnd_mode = new_val
+            self.cfg.save()
+        self.set_dnd_visual(new_val)
+        self.dnd_toggled_signal.emit(new_val)
+
+    def set_dnd_visual(self, enabled: bool) -> None:
+        self.dnd_mode = bool(enabled)
+        if not hasattr(self, "btn_dnd"):
+            return
+        if self.dnd_mode:
+            self.btn_dnd.setText("🌙 DND")
+            self.btn_dnd.setStyleSheet(
+                "QPushButton { background: rgba(99,102,241,0.28); color: #C7D2FE;"
+                " border: 1px solid rgba(129,140,248,0.68); border-radius: 10px;"
+                " font-weight: 800; font-size: 10px; padding: 1px 7px; }"
+                "QPushButton:hover { background: rgba(99,102,241,0.42); color: #FFFFFF; }"
+            )
+        else:
+            self.btn_dnd.setText("☀️ DND")
+            self.btn_dnd.setStyleSheet(
+                "QPushButton { background: rgba(255,255,255,0.08); color: #94A3B8;"
+                " border: 1px solid rgba(255,255,255,0.16); border-radius: 10px;"
+                " font-weight: 700; font-size: 10px; padding: 1px 7px; }"
+                "QPushButton:hover { background: rgba(56,189,248,0.28); color: #FFFFFF; border-color: rgba(56,189,248,0.72); }"
+            )
 
     def _on_agent_btn_clicked(self) -> None:
         if self.runner.safe_mode:
@@ -524,6 +649,8 @@ class FloatingLiquidOverlay(QWidget):
         self.gold_lbl.setText(f"Vàng: {g if g is not None else '--'}")
         if "safe_mode" in st:
             self.set_safe_mode_visual(bool(st["safe_mode"]))
+        if "dnd_mode" in st:
+            self.set_dnd_visual(bool(st["dnd_mode"]))
         self.btn_auto.setText(f"{'BẬT' if st.get('auto') else 'TẮT'} ({self.cfg.hotkey_auto.upper()})")
         self.btn_xa.setText(f"{'DỪNG XẢ' if st.get('xa') else 'XẢ'} ({self.cfg.hotkey_xa.upper()})")
         self.btn_roll.setText(f"{'ROLL: BẬT' if st.get('roll') else 'ROLL'} ({self.cfg.hotkey_roll.upper()})")
@@ -536,6 +663,8 @@ class FloatingLiquidOverlay(QWidget):
             self.btn_agent.setText("🤖 AGENT: BẬT" if st.get("agent_auto") else "🤖 AGENT")
 
     def update_pool_summary(self, summary: dict) -> None:
+        if not self.isVisible():
+            return
         odds = summary.get("roll_odds") or {}
         hit_pct = odds.get("hit_any_pct", 0.0)
         zeros = odds.get("zero_odds_champs") or []

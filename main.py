@@ -48,7 +48,9 @@ def main() -> int:
     win.attach_overlays(floating_overlay, hud_manager)
 
     win.show()
-    if cfg.show_overlay_on_start:
+    if cfg.dnd_mode:
+        floating_overlay.set_foreground_state(False, True, True)
+    elif cfg.show_overlay_on_start:
         floating_overlay.show()
 
     runner.start()

@@ -147,6 +147,7 @@ class TacticalBoardDialog(QDialog):
         on_mirror: Callable[[], None],
         initial_nudge: Tuple[int, int] = (0, 0),
         parent: Optional[QWidget] = None,
+        stay_on_top: bool = False,
     ) -> None:
         super().__init__(parent)
         self.on_scan = on_scan
@@ -154,7 +155,8 @@ class TacticalBoardDialog(QDialog):
         self.nudge_x, self.nudge_y = initial_nudge
 
         self.setWindowTitle("⬡ SA BÀN TỰ ĐỘNG (4×7)")
-        self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
+        if stay_on_top:
+            self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
         self.resize(540, 395)
 
         lay = QVBoxLayout(self)

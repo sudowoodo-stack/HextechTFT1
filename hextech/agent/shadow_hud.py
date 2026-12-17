@@ -59,8 +59,6 @@ class ShadowAgentHUD(_ClickThroughLayer):
         if not force_show and (not self._win.get("found") or not foreground):
             self.hide()
             return
-        dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
-        self._dpr = dpr
         wl = int(self._win.get("left") or 0)
         wt = int(self._win.get("top") or 0)
         pw = max(640, int(self._win.get("width") or 1440))
@@ -69,7 +67,7 @@ class ShadowAgentHUD(_ClickThroughLayer):
             self._dpr = 1.0
             self.setGeometry(wl, wt, pw, ph)
         else:
-            self.setGeometry(int(round(wl / dpr)), int(round(wt / dpr)), int(round(pw / dpr)), int(round(ph / dpr)))
+            self._dpr = self.set_physical_geometry(wl, wt, pw, ph)
         if not self.isVisible():
             self.show()
         self.update()

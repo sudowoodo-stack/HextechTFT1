@@ -24,6 +24,8 @@ from hextech.agent import (
 )
 from hextech.config import BotConfig, ensure_dirs
 from hextech.data.game_constants import (
+    CRAFT_RECIPES,
+    ITEM_TO_RECIPE,
     calc_roll_odds,
     normalize_champ_key,
     normalize_item_key,
@@ -42,13 +44,15 @@ from hextech.engine.planners import (
     LevelingPlanner,
     RollPlanner,
     Scout7Analyzer,
+    breaks_interest,
     build_counter_positioning,
+    is_board_stabilized,
     plan_carousel_orbit,
 )
 from hextech.vision.auto_roi import TFTAutoROI
 from hextech.vision.live_pool import LobbyPlayer, TFTLivePoolTracker
 from hextech.vision.ocr import TFTOcrEngine
-from hextech.vision.scanners import ShopTemplateScanner
+from hextech.vision.scanners import BoardVisionScanner, ItemBenchScanner, ShopTemplateScanner
 
 
 def test_normalizers_and_math() -> None:
@@ -640,6 +644,135 @@ def test_computer_use_agent_26_ops(db: MetaTFTDatabase) -> None:
     print(f"[PASS] Computer-Use 26-Op Agent + Full-Match Stress Replay ({len(mock_ctrl.calls)} verified ops, 0 deadlocks)")
 
 
+def test_round1_round2_regressions(db: MetaTFTDatabase) -> None:
+    """Verify all Round 1 & Round 2 P0/P1/P2 fixes: CRAFT_RECIPES, DND cold-start & F3 guard, Armory, Carousel, OCR spikes, BUY_XP diff."""
+    import time as _time
+    from hextech.engine.bot_runner import BotRunner
+
+    # 1) All 39 CRAFT_RECIPES keys strictly sorted & reachable
+    assert len(CRAFT_RECIPES) == 39, f"Expected 39 recipes, got {len(CRAFT_RECIPES)}"
+    assert all(k == tuple(sorted(k)) for k in CRAFT_RECIPES), "Unsorted tuple key found in CRAFT_RECIPES!"
+    assert CRAFT_RECIPES[tuple(sorted(("recurvebow", "needlesslylargerod")))][0] == "guinsoosrageblade"
+    assert CRAFT_RECIPES[tuple(sorted(("recurvebow", "giantsbelt")))][0] == "nashorstooth"
+    assert CRAFT_RECIPES[tuple(sorted(("tearofthegoddess", "chainvest")))][0] == "protectorsvow"
+    assert all(k == tuple(sorted(k)) for k in ITEM_TO_RECIPE.values())
+
+    # 2) Cold-start arming safety + DND F3 global-stop isolation
+    cfg_cold = BotConfig(safe_copilot_mode=False, dnd_mode=True, agent_autoplay_enabled=True)
+    runner = BotRunner(cfg_cold, db)
+    assert runner.auto_running is False and runner.agent_autoplay_enabled is False and runner.agent_executor.shadow_only is True
+    assert runner.dnd_mode is True and runner.controller.dnd_mode is True
+
+    # Simulate Alt-Tab outside TFT with auto_running=True, xa_running=False -> guarded F3 MUST NOT enable Xả Vàng!
+    runner.roi.is_tft_or_app_foreground = lambda app_pid=None: False  # type: ignore[method-assign]
+    runner.auto_running = True
+    runner.xa_running = False
+    guarded_xa = runner._guarded_hotkey(runner.toggle_xa, global_stop_when=lambda: runner.xa_running)
+    guarded_xa()
+    _time.sleep(0.06)
+    assert runner.xa_running is False, "DND leak: F3 outside TFT must NEVER turn Xả Vàng ON!"
+    # When xa_running=True, emergency global stop MUST still turn it OFF!
+    runner.xa_running = True
+    guarded_xa()
+    _time.sleep(0.08)
+    assert runner.xa_running is False, "Emergency global F3 stop should turn active Xả Vàng OFF!"
+
+    # 3) _emit_armory_tags signature & HUD signal payload (no TypeError on item_bench dicts!)
+    emitted_armory: list = []
+    runner.armory_hud_signal.connect(lambda tags: emitted_armory.append(tags))
+    runner.state.update_hud(item_bench=[{"slot": 0, "key": "bfsword", "is_component": True}])
+    sample_comp = db.comps[0]
+    runner._emit_armory_tags(
+        [
+            {"slot_idx": 0, "index": 0, "key": "sparringgloves", "name": "Găng", "rect": [400, 480, 160, 200], "click_pt": (480, 580)},
+            {"slot_idx": 1, "index": 1, "key": "chainvest", "name": "Giáp", "rect": [600, 480, 160, 200], "click_pt": (680, 580)},
+        ],
+        sample_comp,
+    )
+    assert len(emitted_armory) == 1 and len(emitted_armory[0]) == 2
+
+    # 4) _scan_carousel_context Stage 2 (components), Stage 5 (completed items), and barrier probe without infinite deadlock
+    win = runner.roi.compute_rois(0, 0, 1920, 1200)
+    win.update({"found": True, "left": 0, "top": 0, "width": 1920, "height": 1200})
+    fake_frame = np.zeros((1200, 1920, 3), dtype=np.uint8)
+    cx, cy = win["cx"], win["top"] + int(505 * win["scale"])
+    # Stage 2 components
+    runner.state.update_hud(stage="2-4")
+    runner.item_scanner.scan_carousel_ring = lambda bgr, w, stage_num=2: {  # type: ignore[method-assign]
+        "center_xy": (cx, cy),
+        "tactician_xy": (cx + 420, cy),  # outside ring r_norm > 1.35
+        "items": [
+            {"key": "bfsword" if stage_num <= 4 else "infinityedge", "xy": (cx + 150, cy - 80), "score": 0.91},
+            {"key": "chainvest" if stage_num <= 4 else "warmogsarmor", "xy": (cx - 150, cy + 80), "score": 0.88},
+        ],
+    }
+    ctx2 = runner._scan_carousel_context(fake_frame, win, sample_comp)
+    assert ctx2 is not None and ctx2["target_name"] in ("bfsword", "chainvest")
+    # Simulate click sent while barrier still up -> next tick enters backoff & resets _carousel_prev_tac so probe after cooldown works!
+    runner._carousel_clicked_since_tac = True
+    ctx_backoff = runner._scan_carousel_context(fake_frame, win, sample_comp)
+    assert ctx_backoff is None and runner._carousel_prev_tac is None and runner._carousel_clicked_since_tac is False
+    runner._carousel_barrier_until = 0.0
+    ctx_probe = runner._scan_carousel_context(fake_frame, win, sample_comp)
+    assert ctx_probe is not None, "Carousel barrier backoff deadlocked instead of probing again!"
+    # Stage 5 completed items
+    runner.state.update_hud(stage="5-4")
+    ctx5 = runner._scan_carousel_context(fake_frame, win, sample_comp)
+    assert ctx5 is not None and ctx5["target_name"] in ("infinityedge", "warmogsarmor")
+
+    # 5) BoardVisionScanner.count_items_under_bar 4-arg signature + UE 5.7 dark sell banner
+    cnt_items = BoardVisionScanner.count_items_under_bar(np.zeros((160, 160, 3), dtype=np.uint8), 80, 40, 1.0)
+    assert isinstance(cnt_items, int) and cnt_items >= 0
+    dark_banner = np.full((150, 960, 3), (24, 22, 16), dtype=np.uint8)
+    dark_banner[66:84, 420:540] = (230, 230, 230)
+    assert ShopTemplateScanner.is_sell_banner(dark_banner) is True
+
+    # 6) TFTGameStateTracker stage_tuple, 2-frame passive OCR spike guard, clear_unit_items + return_items_to_bench
+    st_g = TFTGameStateTracker()
+    st_g.update_hud(stage="2-1", level=4, cur_xp=0, max_xp=10, gold=20)
+    assert st_g.stage_tuple() == (2, 1)
+    st_g.update_hud(stage="2-7", level=9, capture_ts=500.0)
+    assert st_g.stage == "2-1" and st_g.level == 4, "Single-frame passive OCR spike must be rejected!"
+    st_g.update_hud(stage="2-7", level=9, capture_ts=501.0)
+    assert st_g.stage == "2-7" and st_g.level == 9, "Two consecutive identical readings should latch!"
+    st_g.set_board_unit(0, 3, "garen", star=1, items=["infinityedge", "bfsword"])
+    removed_it = st_g.clear_unit_items("board", [0, 3])
+    assert removed_it == ["infinityedge", "bfsword"]
+    st_g.return_items_to_bench(removed_it)
+    assert {it["key"] for it in st_g.item_bench} >= {"infinityedge", "bfsword"}
+
+    # 7) ClosedLoopExecutor._roi_digit_changed single-digit sensitivity + USE_REFORGER 10-slot overflow guard
+    box_a = np.full((40, 120, 3), 20, dtype=np.uint8)
+    box_b = box_a.copy()
+    box_b[12:24, 58:62] = 240  # ~48 bright pixels (~1.0% of ROI) simulating 54 -> 50 single-digit update
+    assert ClosedLoopExecutor._roi_digit_changed(box_a, box_b) is True
+    assert ClosedLoopExecutor._roi_digit_changed(box_a, box_a.copy()) is False
+    ref_state = {
+        "gold": 20,
+        "level": 6,
+        "board": {"0,3": {"key": "leona", "star": 2, "items": ["warmogsarmor", "bramblevest"]}},
+        "bench": {},
+        "item_bench": [{"slot": i, "key": "bfsword"} for i in range(9)],
+    }
+    assert ActionInvariantValidator.validate(
+        AgentAction(ActionType.USE_REFORGER, {"zone": "board", "loc": (0, 3)}), "planning", ref_state, 6
+    )[0] is False
+
+    # 8) Economy breaks_interest, is_board_stabilized & DynamicCompSelector.find_auto_pivot
+    assert breaks_interest(31, 2, 50) is True and breaks_interest(32, 2, 50) is False
+    assert breaks_interest(55, 4, 50) is False
+    assert is_board_stabilized({"level": 8, "hp": 72, "board": {"0,0": {"key": sample_comp.champs[0], "star": 2}}, "bench": {}}, sample_comp, db, 60.0) is False
+    fake_lobby = [
+        LobbyPlayer(name="Me", hp=90, level=5, alive=True, is_me=True, units=[]),
+        LobbyPlayer(name="E1", hp=85, level=5, alive=True, is_me=False, units=[{"key": c, "tier": 2, "items": []} for c in sample_comp.champs[:4]]),
+        LobbyPlayer(name="E2", hp=82, level=5, alive=True, is_me=False, units=[{"key": c, "tier": 1, "items": []} for c in sample_comp.champs[:4]]),
+    ]
+    piv = DynamicCompSelector(db).find_auto_pivot(sample_comp, fake_lobby, {"board": {}, "bench": {}, "item_bench": [], "augments": []}, "2-6", pivots_used=0)
+    assert piv is None or piv[0].title != sample_comp.title
+
+    print("[PASS] Round 1 & Round 2 Regression Suite (39 sorted recipes, DND cold-start/F3, Armory, Carousel, OCR spike, BUY_XP diff, Reforger)")
+
+
 def render_ui_snapshots(db: MetaTFTDatabase) -> None:
     """Render MainWindow, FloatingOverlay, MetaCompPickerDialog, and TacticalBoardDialog to PNGs."""
     # Prefetch icons so champion portraits render crisply!
@@ -742,5 +875,6 @@ if __name__ == "__main__":
     database = test_live_metatft_and_planners()
     test_riot_bridge_and_hybrid_shop(database)
     test_computer_use_agent_26_ops(database)
+    test_round1_round2_regressions(database)
     render_ui_snapshots(database)
     print("\nALL TESTS PASSED SUCCESSFULLY!")

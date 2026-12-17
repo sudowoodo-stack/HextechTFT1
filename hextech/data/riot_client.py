@@ -10,6 +10,7 @@ import re
 import sys
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -142,6 +143,8 @@ class RiotClientBridge:
         self.last_phase: Optional[str] = None
         self._last_tp_save_line: str = ""
         self._last_id_log_scan_ts: float = 0.0
+        self._last_readycheck_line: str = ""
+        self._last_readycheck_seen_ts: float = 0.0
         self._session_lock = threading.Lock()
         self._session = requests.Session()
         self._session.verify = False
@@ -246,6 +249,19 @@ class RiotClientBridge:
                 pass
         return None
 
+    @staticmethod
+    def _parse_ue5_log_age_s(line: str) -> Optional[float]:
+        """Parse UE 5.7 UTC log prefix '[YYYY.MM.DD-HH.MM.SS:mmm]' and return age in seconds."""
+        m = re.match(r"^\[(\d{4})\.(\d{2})\.(\d{2})-(\d{2})\.(\d{2})\.(\d{2}):(\d{3})\]", line.strip())
+        if not m:
+            return None
+        try:
+            year, month, day, hour, minute, second, msec = (int(g) for g in m.groups())
+            dt = datetime(year, month, day, hour, minute, second, msec * 1000, tzinfo=timezone.utc)
+            return (datetime.now(timezone.utc) - dt).total_seconds()
+        except Exception:
+            return None
+
     def read_tft_log_phase(self) -> Optional[str]:
         """Parse tail of TFT Standalone TFT.log for live lobby/matchmaking/readycheck/in-progress phase."""
         if not is_tft_standalone_running():
@@ -261,12 +277,21 @@ class RiotClientBridge:
                 tail = f.read().decode("utf-8", errors="ignore")
 
             for line in reversed(tail.splitlines()):
-                if "Exiting LobbyState[ETFTLobbyState::EndOfGameSummary]" in line:
+                if (
+                    "Exiting LobbyState[ETFTLobbyState::EndOfGameSummary]" in line
+                    or "Entering LobbyState[ETFTLobbyState::Frontend]" in line
+                    or "Entering LobbyState[ETFTLobbyState::SoloMode]" in line
+                    or "Exiting LobbyState[ETFTLobbyState::InGame]" in line
+                    or "Exiting LobbyState[ETFTLobbyState::Matchmaking]" in line
+                    or "updated phase from Gameplay to Idle" in line
+                ):
                     return "Lobby"
-                if "Entering LobbyState[ETFTLobbyState::EndOfGameSummary]" in line or "GameState[TERMINATED]" in line:
+                if (
+                    "Entering LobbyState[ETFTLobbyState::EndOfGameSummary]" in line
+                    or "EndOfGameInterstitial" in line
+                    or "GameState[TERMINATED]" in line
+                ):
                     return "WaitingForStats"
-                if "updated phase from Gameplay to Idle" in line:
-                    return "Lobby"
                 if (
                     "updated phase from Idle to Gameplay" in line
                     or "Entering LobbyState[ETFTLobbyState::InGame]" in line
@@ -274,16 +299,56 @@ class RiotClientBridge:
                     or "ETFTPhaseType::" in line
                 ):
                     return "InProgress"
+                if "Accepted match" in line or "Joining game server" in line:
+                    return "Matchmaking"
                 if "Match found, showing AFK Check Modal" in line:
+                    stripped = line.strip()
+                    now_mono = time.monotonic()
+                    if stripped != self._last_readycheck_line:
+                        self._last_readycheck_line = stripped
+                        self._last_readycheck_seen_ts = now_mono
+                    age_s = self._parse_ue5_log_age_s(stripped)
+                    if (age_s is not None and age_s > 15.0) or (
+                        (now_mono - self._last_readycheck_seen_ts) > 15.0
+                    ):
+                        return "Lobby"
                     return "ReadyCheck"
                 if (
                     "Entered matchmaking" in line
                     or "Entering LobbyState[ETFTLobbyState::Matchmaking]" in line
+                    or "Player started matchmaking" in line
                 ):
                     return "Matchmaking"
             return "Lobby"
         except Exception:
             return "Lobby"
+
+    def read_armory_modal_hint(self, max_age_s: float = 25.0) -> Optional[bool]:
+        """Lightweight UE 5.7 TFT.log hint for open/closed Armory choice modal (None if inconclusive)."""
+        log_p = find_tft_log_path()
+        if not log_p:
+            return None
+        try:
+            size = log_p.stat().st_size
+            with log_p.open("rb") as f:
+                f.seek(max(0, size - 32768))
+                tail = f.read().decode("utf-8", errors="ignore")
+            for line in reversed(tail.splitlines()):
+                if "/UI_Armory" in line and "Cleaning audio component" in line:
+                    return False
+                if "Applying input config for leaf-most node [" in line:
+                    if "WB_Armory" in line:
+                        age_s = self._parse_ue5_log_age_s(line)
+                        if age_s is not None and age_s > max_age_s:
+                            return False
+                        return True
+                    # Ignore transient notification/ceremony popups that may fire while Armory is still open
+                    if "Notification" in line or "Ceremon" in line:
+                        continue
+                    return False
+        except Exception:
+            pass
+        return None
 
     def check_teamplanner_saved_event(self) -> bool:
         """Detect new 'Saved TeamPlanner PlayerPreferences' events in TFT.log for auto re-sync."""

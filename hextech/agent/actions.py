@@ -195,12 +195,29 @@ class ActionInvariantValidator:
         elif at == ActionType.USE_REFORGER:
             if "slot_idx" in p and not (0 <= int(p.get("slot_idx", -1)) <= 9):
                 return False, f"Ô kho đồ không hợp lệ: {p.get('slot_idx')}"
+            zone = p.get("zone", "board")
+            loc = p.get("loc")
+            u = (
+                board.get(f"{loc[0]},{loc[1]}")
+                if (zone == "board" and isinstance(loc, (list, tuple)) and len(loc) == 2)
+                else bench.get(str(loc))
+            )
+            n_held = len((u or {}).get("items") or [])
+            if loc is not None and n_held < 1:
+                return False, "Tướng không có trang bị để dùng Búa Rèn!"
+            # Conservative check (len(items) + n_held > 10) handles stacked x2+ Reforgers whose slot is not freed
+            if n_held >= 1 and len(items) + n_held > 10:
+                return False, f"Kho đồ không đủ chỗ trống ({len(items)}/10) để rèn lại {n_held} món!"
         elif at == ActionType.USE_MAGNETIC_REMOVER:
             if "slot_idx" in p and not (0 <= int(p.get("slot_idx", -1)) <= 9):
                 return False, f"Ô kho đồ không hợp lệ: {p.get('slot_idx')}"
             zone = p.get("zone", "board")
             loc = p.get("loc")
-            u = board.get(f"{loc[0]},{loc[1]}") if (zone == "board" and isinstance(loc, (list, tuple))) else bench.get(str(loc))
+            u = (
+                board.get(f"{loc[0]},{loc[1]}")
+                if (zone == "board" and isinstance(loc, (list, tuple)) and len(loc) == 2)
+                else bench.get(str(loc))
+            )
             n_held = len((u or {}).get("items") or [])
             # Conservative check (len(items) + n_held > 10) handles stacked x2+ Removers whose slot is not freed
             if len(items) + n_held > 10:

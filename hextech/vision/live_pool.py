@@ -88,8 +88,22 @@ class TFTLivePoolTracker:
             self.afk_players.clear()
             self.local_augments.clear()
             self.game_length_s = 0
+            self._eog_game_id = ""
+            self._eog_mtime = 0.0
             self.phase = "unknown"
             self.is_match_finished = False
+
+    def get_own_board_keys(self) -> List[str]:
+        """Return a thread-safe snapshot of champion keys currently on our own board."""
+        with self._lock:
+            if self.is_match_finished:
+                return []
+            return list(self.live_own_board_copies.keys())
+
+    def get_players_snapshot(self) -> List[LobbyPlayer]:
+        """Return a thread-safe shallow copy of the current lobby players list."""
+        with self._lock:
+            return list(self.players)
 
     def record_midround_buy(self, champ_key: str) -> Dict[str, Any]:
         with self._lock:
@@ -222,7 +236,10 @@ class TFTLivePoolTracker:
 
             gid = str(raw.get("gameId") or "")
             if gid and gid != self._eog_game_id:
-                self.reset_match()
+                if self._eog_game_id:
+                    saved_mtime = self._eog_mtime
+                    self.reset_match()
+                    self._eog_mtime = saved_mtime
                 self._eog_game_id = gid
                 self.match_id = gid
 

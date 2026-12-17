@@ -6,7 +6,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import cv2
 from PySide6.QtCore import QPoint, QRect, Qt, Signal
-from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QCursor, QGuiApplication, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QDialog,
@@ -480,7 +480,8 @@ class QuickSettingsDialog(QDialog):
         self.on_roll_delay_changed = on_roll_delay_changed
         self.on_open_full_settings = on_open_full_settings
         self.setWindowTitle("Điều Khiển Nhanh")
-        self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
+        if not getattr(cfg, "dnd_mode", True):
+            self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
         self.resize(390, 310)
 
         lay = QVBoxLayout(self)
@@ -568,7 +569,7 @@ class GuideDialog(QDialog):
     def __init__(self, cfg: BotConfig, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("📖 Hướng Dẫn Sử Dụng Hextech TFT")
-        self.resize(560, 500)
+        self.resize(580, 560)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(18, 16, 18, 16)
@@ -601,7 +602,11 @@ class GuideDialog(QDialog):
 
         <p><b style="color:#C084FC;">🤖 COMPUTER-USE AGENT (22+ THAO TÁC) &amp; SAFE CO-PILOT</b><br/>
         • Mặc định <b>Safe Co-Pilot = BẬT</b>: khóa cứng 100% chuột/phím tự động. Bật <b>Mũi tên Agent (Shadow HUD)</b> để xem trực tiếp mũi tên kế hoạch (Mua/Khóa Shop, Kéo lên sân, Xếp bài MetaTFT, Ghép 2 mảnh BIS, Mở gói rèn, Dùng Nam Châm/Búa Rèn/Máy Nhân Bản, Đổi/Chọn Lõi, Nhặt hộp, Đi Chợ) với <b>0 click Win32</b>.<br/>
-        • Khi tắt Safe Mode, Agent tự động nhường tay khi bạn giữ chuột trái hoặc vừa di chuyển chuột trong <b>350ms</b>, xác minh lại thị giác sau hành động và tự khóa vòng lặp 5s nếu thất bại 3 lần.</p>
+        • Khi tắt Safe Mode, Agent tự động nhường tay khi bạn giữ chuột trái hoặc vừa di chuyển chuột trong <b>1.5s</b> (hoặc 350ms khi tắt DND), xác minh lại thị giác sau hành động và tự khóa vòng lặp 5s nếu thất bại 3 lần.</p>
+
+        <p><b style="color:#A5B4FC;">🌙 CHẾ ĐỘ KHÔNG LÀM PHIỀN (DND — MẶC ĐỊNH BẬT)</b><br/>
+        • Tự động ẩn toàn bộ Overlay &amp; 7 lớp HUD, tắt âm thanh giao diện và chặn phím tắt toàn cục khi bạn Alt-Tab ra ngoài TFT (Chrome, VS Code, ứng dụng làm việc).<br/>
+        • Thu gọn cửa sổ sẽ ẩn gọn xuống <b>Khay hệ thống (System Tray)</b> không hiện thông báo pop-up. Bấm biểu tượng khay hoặc nút <b>🌙 DND</b> để bật/tắt nhanh bất kỳ lúc nào.</p>
 
         <p><b style="color:#FBBF24;">⚠️ LƯU Ý KỸ THUẬT</b><br/>
         • Đặt game TFT ở chế độ <b>Không Viền (Borderless)</b> hoặc Cửa sổ để lớp phủ Overlay nổi mượt mà.<br/>
@@ -641,9 +646,18 @@ class ROISelectorOverlay(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setCursor(Qt.CursorShape.CrossCursor)
-        # Span virtual desktop across all monitors
-        vg = QGuiApplication.primaryScreen().virtualGeometry()
-        self.setGeometry(vg)
+        # Anchor to a single target screen to prevent Windows mixed-DPI virtualGeometry dead gaps
+        scr = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+        self._target_screen = scr
+        if scr is not None:
+            if self.windowHandle() is not None:
+                self.windowHandle().setScreen(scr)
+            self.setGeometry(scr.geometry())
+
+    def showEvent(self, ev) -> None:
+        if self._target_screen is not None and self.windowHandle() is not None:
+            self.windowHandle().setScreen(self._target_screen)
+        super().showEvent(ev)
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
@@ -674,9 +688,25 @@ class ROISelectorOverlay(QWidget):
         if ev.button() == Qt.MouseButton.LeftButton and self._origin and self._current:
             r = QRect(self._origin, self._current).normalized()
             g_pos = self.mapToGlobal(r.topLeft())
+            scr = self._target_screen or QGuiApplication.primaryScreen()
+            if scr is not None:
+                geo = scr.geometry()
+                phys_l = geo.x()
+                phys_t = geo.y()
+                dpr = max(1.0, float(scr.devicePixelRatio() or 1.0))
+                px = phys_l + int(round((g_pos.x() - phys_l) * dpr))
+                py = phys_t + int(round((g_pos.y() - phys_t) * dpr))
+                pw = int(round(r.width() * dpr))
+                ph = int(round(r.height() * dpr))
+            else:
+                dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
+                px = int(round(g_pos.x() * dpr))
+                py = int(round(g_pos.y() * dpr))
+                pw = int(round(r.width() * dpr))
+                ph = int(round(r.height() * dpr))
             self.hide()
-            if r.width() >= 10 and r.height() >= 10:
-                rect_list = [g_pos.x(), g_pos.y(), r.width(), r.height()]
+            if pw >= 10 and ph >= 10:
+                rect_list = [px, py, pw, ph]
                 if self.mode == "capture_tpl":
                     self._save_custom_template(rect_list)
                 else:

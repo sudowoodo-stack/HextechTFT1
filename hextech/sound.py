@@ -36,8 +36,9 @@ def _write_tone_wav(path: Path, notes: list[tuple[float, float, float]], sample_
 class SoundManager:
     """Lightweight non-blocking UI sound cue manager."""
 
-    def __init__(self, enabled: bool = True) -> None:
+    def __init__(self, enabled: bool = True, dnd_muted: bool = False) -> None:
         self.enabled = enabled
+        self.dnd_muted: bool = bool(dnd_muted)
         ensure_dirs()
         self._paths = {
             "hover": SOUNDS_DIR / "hover.wav",
@@ -61,7 +62,7 @@ class SoundManager:
                     pass
 
     def play(self, cue: str) -> None:
-        if not self.enabled or winsound is None:
+        if self.dnd_muted or not self.enabled or winsound is None:
             return
         p = self._paths.get(cue)
         if not p or not p.exists():

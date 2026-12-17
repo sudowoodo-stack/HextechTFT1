@@ -7,6 +7,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from ..data.game_constants import EXP_PER_LEVEL
 from ..engine.controller import TFTActionController
 from ..engine.game_state import TFTGameStateTracker
 from ..vision.capture import grab_region_bgr
@@ -149,6 +150,31 @@ class ClosedLoopExecutor:
         except Exception:
             return None
 
+    def _is_item_slot_stacked(self, slot_idx: int) -> bool:
+        """Return True if the item_bench entry at physical `slot_idx` is a stacked consumable (do not shift slots!)."""
+        with self.state._lock:
+            for i, it in enumerate(self.state.item_bench):
+                if int(it.get("slot", i)) == slot_idx:
+                    return it.get("stacked") is True
+        return False
+
+    @staticmethod
+    def _img_diff_exceeds(pre: Optional[np.ndarray], post: Optional[np.ndarray], thresh: float) -> bool:
+        if pre is None or post is None or pre.shape != post.shape:
+            return False
+        return float(np.abs(post.astype(np.float32) - pre.astype(np.float32)).mean()) >= thresh
+
+    @staticmethod
+    def _roi_digit_changed(pre: Optional[np.ndarray], post: Optional[np.ndarray]) -> bool:
+        """Detect subtle digit-glyph changes on dark HUD ROIs via mean diff OR bright-pixel fraction."""
+        if pre is None or post is None or pre.shape != post.shape or pre.size == 0:
+            return False
+        abs_diff = np.abs(post.astype(np.float32) - pre.astype(np.float32))
+        if float(abs_diff.mean()) >= 1.4:
+            return True
+        max_ch_diff = abs_diff.max(axis=-1) if abs_diff.ndim == 3 else abs_diff
+        return float(np.mean(max_ch_diff >= 40.0)) >= 0.006
+
     def step(
         self,
         action: AgentAction,
@@ -208,12 +234,22 @@ class ClosedLoopExecutor:
 
         # 4) User hand-yield & TFT foreground gate
         if self.controller.is_user_busy():
+            grace_ms = int(
+                round(
+                    (
+                        getattr(self.controller, "dnd_idle_grace_s", 1.5)
+                        if getattr(self.controller, "dnd_mode", False)
+                        else getattr(self.controller, "user_idle_grace_s", 0.35)
+                    )
+                    * 1000
+                )
+            )
             return self._record_history(
                 ActionResult(
                     action=action,
                     status="blocked_user_busy",
                     verified=False,
-                    detail="Nhường chuột cho người chơi (LMB hoặc vừa di chuyển <350ms)",
+                    detail=f"Nhường người chơi (DND {grace_ms}ms / đang thao tác chuột-phím)",
                     latency_ms=int((time.perf_counter() - t0) * 1000),
                 )
             )
@@ -242,10 +278,61 @@ class ClosedLoopExecutor:
             if b_img is not None:
                 bars = self.board_scanner.detect_green_hp_bars(b_img, scale=float(win.get("scale") or 1.0))
                 pre_board_count = len(bars)
+        pre_bench_count: Optional[int] = None
+        if action.action_type == ActionType.SELL_BENCH and self._grab_fn is not None:
+            bc_img = self._grab_rect(win.get("bench_scan_rect"))
+            if bc_img is not None:
+                b_bars = self.board_scanner.detect_green_hp_bars(bc_img, scale=float(win.get("scale") or 1.0))
+                pre_bench_count = len(b_bars)
+        pre_xp_img: Optional[np.ndarray] = None
+        pre_gold_img: Optional[np.ndarray] = None
+        pre_lvl_img: Optional[np.ndarray] = None
+        if action.action_type == ActionType.BUY_XP and self._grab_fn is not None:
+            pre_xp_img = self._grab_rect(win.get("xp_rect"))
+            pre_gold_img = self._grab_rect(win.get("gold_wide_rect") or win.get("gold_rect"))
+            pre_lvl_img = self._grab_rect(win.get("level_rect"))
+        armory_crop_rect: Optional[List[int]] = None
+        pre_armory_img: Optional[np.ndarray] = None
+        if action.action_type == ActionType.PICK_ARMORY and self._grab_fn is not None:
+            if action.params.get("rect") and len(action.params["rect"]) == 4:
+                armory_crop_rect = [int(v) for v in action.params["rect"]]
+            elif action.dst_xy:
+                sc = float(win.get("scale") or 1.0)
+                rad = max(36, int(round(60 * sc)))
+                armory_crop_rect = [int(action.dst_xy[0]) - rad, int(action.dst_xy[1]) - rad, rad * 2, rad * 2]
+            else:
+                a_slots = win.get("armory_slots") or []
+                a_idx = int(action.params.get("index", -1))
+                if 0 <= a_idx < len(a_slots) and a_slots[a_idx].get("rect"):
+                    armory_crop_rect = list(a_slots[a_idx]["rect"])
+            if armory_crop_rect is not None:
+                pre_armory_img = self._grab_rect(armory_crop_rect)
 
         # 6) Dispatch symbolic action to TFTActionController
         dispatched, dispatch_detail = self._dispatch(action, win)
         if not dispatched:
+            # M6: Reconcile partial CRAFT_BIS_PAIR if drag #1 succeeded before drag #2 aborted
+            if action.action_type == ActionType.CRAFT_BIS_PAIR:
+                partial_slots = list(getattr(self.controller, "last_craft_consumed_slots", []) or [])
+                if partial_slots:
+                    first_slot = int(partial_slots[0])
+                    comp_key = ""
+                    with self.state._lock:
+                        for i, it in enumerate(self.state.item_bench):
+                            if int(it.get("slot", i)) == first_slot:
+                                comp_key = str(it.get("key") or "")
+                                break
+                    self.state.consume_item_slots(partial_slots)
+                    if comp_key:
+                        self.state.add_unit_item(
+                            str(action.params.get("zone", "board")),
+                            action.params.get("loc"),
+                            comp_key,
+                        )
+                    try:
+                        self.controller.last_craft_consumed_slots = []
+                    except Exception:
+                        pass
             triggered = self.record_failure(sig)
             return self._record_history(
                 ActionResult(
@@ -259,7 +346,17 @@ class ClosedLoopExecutor:
 
         # 7) Post-action vision verification & state reconciliation
         verified, verify_detail = self._verify_and_update_state(
-            action, win, pre_shop, pre_board_count, pre_slot_bgr=pre_slot_bgr
+            action,
+            win,
+            pre_shop,
+            pre_board_count,
+            pre_slot_bgr=pre_slot_bgr,
+            pre_xp_img=pre_xp_img,
+            pre_gold_img=pre_gold_img,
+            pre_lvl_img=pre_lvl_img,
+            pre_armory_img=pre_armory_img,
+            armory_crop_rect=armory_crop_rect,
+            pre_bench_count=pre_bench_count,
         )
         if verified:
             self.record_success(sig)
@@ -377,6 +474,12 @@ class ClosedLoopExecutor:
         pre_shop: Optional[np.ndarray],
         pre_board_count: Optional[int],
         pre_slot_bgr: Optional[np.ndarray] = None,
+        pre_xp_img: Optional[np.ndarray] = None,
+        pre_gold_img: Optional[np.ndarray] = None,
+        pre_lvl_img: Optional[np.ndarray] = None,
+        pre_armory_img: Optional[np.ndarray] = None,
+        armory_crop_rect: Optional[List[int]] = None,
+        pre_bench_count: Optional[int] = None,
     ) -> Tuple[bool, str]:
         at = action.action_type
         p = action.params
@@ -409,7 +512,9 @@ class ClosedLoopExecutor:
                             bought_ok = True
                             break
                 if not bought_ok:
-                    self.bench_full_detected = True
+                    # C5: Only trigger bench_full_detected when tracked bench is genuinely near capacity (>=7)
+                    if len(self.state.bench) >= 7:
+                        self.bench_full_detected = True
                     return False, "Ô shop vẫn còn tướng sau khi click (có thể đầy hàng chờ hoặc thiếu vàng)"
             self.bench_full_detected = False
             self.state.clear_shop_slot(slot_idx)
@@ -456,7 +561,7 @@ class ClosedLoopExecutor:
                         if diff >= 3.5:
                             changed = True
                             break
-                if not changed and win.get("roll_btn_pt"):
+                if not changed and win.get("roll_btn_pt") and self.controller.can_act():
                     rpt = win["roll_btn_pt"]
                     if self.controller.press_roll_or_click((int(rpt[0]), int(rpt[1]))):
                         time.sleep(0.180)
@@ -470,17 +575,103 @@ class ClosedLoopExecutor:
             self.state.update_hud(gold=max(0, self.state.gold - 2), shop=[None] * 5)
             return True, "Đã xác minh đổi Shop"
 
-        # Optimistic economy update for BUY_XP
+        # Verify BUY_XP via 2 x 90ms XP/Gold/Level digit diff + single calibrated XP button click fallback [H3 / P0-7]
         if at == ActionType.BUY_XP:
-            self.state.update_hud(gold=max(0, self.state.gold - 4))
-            return True, f"Đã mua XP (còn ~{self.state.gold}g)"
+            if (
+                self._grab_fn is not None
+                and (pre_xp_img is not None or pre_gold_img is not None or pre_lvl_img is not None)
+                and win.get("found")
+            ):
+                changed = False
+                gold_rect = win.get("gold_wide_rect") or win.get("gold_rect")
+                for _ in range(2):
+                    time.sleep(0.090)
+                    post_xp = self._grab_rect(win.get("xp_rect"))
+                    post_gold = self._grab_rect(gold_rect)
+                    post_lvl = self._grab_rect(win.get("level_rect"))
+                    if (
+                        self._roi_digit_changed(pre_xp_img, post_xp)
+                        or self._roi_digit_changed(pre_gold_img, post_gold)
+                        or self._roi_digit_changed(pre_lvl_img, post_lvl)
+                    ):
+                        changed = True
+                        break
+                if not changed and win.get("xp_btn_pt") and self.controller.can_act():
+                    xpt = win["xp_btn_pt"]
+                    if self.controller.press_buy_xp_or_click((int(xpt[0]), int(xpt[1]))):
+                        time.sleep(0.120)
+                        post_xp = self._grab_rect(win.get("xp_rect"))
+                        post_gold = self._grab_rect(gold_rect)
+                        post_lvl = self._grab_rect(win.get("level_rect"))
+                        if (
+                            self._roi_digit_changed(pre_xp_img, post_xp)
+                            or self._roi_digit_changed(pre_gold_img, post_gold)
+                            or self._roi_digit_changed(pre_lvl_img, post_lvl)
+                        ):
+                            changed = True
+                if not changed:
+                    return False, "XP/Vàng không đổi sau khi nhấn F & click nút Mua XP (có thể tối đa cấp hoặc thiếu vàng)"
+            with self.state._lock:
+                new_gold = max(0, self.state.gold - 4)
+                if self.state.max_xp > 0:
+                    new_xp = self.state.cur_xp + 4
+                    new_lvl = self.state.level
+                    new_max_xp = self.state.max_xp
+                    if new_xp >= new_max_xp and new_lvl < 10:
+                        new_xp = max(0, new_xp - new_max_xp)
+                        new_lvl += 1
+                        new_max_xp = EXP_PER_LEVEL.get(new_lvl, new_max_xp)
+                    self.state.update_hud(gold=new_gold, level=new_lvl, cur_xp=new_xp, max_xp=new_max_xp)
+                else:
+                    self.state.update_hud(gold=new_gold)
+            return True, f"Đã xác minh mua XP (còn ~{self.state.gold}g)"
+
+        # Verify PICK_ARMORY via 2 x 100ms polling for modal close (mean_abs_diff >= 10.0) [Track 1]
+        if at == ActionType.PICK_ARMORY:
+            if self._grab_fn is not None and pre_armory_img is not None and armory_crop_rect is not None and win.get("found"):
+                closed = False
+                for _ in range(2):
+                    time.sleep(0.100)
+                    post_arm = self._grab_rect(armory_crop_rect)
+                    if self._img_diff_exceeds(pre_armory_img, post_arm, 10.0):
+                        closed = True
+                        break
+                if not closed:
+                    return False, "Bảng Lò Rèn/Gói Đồ chưa đóng sau khi click chọn"
+            return True, f"Đã xác minh {action.label or 'chọn Armory'}"
 
         # Local state updates for all remaining deterministic moves
         if at == ActionType.SELL_BENCH:
             b_idx = int(p.get("bench_idx", -1))
+            if self._grab_fn is not None and pre_bench_count is not None and pre_bench_count > 0 and win.get("found"):
+                sold_ok = False
+                sc = float(win.get("scale") or 1.0)
+                for _ in range(2):
+                    time.sleep(0.085)
+                    bc_img = self._grab_rect(win.get("bench_scan_rect"))
+                    if bc_img is not None:
+                        cur_cnt = len(self.board_scanner.detect_green_hp_bars(bc_img, scale=sc))
+                        if cur_cnt < pre_bench_count:
+                            sold_ok = True
+                            break
+                if not sold_ok and action.dst_xy and win.get("shop_rect") and self.controller.can_act():
+                    s_rect = win["shop_rect"]
+                    sell_zone_xy = (int(s_rect[0] + s_rect[2] // 2), int(s_rect[1] + s_rect[3] // 2))
+                    drag_start_xy = (int(action.dst_xy[0]), int(action.dst_xy[1]) - int(20 * sc))
+                    if self.controller.drag_ue5(drag_start_xy, sell_zone_xy):
+                        time.sleep(0.120)
+                        bc_img = self._grab_rect(win.get("bench_scan_rect"))
+                        if bc_img is not None:
+                            cur_cnt = len(self.board_scanner.detect_green_hp_bars(bc_img, scale=sc))
+                            if cur_cnt < pre_bench_count:
+                                sold_ok = True
+                if not sold_ok:
+                    return False, f"Hàng chờ chưa giảm tướng sau phím E & kéo bán ({pre_bench_count} tướng)"
             removed = self.state.remove_bench_unit(b_idx)
             self.bench_full_detected = False
             if removed is not None:
+                if removed.items:
+                    self.state.return_items_to_bench(list(removed.items))
                 unit_cost = max(1, int(p.get("cost") or 1))
                 refund = unit_cost if removed.star <= 1 else (unit_cost * 3 if unit_cost == 1 else max(1, unit_cost * 3 - 1))
                 self.state.update_hud(gold=self.state.gold + refund)
@@ -489,6 +680,8 @@ class ClosedLoopExecutor:
             removed = self.state.remove_board_unit(rc)
             self.bench_full_detected = False
             if removed is not None:
+                if removed.items:
+                    self.state.return_items_to_bench(list(removed.items))
                 unit_cost = max(1, int(p.get("cost") or 1))
                 refund = unit_cost if removed.star <= 1 else (unit_cost * 3 if unit_cost == 1 else max(1, unit_cost * 3 - 1))
                 self.state.update_hud(gold=self.state.gold + refund)
@@ -515,24 +708,33 @@ class ClosedLoopExecutor:
             consumed = [s for s in (sa, sb) if s >= 0]
             if consumed:
                 self.state.consume_item_slots(consumed)
+            try:
+                self.controller.last_craft_consumed_slots = []
+            except Exception:
+                pass
             item_key = str(p.get("item_key") or "")
             if item_key:
                 self.state.add_unit_item(str(p.get("zone", "board")), p.get("loc"), item_key)
         elif at == ActionType.USE_DUPLICATOR:
             slot_idx = int(p.get("slot_idx", -1))
-            if slot_idx >= 0:
+            # H1: Do NOT delete/shift stacked consumable slot!
+            if slot_idx >= 0 and not self._is_item_slot_stacked(slot_idx):
                 self.state.consume_item_slots([slot_idx])
             ck = str(p.get("champ_key") or "")
             if ck:
                 self.state.record_buy(ck)
         elif at == ActionType.USE_MAGNETIC_REMOVER:
             slot_idx = int(p.get("slot_idx", -1))
-            if slot_idx >= 0:
+            # H1: Do NOT delete/shift stacked consumable slot!
+            if slot_idx >= 0 and not self._is_item_slot_stacked(slot_idx):
                 self.state.consume_item_slots([slot_idx])
-            self.state.clear_unit_items(str(p.get("zone", "board")), p.get("loc"))
+            removed_items = self.state.clear_unit_items(str(p.get("zone", "board")), p.get("loc"))
+            if removed_items:
+                self.state.return_items_to_bench(removed_items)
         elif at == ActionType.USE_REFORGER:
             slot_idx = int(p.get("slot_idx", -1))
-            if slot_idx >= 0:
+            # H1: Do NOT delete/shift stacked consumable slot!
+            if slot_idx >= 0 and not self._is_item_slot_stacked(slot_idx):
                 self.state.consume_item_slots([slot_idx])
             self.state.clear_unit_items(str(p.get("zone", "board")), p.get("loc"))
         elif at == ActionType.OPEN_ANVIL:

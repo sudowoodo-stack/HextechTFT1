@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import math
 import threading
 import time
 from typing import Dict, List, Optional, Tuple
@@ -12,6 +13,16 @@ import keyboard
 from ..vision.auto_roi import TFTAutoROI
 
 user32 = ctypes.windll.user32
+kernel32 = ctypes.windll.kernel32
+
+# Enable Per-Monitor V2 DPI Awareness safely once so multi-monitor SendInput / GetCursorPos coordinates match [H5]
+DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = ctypes.c_void_p(-4)
+try:
+    user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+    user32.SetProcessDpiAwarenessContext.restype = ctypes.c_bool
+    user32.SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+except Exception:
+    pass
 
 MOUSEEVENTF_MOVE = 0x0001
 MOUSEEVENTF_LEFTDOWN = 0x0002
@@ -25,6 +36,8 @@ SM_YVIRTUALSCREEN = 77
 SM_CXVIRTUALSCREEN = 78
 SM_CYVIRTUALSCREEN = 79
 VK_LBUTTON = 0x01
+VK_RBUTTON = 0x02
+VK_MBUTTON = 0x04
 INPUT_MOUSE = 0
 INPUT_KEYBOARD = 1
 KEYEVENTF_KEYUP = 0x0002
@@ -45,6 +58,10 @@ _VK_CODES: Dict[str, int] = {
 
 class _POINT(ctypes.Structure):
     _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+class _LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
 
 
 class _MOUSEINPUT(ctypes.Structure):
@@ -119,26 +136,79 @@ def get_cursor_pos() -> Tuple[int, int]:
     return int(pt.x), int(pt.y)
 
 
+def get_last_input_tick() -> int:
+    """Return Win32 tick count (ms, 32-bit unsigned) of the last keyboard/mouse input event via GetLastInputInfo."""
+    try:
+        lii = _LASTINPUTINFO()
+        lii.cbSize = ctypes.sizeof(_LASTINPUTINFO)
+        if user32.GetLastInputInfo(ctypes.byref(lii)):
+            return int(lii.dwTime) & 0xFFFFFFFF
+    except Exception:
+        pass
+    return 0
+
+
+def _get_tick_count() -> int:
+    try:
+        return int(kernel32.GetTickCount()) & 0xFFFFFFFF
+    except Exception:
+        return int(time.monotonic() * 1000) & 0xFFFFFFFF
+
+
 def is_left_mouse_held() -> bool:
     """Return True if user is currently holding the left mouse button (VK_LBUTTON)."""
     return bool(user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000)
 
 
-class TFTActionController:
-    """Executes safe, clamped UE5-tuned inputs while yielding whenever user holds LMB, moves cursor, or Safe Mode is ON."""
+def is_any_mouse_button_held() -> bool:
+    """Return True if user is currently holding LMB, RMB, or MMB."""
+    return bool(
+        (user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000)
+        or (user32.GetAsyncKeyState(VK_RBUTTON) & 0x8000)
+        or (user32.GetAsyncKeyState(VK_MBUTTON) & 0x8000)
+    )
 
-    def __init__(self, roi: TFTAutoROI, safe_mode: bool = True, user_idle_grace_s: float = 0.35) -> None:
+
+class TFTActionController:
+    """Executes safe, clamped UE5-tuned inputs while yielding on DND human activity (LMB/RMB/MMB, cursor, keyboard) or Safe Mode."""
+
+    def __init__(
+        self,
+        roi: TFTAutoROI,
+        safe_mode: bool = True,
+        user_idle_grace_s: float = 0.35,
+        dnd_mode: bool = True,
+        dnd_idle_grace_s: float = 1.50,
+    ) -> None:
         self.roi = roi
         self.safe_mode = bool(safe_mode)
         self.user_idle_grace_s = float(user_idle_grace_s)
+        self.dnd_mode = bool(dnd_mode)
+        self.dnd_idle_grace_s = float(dnd_idle_grace_s)
         self._input_lock = threading.RLock()
         self._last_bot_cursor: Optional[Tuple[int, int]] = None
         self._last_observed_cursor: Optional[Tuple[int, int]] = None
         self._last_user_move_ts: float = 0.0
+        init_tick = get_last_input_tick()
+        self._init_input_tick: int = init_tick
+        self._last_seen_input_tick: int = init_tick
+        self._last_bot_input_tick: int = 0
+        self.last_craft_consumed_slots: List[int] = []
+
+    def _mark_bot_input(self) -> None:
+        """Record bot Win32 input timestamp inside _input_lock so GetLastInputInfo echoes are filtered out."""
+        self._last_bot_input_tick = _get_tick_count()
+        lii_tick = get_last_input_tick()
+        if lii_tick:
+            self._last_seen_input_tick = lii_tick
 
     def poll_user_mouse_activity(self) -> bool:
-        """Detect external user mouse motion accurately without false-tripping on stationary cursor."""
+        """Detect external human activity (LMB/RMB/MMB, cursor delta, keyboard/scroll via GetLastInputInfo) with 60ms bot-echo filter."""
         with self._input_lock:
+            now = time.time()
+            effective_grace = self.dnd_idle_grace_s if self.dnd_mode else self.user_idle_grace_s
+
+            # 1) Cursor movement delta (filtered against last bot cursor position)
             cur = get_cursor_pos()
             if self._last_observed_cursor is not None:
                 dx = abs(cur[0] - self._last_observed_cursor[0])
@@ -149,26 +219,50 @@ class TFTActionController:
                     and abs(cur[1] - self._last_bot_cursor[1]) <= 6
                 )
                 if (dx > 12 or dy > 12) and not is_bot_pos:
-                    self._last_user_move_ts = time.time()
+                    self._last_user_move_ts = now
             self._last_observed_cursor = cur
-            return (time.time() - self._last_user_move_ts) < self.user_idle_grace_s
+
+            # 2) System-wide GetLastInputInfo (catches keyboard typing, right-click, scroll wheel, mouse movement)
+            last_tick = get_last_input_tick()
+            has_new_input_since_init = bool(last_tick and last_tick != self._init_input_tick)
+            if last_tick and last_tick != self._last_seen_input_tick:
+                self._last_seen_input_tick = last_tick
+                is_bot_echo = False
+                if self._last_bot_input_tick:
+                    delta_bot = min(
+                        (last_tick - self._last_bot_input_tick) & 0xFFFFFFFF,
+                        (self._last_bot_input_tick - last_tick) & 0xFFFFFFFF,
+                    )
+                    if delta_bot <= 60:
+                        is_bot_echo = True
+                if not is_bot_echo:
+                    self._last_user_move_ts = now
+
+            # 3) Active mouse button hold (LMB, RMB, MMB) extends DND grace once any human input occurred since init
+            if is_any_mouse_button_held() and (self._last_user_move_ts > 0.0 or has_new_input_since_init):
+                self._last_user_move_ts = now
+                return True
+
+            if self._last_user_move_ts <= 0.0:
+                return False
+            return (now - self._last_user_move_ts) < effective_grace
 
     def is_user_busy(self) -> bool:
-        return is_left_mouse_held() or self.poll_user_mouse_activity()
+        return is_any_mouse_button_held() or self.poll_user_mouse_activity()
 
     def can_act(self, require_foreground: bool = True, check_idle: bool = False) -> bool:
         if self.safe_mode:
             return False
-        if is_left_mouse_held():
+        if is_any_mouse_button_held():
             return False
-        if check_idle and self.poll_user_mouse_activity():
+        if (check_idle or self.dnd_mode) and self.poll_user_mouse_activity():
             return False
         if require_foreground and not self.roi.is_tft_foreground():
             return False
         return True
 
     def _move_cursor_sendinput(self, x: int, y: int, clamp: bool = True) -> Tuple[int, int]:
-        """Move cursor via SendInput (VIRTUALDESK absolute) with SetCursorPos fallback, syncing observed pos."""
+        """Move cursor via SendInput (VIRTUALDESK absolute) with settle sleep & SetCursorPos fallback."""
         with self._input_lock:
             cx, cy = self.roi.clamp_point(x, y) if clamp else (int(x), int(y))
             try:
@@ -176,8 +270,8 @@ class TFTActionController:
                 vy = int(user32.GetSystemMetrics(SM_YVIRTUALSCREEN))
                 vw = max(1, int(user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)))
                 vh = max(1, int(user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)))
-                nx = max(0, min(65535, int(round(((cx - vx) * 65535.0) / max(1, vw - 1)))))
-                ny = max(0, min(65535, int(round(((cy - vy) * 65535.0) / max(1, vh - 1)))))
+                nx = max(0, min(65535, int(((cx - vx) * 65536) // vw) + 1))
+                ny = max(0, min(65535, int(((cy - vy) * 65536) // vh) + 1))
                 inp = _INPUT(
                     type=INPUT_MOUSE,
                     union=_INPUT_UNION(
@@ -192,12 +286,16 @@ class TFTActionController:
                     ),
                 )
                 sent = user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
+                self._mark_bot_input()
+                time.sleep(0.002)
                 actual = get_cursor_pos()
                 if not sent or abs(actual[0] - cx) > 6 or abs(actual[1] - cy) > 6:
                     user32.SetCursorPos(cx, cy)
+                    self._mark_bot_input()
                     actual = get_cursor_pos()
             except Exception:
                 user32.SetCursorPos(cx, cy)
+                self._mark_bot_input()
                 actual = get_cursor_pos()
             self._last_bot_cursor = actual
             self._last_observed_cursor = actual
@@ -206,9 +304,11 @@ class TFTActionController:
     def _set_cursor(self, x: int, y: int) -> Tuple[int, int]:
         return self._move_cursor_sendinput(x, y, clamp=True)
 
-    def move_to(self, x: int, y: int) -> bool:
+    def move_to(self, x: int, y: int, require_foreground: bool = True) -> bool:
         with self._input_lock:
-            if self.safe_mode:
+            if self.safe_mode or is_left_mouse_held() or is_any_mouse_button_held():
+                return False
+            if require_foreground and not self.roi.is_tft_foreground():
                 return False
             self._set_cursor(x, y)
             return True
@@ -223,7 +323,7 @@ class TFTActionController:
         require_foreground: bool = True,
     ) -> bool:
         with self._input_lock:
-            if self.safe_mode or is_left_mouse_held():
+            if self.safe_mode or is_any_mouse_button_held():
                 return False
             if require_foreground and not self.roi.is_tft_foreground():
                 return False
@@ -233,10 +333,12 @@ class TFTActionController:
             if self.safe_mode or (require_foreground and not self.roi.is_tft_foreground()):
                 return False
             _send_mouse_flag(MOUSEEVENTF_LEFTDOWN)
+            self._mark_bot_input()
             try:
                 time.sleep(hold_s)
             finally:
                 _send_mouse_flag(MOUSEEVENTF_LEFTUP)
+                self._mark_bot_input()
             if prev is not None:
                 time.sleep(0.022)
                 self._move_cursor_sendinput(prev[0], prev[1], clamp=False)
@@ -250,7 +352,7 @@ class TFTActionController:
         require_foreground: bool = True,
     ) -> bool:
         with self._input_lock:
-            if self.safe_mode or is_left_mouse_held():
+            if self.safe_mode or is_any_mouse_button_held():
                 return False
             if require_foreground and not self.roi.is_tft_foreground():
                 return False
@@ -259,10 +361,12 @@ class TFTActionController:
             if self.safe_mode or (require_foreground and not self.roi.is_tft_foreground()):
                 return False
             _send_mouse_flag(MOUSEEVENTF_RIGHTDOWN)
+            self._mark_bot_input()
             try:
                 time.sleep(hold_s)
             finally:
                 _send_mouse_flag(MOUSEEVENTF_RIGHTUP)
+                self._mark_bot_input()
             return True
 
     def drag_ue5(
@@ -274,9 +378,9 @@ class TFTActionController:
         arrival_hold_s: float = 0.046,
         require_foreground: bool = True,
     ) -> bool:
-        """Smoothstep UE5-tuned drag-and-drop with guaranteed LEFTUP release on abort/exception."""
+        """Smoothstep UE5-tuned drag-and-drop with >45px user-wrench abort & guaranteed LEFTUP release."""
         with self._input_lock:
-            if self.safe_mode or is_left_mouse_held():
+            if self.safe_mode or is_any_mouse_button_held():
                 return False
             if require_foreground and not self.roi.is_tft_foreground():
                 return False
@@ -289,34 +393,44 @@ class TFTActionController:
             mouse_down = False
             try:
                 _send_mouse_flag(MOUSEEVENTF_LEFTDOWN)
+                self._mark_bot_input()
                 mouse_down = True
                 time.sleep(0.028)
                 n_steps = max(1, int(steps))
                 dt = max(0.006, duration_s / n_steps)
+                expected_xy = (sx, sy)
                 for i in range(1, n_steps + 1):
                     if self.safe_mode or (require_foreground and not self.roi.is_tft_foreground()):
+                        return False
+                    # Abort drag immediately if user physically wrenched cursor >45px away [H5/Track 5]
+                    cur_actual = get_cursor_pos()
+                    if math.hypot(cur_actual[0] - expected_xy[0], cur_actual[1] - expected_xy[1]) > 45.0:
+                        self._last_user_move_ts = time.time()
+                        self._last_observed_cursor = cur_actual
                         return False
                     u = i / n_steps
                     # Smoothstep easing for natural pickup & snap
                     t = u * u * (3.0 - 2.0 * u)
                     ix = int(round(sx + (dx - sx) * t))
                     iy = int(round(sy + (dy - sy) * t))
-                    self._set_cursor(ix, iy)
+                    expected_xy = self._set_cursor(ix, iy)
                     time.sleep(dt)
                 time.sleep(arrival_hold_s)
                 _send_mouse_flag(MOUSEEVENTF_LEFTUP)
+                self._mark_bot_input()
                 mouse_down = False
                 return True
             finally:
                 if mouse_down:
                     try:
                         _send_mouse_flag(MOUSEEVENTF_LEFTUP)
+                        self._mark_bot_input()
                     except Exception:
                         pass
 
     def press_key(self, key: str, require_foreground: bool = True) -> bool:
         with self._input_lock:
-            if self.safe_mode or is_left_mouse_held():
+            if self.safe_mode or is_any_mouse_button_held():
                 return False
             if require_foreground and not self.roi.is_tft_foreground():
                 return False
@@ -338,17 +452,20 @@ class TFTActionController:
             if vk:
                 try:
                     if _send_vk_scancode_key(vk, sc, hold_s=0.030):
+                        self._mark_bot_input()
                         return True
                 except Exception:
                     pass
             if sc:
                 try:
                     if _send_scancode_key(sc, hold_s=0.030):
+                        self._mark_bot_input()
                         return True
                 except Exception:
                     pass
             try:
                 keyboard.press_and_release(key)
+                self._mark_bot_input()
                 return True
             except Exception:
                 return False
@@ -428,16 +545,21 @@ class TFTActionController:
     ) -> bool:
         """Drag 2 components in DESCENDING slot index order so remaining item slots never shift!"""
         with self._input_lock:
+            self.last_craft_consumed_slots = []
             hi, lo = max(slot_a_idx, slot_b_idx), min(slot_a_idx, slot_b_idx)
             if hi >= len(item_centers) or lo < 0 or hi == lo:
                 return False
             ok1 = self.equip_item_to_unit(item_centers[hi], unit_xy)
             if not ok1:
                 return False
+            self.last_craft_consumed_slots.append(hi)
             time.sleep(0.13)
             if not self.can_act():
                 return False
-            return self.equip_item_to_unit(item_centers[lo], unit_xy)
+            ok2 = self.equip_item_to_unit(item_centers[lo], unit_xy)
+            if ok2:
+                self.last_craft_consumed_slots.append(lo)
+            return ok2
 
     def open_anvil_slot(self, item_xy: Tuple[int, int], arena_center_xy: Tuple[int, int]) -> bool:
         """Drag an Item/Component Anvil onto arena center to pop open the Armory picker."""

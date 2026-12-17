@@ -177,6 +177,7 @@ class MetaTFTDatabase:
         self.champions: Dict[str, ChampionInfo] = {}
         self.code_to_champ: Dict[str, str] = {}
         self.traits_map: Dict[str, str] = {}  # apiName -> display name
+        self.trait_breakpoints: Dict[str, List[int]] = {}  # trait name / apiName -> sorted [minUnits >= 2]
         self.all_traits_vi: List[str] = []
         self.items_map: Dict[str, Dict[str, Any]] = {}
         self.augments: List[AugmentInfo] = []
@@ -236,25 +237,40 @@ class MetaTFTDatabase:
         return len(self.champions) > 0
 
     def _parse_lookups(self, raw: Dict[str, Any]) -> None:
-        self.champions.clear()
-        self.code_to_champ.clear()
-        self.traits_map.clear()
-        self.items_map.clear()
-        self.augments.clear()
+        new_champs: Dict[str, ChampionInfo] = {}
+        new_code_to_champ: Dict[str, str] = {}
+        new_traits_map: Dict[str, str] = {}
+        new_trait_breakpoints: Dict[str, List[int]] = {}
+        new_items_map: Dict[str, Dict[str, Any]] = {}
+        new_augments: List[AugmentInfo] = []
 
         # Traits
         trait_names_set: set[str] = set()
         for t in raw.get("traits", []):
             api = t.get("apiName", "")
             name = t.get("name", api)
+            en_name = t.get("en_name", "")
             if api:
-                self.traits_map[api] = name
+                new_traits_map[api] = name
                 # Also index without trailing season digits
                 short_api = re.sub(r"\d+$", "", api)
-                self.traits_map.setdefault(short_api, name)
+                new_traits_map.setdefault(short_api, name)
             if name:
                 trait_names_set.add(name)
-        self.all_traits_vi = sorted(trait_names_set)
+            bps = sorted({
+                int(eff.get("minUnits") or 0)
+                for eff in (t.get("effects") or [])
+                if isinstance(eff, dict) and int(eff.get("minUnits") or 0) >= 2
+            })
+            if bps:
+                if name:
+                    new_trait_breakpoints[name] = bps
+                if en_name:
+                    new_trait_breakpoints.setdefault(en_name, bps)
+                if api:
+                    new_trait_breakpoints.setdefault(api, bps)
+                    new_trait_breakpoints.setdefault(re.sub(r"\d+$", "", api), bps)
+        new_all_traits_vi = sorted(trait_names_set)
 
         # Units (keep shop units with cost >= 1; skip non-shop summons/forms like nidaleecougar)
         for u in raw.get("units", []):
@@ -271,7 +287,7 @@ class MetaTFTDatabase:
             if not ck:
                 continue
             # Prefer shopUnit=True if duplicates exist
-            if ck in self.champions and not u.get("shopUnit", False):
+            if ck in new_champs and not u.get("shopUnit", False):
                 continue
             stats = u.get("stats") or {}
             atk_range = int(stats.get("range") or 1)
@@ -293,9 +309,9 @@ class MetaTFTDatabase:
                 planner_code=code,
                 icon_path=icon_p if icon_p.exists() else None,
             )
-            self.champions[ck] = info
+            new_champs[ck] = info
             if code:
-                self.code_to_champ[code] = ck
+                new_code_to_champ[code] = ck
 
         # Items
         for it in raw.get("items", []):
@@ -303,7 +319,7 @@ class MetaTFTDatabase:
             ik = normalize_item_key(api)
             if not ik:
                 continue
-            self.items_map[ik] = {
+            new_items_map[ik] = {
                 "apiName": api,
                 "key": ik,
                 "name": it.get("name") or it.get("en_name") or ik,
@@ -326,16 +342,25 @@ class MetaTFTDatabase:
                 tier = "Prismatic"
             elif "silver" in al or al.endswith("1") or " i" in en_name.lower():
                 tier = "Silver"
-            self.augments.append(
+            new_augments.append(
                 AugmentInfo(
                     api_name=api,
                     name=name,
                     en_name=en_name,
                     desc=_clean_desc(aug.get("desc") or ""),
-                    traits=[self.traits_map.get(t, t) for t in (aug.get("associatedTraits") or [])],
+                    traits=[new_traits_map.get(t, t) for t in (aug.get("associatedTraits") or [])],
                     tier=tier,
                 )
             )
+
+        # Atomic reference swaps so concurrent reader threads never observe cleared/partial state
+        self.traits_map = new_traits_map
+        self.trait_breakpoints = new_trait_breakpoints
+        self.all_traits_vi = new_all_traits_vi
+        self.champions = new_champs
+        self.code_to_champ = new_code_to_champ
+        self.items_map = new_items_map
+        self.augments = new_augments
 
     def _load_comps(self, force_online: bool = False) -> bool:
         cache_p = self._comps_cache_path()
@@ -367,13 +392,14 @@ class MetaTFTDatabase:
         return len(self.comps) > 0
 
     def _parse_comps(self, raw: Dict[str, Any]) -> None:
-        self.comps.clear()
         data = (raw.get("results") or {}).get("data") or {}
-        self.cluster_id = str(data.get("cluster_id") or "")
-        self.tft_set = str(data.get("tft_set") or f"TFTSet{self.season}")
+        new_cluster_id = str(data.get("cluster_id") or "")
+        new_tft_set = str(data.get("tft_set") or f"TFTSet{self.season}")
         cluster_details = data.get("cluster_details") or {}
+        traits_map = self.traits_map
+        champions = self.champions
 
-        parsed: List[MetaComp] = []
+        parsed_comps: List[MetaComp] = []
         for ckey, entry in cluster_details.items():
             units_str = entry.get("units_string") or ""
             champs: List[str] = []
@@ -389,10 +415,10 @@ class MetaTFTDatabase:
             for item in (entry.get("name") or [])[:2]:
                 nm = item.get("name", "")
                 if item.get("type") == "trait":
-                    title_parts.append(self.traits_map.get(nm, normalize_champ_key(nm).title()))
+                    title_parts.append(traits_map.get(nm, normalize_champ_key(nm).title()))
                 else:
                     ck = normalize_champ_key(nm)
-                    ch = self.champions.get(ck)
+                    ch = champions.get(ck)
                     title_parts.append(ch.name if ch else ck.title())
             title = " ".join(p for p in title_parts if p).strip() or f"Comp {ckey}"
 
@@ -402,9 +428,9 @@ class MetaTFTDatabase:
 
             # Determine play style from stars / unit costs
             stars_keys = [normalize_champ_key(s) for s in (entry.get("stars") or []) if normalize_champ_key(s)]
-            costs = [self.champions[c].cost for c in champs if c in self.champions]
+            costs = [champions[c].cost for c in champs if c in champions]
             high_cost = sum(1 for c in costs if c >= 4)
-            star_costs = [self.champions[c].cost for c in stars_keys[:3] if c in self.champions]
+            star_costs = [champions[c].cost for c in stars_keys[:3] if c in champions]
             if any(c == 1 for c in star_costs[:2]):
                 play_style = "lvl 5"
             elif any(c == 2 for c in star_costs[:2]):
@@ -429,12 +455,12 @@ class MetaTFTDatabase:
             comp_traits: List[str] = []
             for tp in traits_str.split(","):
                 t_clean = re.sub(r"_\d+$", "", tp.strip())
-                t_name = self.traits_map.get(t_clean)
+                t_name = traits_map.get(t_clean)
                 if t_name and t_name not in comp_traits:
                     comp_traits.append(t_name)
 
             pick_change = float(entry.get("pick_change") or 0.0)
-            parsed.append(
+            parsed_comps.append(
                 MetaComp(
                     title=title,
                     champs=champs,
@@ -445,17 +471,19 @@ class MetaTFTDatabase:
                     is_trending=pick_change >= 0.008 or (count >= 25000 and avg_num <= 4.18),
                     pick_change=pick_change,
                     items=items_map,
-                    cluster_id=self.cluster_id,
+                    cluster_id=new_cluster_id,
                     cluster_key=str(ckey),
-                    tft_set=self.tft_set,
+                    tft_set=new_tft_set,
                     source="metatft",
                     stars=stars_keys[:4],
                     traits=comp_traits,
                 )
             )
 
-        parsed.sort(key=lambda c: (c.avg_num, -c.count))
-        self.comps = parsed
+        parsed_comps.sort(key=lambda c: (c.avg_num, -c.count))
+        self.cluster_id = new_cluster_id
+        self.tft_set = new_tft_set
+        self.comps = parsed_comps
 
     def fetch_comp_details(self, comp: MetaComp) -> Tuple[Dict[str, List[Tuple[int, int]]], Dict[str, List[Dict[str, Any]]]]:
         """Fetch live MetaTFT positioning & early-game lines (Lv 4/5/6/7) for a comp."""
@@ -598,9 +626,13 @@ class MetaTFTDatabase:
             if asset:
                 tasks.append((CDN_ITEM_URL.format(asset=asset), dst))
 
-        # Official MetaTFT consumable icons (Remover, 3x Duplicators, Masterwork Upgrade)
+        # Official MetaTFT consumable icons (Remover, Reforger, Anvils, Tome, 3x Duplicators, Masterwork Upgrade)
         for ck_item, cdn_asset in (
             ("magneticremover", "tft_consumable_itemremover"),
+            ("reforger", "tft_consumable_itemreforger"),
+            ("itemanvil", "tft_consumable_itemanvil"),
+            ("componentanvil", "tft_consumable_componentanvil"),
+            ("tomeoftraits", "tft_consumable_tomeoftraits"),
             ("championduplicator", "tft_consumable_neekoshelp"),
             ("lesserchampionduplicator", "tft_consumable_championduplicator_iii"),
             ("smallchampionduplicator", "tft_consumable_championduplicator_i"),

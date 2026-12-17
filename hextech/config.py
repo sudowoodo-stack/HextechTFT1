@@ -74,6 +74,8 @@ class BotConfig:
 
     # Automation tuning
     safe_copilot_mode: bool = True  # Hard-locks ALL synthetic mouse/keyboard input (100% read-only HUD mode)
+    dnd_mode: bool = True  # Do-Not-Disturb: hides overlays/HUDs, mutes sound, blocks hotkeys outside TFT
+    dnd_minimize_to_tray: bool = True  # Minimize main window cleanly to system tray when DND is active
     agent_shadow_hud: bool = True   # Renders Computer-Use planned arrows click-through (0 Win32 clicks in Safe Mode)
     agent_autoplay_enabled: bool = False  # Full 22+ op Computer-Use Closed-Loop executor (only unlockable outside Safe Mode)
     eco_threshold: int = 50
