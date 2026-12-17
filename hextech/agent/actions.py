@@ -6,6 +6,36 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional, Tuple
 
+from ..data.game_constants import (
+    BASE_COMPONENTS_VI,
+    ITEM_TO_RECIPE,
+    is_non_equippable_special_item,
+    normalize_champ_key,
+    normalize_item_key,
+)
+
+try:
+    from ..data.game_constants import UNIQUE_PER_CHAMP_ITEMS
+except ImportError:
+    UNIQUE_PER_CHAMP_ITEMS = {
+        "sunfirecape",
+        "morellonomicon",
+        "redbuff",
+        "bluebuff",
+        "guardianangel",
+        "quicksilver",
+        "ionicspark",
+        "spectralgauntlet",
+        "voidstaff",
+        "lastwhisper",
+        "thiefsgloves",
+    }
+
+try:
+    from ..data.game_constants import TACTICIAN_ITEMS
+except ImportError:
+    TACTICIAN_ITEMS = {"tacticianscrown", "tacticianscape", "tacticiansshield"}
+
 
 class ActionType(str, Enum):
     # Shop & Economy (6)
@@ -65,10 +95,19 @@ _VOLATILE_SIG_KEYS = {
     "card_rect",
     "title_rect",
     "reroll_rect",
+    "rect",
     "rerolled_slots",
     "reroll_available",
     "tier",
     "pivot_comp_title",
+    "pivot_comp_cluster_key",
+    "orb_idx",
+    "orb_tier",
+    "tactician_xy",
+    "walk_dist_px",
+    "lock_board_units",
+    "golden_dragon",
+    "can_buy_xp",
 }
 
 
@@ -115,6 +154,82 @@ class ActionInvariantValidator:
     """Enforces hard TFT gameplay & safety invariants before any macro executes."""
 
     @staticmethod
+    def _lookup_unit(
+        board: Dict[str, Any],
+        bench: Dict[str, Any],
+        zone: Any,
+        loc: Any,
+    ) -> Optional[Dict[str, Any]]:
+        z = str(zone or "board")
+        if z == "board" and isinstance(loc, (list, tuple)) and len(loc) == 2:
+            try:
+                return board.get(f"{int(loc[0])},{int(loc[1])}")
+            except (TypeError, ValueError):
+                return None
+        if z == "bench" and loc is not None:
+            try:
+                return bench.get(str(int(loc)))
+            except (TypeError, ValueError):
+                return bench.get(str(loc))
+        return None
+
+    @staticmethod
+    def _count_copies(
+        board: Dict[str, Any],
+        bench: Dict[str, Any],
+        champ_key: str,
+    ) -> Tuple[int, int]:
+        ck = normalize_champ_key(champ_key)
+        if not ck:
+            return 0, 0
+        c1 = 0
+        c2 = 0
+        for u in list(board.values()) + list(bench.values()):
+            if not isinstance(u, dict):
+                continue
+            if normalize_champ_key(str(u.get("key") or "")) == ck:
+                st = int(u.get("star") or 1)
+                if st == 1:
+                    c1 += 1
+                elif st == 2:
+                    c2 += 1
+        return c1, c2
+
+    @staticmethod
+    def _effective_returned_item_count(raw_items: Any) -> int:
+        items_list = list(raw_items or [])
+        if not items_list:
+            return 0
+        if any(
+            normalize_item_key(str(x)) in ("thiefsgloves", "thiefsglovesradiant")
+            for x in items_list
+        ):
+            return 1
+        return len(items_list)
+
+    @staticmethod
+    def _base_item_key(ik: str) -> str:
+        nk = normalize_item_key(str(ik or ""))
+        if nk.endswith("radiant") and len(nk) > 7:
+            base = normalize_item_key(nk[:-7])
+            if base:
+                return base
+        return nk
+
+    @staticmethod
+    def _unit_slots(unit: Optional[Dict[str, Any]], golden_dragon: bool = False) -> int:
+        if not isinstance(unit, dict):
+            return 0
+        uk = normalize_champ_key(str(unit.get("key") or ""))
+        if uk == "baronnashor":
+            return 2
+        if golden_dragon:
+            u_items = {normalize_item_key(str(x)) for x in (unit.get("items") or []) if x}
+            if "mogulsmail" in u_items:
+                return 2
+        return 1
+
+    @staticmethod
     def validate(
         action: AgentAction,
         phase: str,
@@ -127,6 +242,15 @@ class ActionInvariantValidator:
         # 1) Phase gate: never drag board units or use removers/anvils during Combat
         if phase == "combat" and at in PLANNING_ONLY_ACTIONS:
             return False, f"Khóa pha giao tranh (không thực hiện {at.value} khi đang Combat)"
+
+        if phase == "combat" and at in (
+            ActionType.EQUIP_ITEM,
+            ActionType.CRAFT_BIS_PAIR,
+            ActionType.USE_DUPLICATOR,
+            ActionType.INSPECT_UNIT,
+        ):
+            if str(p.get("zone", "board")) == "board":
+                return False, f"Khóa pha giao tranh (không thể {at.value} lên tướng trên sân khi đang Combat)"
 
         if phase == "carousel" and at not in (ActionType.CAROUSEL_MOVE, ActionType.SOM_CLICK):
             return False, "Đang ở Vòng Đi Chợ — chỉ cho phép điều hướng Carousel"
@@ -141,10 +265,25 @@ class ActionInvariantValidator:
             slot = int(p.get("slot", -1))
             if not (0 <= slot <= 4):
                 return False, f"Ô shop không hợp lệ: {slot}"
+            cost = int(p.get("cost") or 0)
+            if cost > 0 and gold < cost:
+                return False, f"Không đủ {cost} vàng để mua tướng (hiện có {gold}g)"
+            shop_list = state_dict.get("shop") or []
+            if any(shop_list) and (slot >= len(shop_list) or shop_list[slot] is None):
+                return False, f"Ô shop #{slot + 1} trống"
+            if len(bench) >= 9:
+                raw_ck = p.get("champ_key") or (
+                    shop_list[slot] if (0 <= slot < len(shop_list) and shop_list[slot]) else ""
+                )
+                c1, _c2 = ActionInvariantValidator._count_copies(board, bench, str(raw_ck))
+                if c1 < 2:
+                    return False, "Hàng chờ đã đầy 9/9 — chỉ cho mua khi đủ ghép lên sao!"
         elif at == ActionType.ROLL_SHOP:
-            if gold < 2:
+            if gold < 2 and not bool(p.get("free_roll")):
                 return False, "Không đủ 2 vàng để Roll"
         elif at == ActionType.BUY_XP:
+            if p.get("can_buy_xp") is False:
+                return False, "Lõi không cho phép mua XP (March of Progress)"
             lvl = int(state_dict.get("level") or 1)
             if lvl >= 10:
                 return False, "Đã đạt cấp tối đa (Lv10)"
@@ -152,7 +291,7 @@ class ActionInvariantValidator:
             if gold < xp_cost:
                 return False, f"Không đủ {xp_cost} vàng để mua XP"
 
-        # 3) Deploy / Bench / Swap board & bench geometry & capacity guards
+        # 3) Deploy / Bench / Swap / Mirror board & bench geometry & capacity guards
         elif at == ActionType.DEPLOY_BENCH_TO_BOARD:
             b_idx_int = int(p.get("bench_idx", -1))
             b_idx = str(b_idx_int)
@@ -161,19 +300,39 @@ class ActionInvariantValidator:
                 return False, f"Ô hàng chờ không hợp lệ: {b_idx_int}"
             if not (0 <= r <= 3 and 0 <= c <= 6):
                 return False, f"Tọa độ hex không hợp lệ: ({r},{c})"
+            if b_idx not in bench and (bool(bench) or p.get("require_tracked", False)):
+                return False, f"Hàng chờ #{b_idx} trống"
             dst_key = f"{r},{c}"
             is_swap = dst_key in board
-            if not is_swap and len(board) >= max_board_size:
-                return False, f"Sân đã đủ tối đa {len(board)}/{max_board_size} tướng"
-            if b_idx not in bench and p.get("require_tracked", False):
-                return False, f"Hàng chờ #{b_idx} trống"
+            if is_swap and bool(p.get("lock_board_units")):
+                return False, "Khóa tướng trên sân (No Scout No Pivot) — không thể thay thế tướng đang đứng trên sân!"
+            golden_dragon = bool(p.get("golden_dragon"))
+            used_slots = sum(ActionInvariantValidator._unit_slots(bu, golden_dragon) for bu in board.values())
+            cand_unit = bench.get(b_idx)
+            if cand_unit is not None:
+                cand_slots = ActionInvariantValidator._unit_slots(cand_unit, golden_dragon)
+            else:
+                cand_ck = normalize_champ_key(str(p.get("champ_key") or ""))
+                cand_slots = 2 if cand_ck == "baronnashor" else 1
+            if not is_swap:
+                if used_slots + cand_slots > max_board_size:
+                    return False, f"Sân đã đủ tối đa {used_slots}/{max_board_size} slot (cần +{cand_slots})"
+            else:
+                dst_slots = ActionInvariantValidator._unit_slots(board.get(dst_key), golden_dragon)
+                if used_slots - dst_slots + cand_slots > max_board_size:
+                    return False, f"Không đủ slot trên sân để thay tướng {cand_slots}-ô ({used_slots - dst_slots + cand_slots}/{max_board_size})"
         elif at == ActionType.BENCH_FROM_BOARD:
+            if bool(p.get("lock_board_units")):
+                return False, "Khóa tướng trên sân (No Scout No Pivot) — không thể rút tướng về Bench!"
             b_idx_int = int(p.get("bench_idx", -1))
             r, c = int(p.get("row", -1)), int(p.get("col", -1))
             if not (0 <= b_idx_int <= 8):
                 return False, f"Ô hàng chờ không hợp lệ: {b_idx_int}"
             if not (0 <= r <= 3 and 0 <= c <= 6):
                 return False, f"Tọa độ hex không hợp lệ: ({r},{c})"
+            src_key = f"{r},{c}"
+            if src_key not in board and (bool(board) or p.get("require_tracked", False)):
+                return False, f"Ô sân ({r},{c}) trống — không có tướng để rút về Bench"
             if str(b_idx_int) not in bench and len(bench) >= 9:
                 return False, "Hàng chờ đã đầy 9/9 — không thể rút tướng về Bench"
         elif at == ActionType.SWAP_BOARD_UNITS:
@@ -183,56 +342,163 @@ class ActionInvariantValidator:
                 return False, f"Tọa độ hoán đổi hex không hợp lệ: ({sr},{sc}) -> ({dr},{dc})"
             if (sr, sc) == (dr, dc):
                 return False, f"Ô nguồn và ô đích trùng nhau: ({sr},{sc})"
+        elif at == ActionType.MIRROR_BOARD:
+            occ = p.get("occupied_hexes") or []
+            has_valid = False
+            for h in occ:
+                if isinstance(h, (list, tuple)) and len(h) == 2:
+                    try:
+                        hr, hc = int(h[0]), int(h[1])
+                    except (TypeError, ValueError):
+                        continue
+                    if 0 <= hr <= 3 and 0 <= hc <= 6 and hc != 3:
+                        has_valid = True
+                        break
+            if not has_valid:
+                return False, "Không có ô tướng lệch cánh hợp lệ để lật sân (MIRROR_BOARD)"
 
-        # 4) Protect 3★ carries, itemized units, and unidentified ('unknown') units from accidental sell
+        # 4) Protect 3★ carries, itemized units, unverified board units & unidentified ('unknown') units from accidental sell
         elif at in (ActionType.SELL_BENCH, ActionType.SELL_BOARD):
             allow_item_holder = bool(p.get("allow_item_holder", False))
             if at == ActionType.SELL_BENCH:
-                u = bench.get(str(p.get("bench_idx", -1)))
+                b_idx_int = int(p.get("bench_idx", -1))
+                if not (0 <= b_idx_int <= 8):
+                    return False, f"Ô hàng chờ không hợp lệ: {b_idx_int}"
+                u = bench.get(str(b_idx_int))
+                if u is None and bool(bench):
+                    return False, f"Ô hàng chờ #{b_idx_int + 1} trống — không có tướng để bán"
             else:
-                u = board.get(f"{p.get('row', -1)},{p.get('col', -1)}")
+                if bool(p.get("lock_board_units")):
+                    return False, "Khóa tướng trên sân (No Scout No Pivot) — không thể bán tướng trên sân!"
+                r, c = int(p.get("row", -1)), int(p.get("col", -1))
+                if not (0 <= r <= 3 and 0 <= c <= 6):
+                    return False, f"Tọa độ hex không hợp lệ: ({r},{c})"
+                u = board.get(f"{r},{c}")
+                if u is None and bool(board):
+                    return False, f"Ô sân ({r},{c}) trống — không có tướng để bán"
             if u:
+                if at == ActionType.SELL_BOARD and u.get("identity_verified", True) is False:
+                    return False, f"Cấm bán tướng sân chưa xác minh danh tính ({u.get('key')})!"
                 uk_sell = str(u.get("key") or "").strip().lower()
                 if not uk_sell or uk_sell == "unknown":
                     return False, "Cấm bán tướng chưa rõ danh tính (unknown) — tránh bán nhầm tướng 2★/3★ slowroll!"
                 if int(u.get("star", 1)) >= 3:
                     return False, f"Bảo vệ tướng 3★ ({u.get('key')}) — cấm bán!"
-                if (u.get("items") or []) and not allow_item_holder:
+                u_items = u.get("items") or []
+                if u_items and not allow_item_holder:
                     return False, f"Bảo vệ tướng đang cầm đồ ({u.get('key')}) — cấm bán!"
+                if u_items and allow_item_holder:
+                    n_return = ActionInvariantValidator._effective_returned_item_count(u_items)
+                    if len(items) + n_return > 10:
+                        return False, f"Kho đồ không đủ chỗ trống ({len(items)}/10) để nhận {n_return} món khi bán tướng!"
 
-        # 5) Item slot bounds, Thief's Gloves empty-unit rule & Magnetic Remover item-bench overflow guard (max 10 slots!)
+        # 5) Item slot bounds, Thief's Gloves & 3/3 item-cap rules, and Magnetic Remover / Reforger overflow guards (max 10 slots!)
         elif at in (ActionType.EQUIP_ITEM, ActionType.OPEN_ANVIL):
             slot_idx = int(p.get("slot_idx", -1))
             if not (0 <= slot_idx <= 9):
                 return False, f"Ô kho đồ không hợp lệ: {slot_idx}"
-            if at == ActionType.EQUIP_ITEM:
-                ik_eq = str(p.get("item_key") or "").lower().replace("_", "").replace(" ", "")
-                if ik_eq in ("thiefsgloves", "thiefsglovesradiant"):
-                    zone = p.get("zone", "board")
-                    loc = p.get("loc")
-                    u = (
-                        board.get(f"{loc[0]},{loc[1]}")
-                        if (zone == "board" and isinstance(loc, (list, tuple)) and len(loc) == 2)
-                        else bench.get(str(loc))
-                    )
-                    if u and (u.get("items") or []):
+            if at == ActionType.OPEN_ANVIL:
+                if p.get("loc") is not None:
+                    u_anvil = ActionInvariantValidator._lookup_unit(board, bench, p.get("zone", "board"), p.get("loc"))
+                    if u_anvil is None:
+                        return False, f"Ô mục tiêu ({p.get('zone', 'board')}:{p.get('loc')}) trống — không thể dùng vật phẩm!"
+                    ik_anv = normalize_item_key(str(p.get("item_key") or ""))
+                    if not ik_anv:
+                        for i_it, it in enumerate(items):
+                            if int(it.get("slot", i_it)) == slot_idx:
+                                ik_anv = normalize_item_key(str(it.get("key") or ""))
+                                break
+                    if ik_anv == "masterworkupgrade":
+                        if len(items) > 9:
+                            return False, f"Kho đồ quá đầy ({len(items)}/10) — cần ≤9 món để dùng Nâng Cấp Tuyệt Phẩm!"
+                        u_anv_items = [
+                            normalize_item_key(str(x))
+                            for x in (u_anvil.get("items") or [])
+                            if normalize_item_key(str(x))
+                        ]
+                        has_craftable = any(
+                            x in ITEM_TO_RECIPE
+                            and "radiant" not in x
+                            and "emblem" not in x
+                            and x not in TACTICIAN_ITEMS
+                            for x in u_anv_items
+                        )
+                        if not has_craftable:
+                            return False, f"Tướng ({u_anvil.get('key')}) không có trang bị hoàn chỉnh thường để Nâng Cấp Tuyệt Phẩm!"
+            elif at == ActionType.EQUIP_ITEM:
+                raw_ik_eq = str(p.get("item_key") or "")
+                if not raw_ik_eq:
+                    for i_it, it in enumerate(items):
+                        if int(it.get("slot", i_it)) == slot_idx:
+                            raw_ik_eq = str(it.get("key") or "")
+                            break
+                ik_eq = normalize_item_key(raw_ik_eq)
+                if is_non_equippable_special_item(raw_ik_eq) or is_non_equippable_special_item(ik_eq):
+                    return False, f"Vật phẩm đặc biệt ({raw_ik_eq or ik_eq}) không thể lắp lên tướng!"
+                u = ActionInvariantValidator._lookup_unit(board, bench, p.get("zone", "board"), p.get("loc"))
+                if u:
+                    u_items_norm = [
+                        normalize_item_key(str(x))
+                        for x in (u.get("items") or [])
+                        if normalize_item_key(str(x))
+                    ]
+                    if any(x in ("thiefsgloves", "thiefsglovesradiant") for x in u_items_norm):
+                        return False, "Tướng đã đeo Găng Đạo Tặc — không thể lắp thêm trang bị!"
+                    if ik_eq in ("thiefsgloves", "thiefsglovesradiant") and u_items_norm:
                         return False, "Găng Đạo Tặc chỉ lắp được lên tướng chưa có trang bị nào (0/3 đồ)!"
+                    if ik_eq == "sparringgloves" and "sparringgloves" in u_items_norm and len(u_items_norm) > 1:
+                        return False, "Găng Đạo Tặc chỉ ghép được trên tướng chưa có trang bị khác!"
+                    base_eq = ActionInvariantValidator._base_item_key(ik_eq)
+                    u_bases = [ActionInvariantValidator._base_item_key(x) for x in u_items_norm]
+                    if base_eq and base_eq in UNIQUE_PER_CHAMP_ITEMS and base_eq in u_bases:
+                        return False, f"Tướng ({u.get('key')}) đã có trang bị duy nhất ({base_eq}) — không thể lắp trùng!"
+                    if ik_eq and "emblem" in ik_eq and (ik_eq in u_items_norm or base_eq in u_bases):
+                        return False, f"Tướng ({u.get('key')}) đã mang Ấn ({ik_eq}) — không thể lắp trùng!"
+                    if len(u_items_norm) >= 3:
+                        can_combine = (
+                            ik_eq in BASE_COMPONENTS_VI
+                            and any(x in BASE_COMPONENTS_VI for x in u_items_norm)
+                        )
+                        if not can_combine:
+                            return False, f"Tướng ({u.get('key')}) đã đủ 3/3 trang bị!"
         elif at == ActionType.CRAFT_BIS_PAIR:
             sa = int(p.get("slot_a", -1))
             sb = int(p.get("slot_b", -1))
             if not (0 <= sa <= 9 and 0 <= sb <= 9) or sa == sb:
                 return False, f"Cặp ô kho đồ không hợp lệ: ({sa}, {sb})"
+            ik_craft = normalize_item_key(str(p.get("item_key") or ""))
+            if not ik_craft:
+                slot_keys: Dict[int, str] = {}
+                for i_it, it in enumerate(items):
+                    slot_keys[int(it.get("slot", i_it))] = normalize_item_key(str(it.get("key") or ""))
+                if slot_keys.get(sa) == "sparringgloves" and slot_keys.get(sb) == "sparringgloves":
+                    ik_craft = "thiefsgloves"
+            u = ActionInvariantValidator._lookup_unit(board, bench, p.get("zone", "board"), p.get("loc"))
+            if u:
+                u_items_norm = [
+                    normalize_item_key(str(x))
+                    for x in (u.get("items") or [])
+                    if normalize_item_key(str(x))
+                ]
+                if any(x in ("thiefsgloves", "thiefsglovesradiant") for x in u_items_norm):
+                    return False, "Tướng đã đeo Găng Đạo Tặc — không thể ghép thêm trang bị!"
+                if ik_craft in ("thiefsgloves", "thiefsglovesradiant") and u_items_norm:
+                    return False, "Găng Đạo Tặc chỉ lắp được lên tướng chưa có trang bị nào (0/3 đồ)!"
+                base_craft = ActionInvariantValidator._base_item_key(ik_craft)
+                u_bases = [ActionInvariantValidator._base_item_key(x) for x in u_items_norm]
+                if base_craft and base_craft in UNIQUE_PER_CHAMP_ITEMS and base_craft in u_bases:
+                    return False, f"Tướng ({u.get('key')}) đã có trang bị duy nhất ({base_craft}) — không thể ghép trùng!"
+                if ik_craft and "emblem" in ik_craft and (ik_craft in u_items_norm or base_craft in u_bases):
+                    return False, f"Tướng ({u.get('key')}) đã mang Ấn ({ik_craft}) — không thể ghép trùng!"
+                if len(u_items_norm) >= 3:
+                    return False, f"Tướng ({u.get('key')}) đã đủ 3/3 trang bị!"
         elif at == ActionType.USE_REFORGER:
             if "slot_idx" in p and not (0 <= int(p.get("slot_idx", -1)) <= 9):
                 return False, f"Ô kho đồ không hợp lệ: {p.get('slot_idx')}"
             zone = p.get("zone", "board")
             loc = p.get("loc")
-            u = (
-                board.get(f"{loc[0]},{loc[1]}")
-                if (zone == "board" and isinstance(loc, (list, tuple)) and len(loc) == 2)
-                else bench.get(str(loc))
-            )
-            n_held = len((u or {}).get("items") or [])
+            u = ActionInvariantValidator._lookup_unit(board, bench, zone, loc)
+            n_held = ActionInvariantValidator._effective_returned_item_count((u or {}).get("items") or [])
             if loc is not None and n_held < 1:
                 return False, "Tướng không có trang bị để dùng Búa Rèn!"
             # Conservative check (len(items) + n_held > 10) handles stacked x2+ Reforgers whose slot is not freed
@@ -243,17 +509,15 @@ class ActionInvariantValidator:
                 return False, f"Ô kho đồ không hợp lệ: {p.get('slot_idx')}"
             zone = p.get("zone", "board")
             loc = p.get("loc")
-            u = (
-                board.get(f"{loc[0]},{loc[1]}")
-                if (zone == "board" and isinstance(loc, (list, tuple)) and len(loc) == 2)
-                else bench.get(str(loc))
-            )
-            n_held = len((u or {}).get("items") or [])
+            u = ActionInvariantValidator._lookup_unit(board, bench, zone, loc)
+            n_held = ActionInvariantValidator._effective_returned_item_count((u or {}).get("items") or [])
+            if loc is not None and n_held < 1:
+                return False, "Tướng không có trang bị để dùng Nam Châm!"
             # Conservative check (len(items) + n_held > 10) handles stacked x2+ Removers whose slot is not freed
             if len(items) + n_held > 10:
                 return False, f"Kho đồ không đủ chỗ trống ({len(items)}/10) để gỡ {n_held} món!"
 
-        # 6) Duplicator tier legality check (Small <=2g, Lesser <=3g, Large 1-5g)
+        # 6) Duplicator tier legality & 9/9 bench merge guard (Small <=2g, Lesser <=3g, Large 1-5g)
         elif at == ActionType.USE_DUPLICATOR:
             if "slot_idx" in p and not (0 <= int(p.get("slot_idx", -1)) <= 9):
                 return False, f"Ô kho đồ không hợp lệ: {p.get('slot_idx')}"
@@ -263,6 +527,15 @@ class ActionInvariantValidator:
                 return False, f"Máy Nhân Bản Cỡ Bé chỉ dùng cho tướng ≤2v (tướng {unit_cost}v)!"
             if "lesser" in dup_key and unit_cost > 3:
                 return False, f"Máy Nhân Bản Thường chỉ dùng cho tướng ≤3v (tướng {unit_cost}v)!"
+            if len(bench) >= 9:
+                ck_dup = normalize_champ_key(str(p.get("champ_key") or ""))
+                if not ck_dup and p.get("loc") is not None:
+                    u_dup = ActionInvariantValidator._lookup_unit(board, bench, p.get("zone", "board"), p.get("loc"))
+                    if u_dup:
+                        ck_dup = normalize_champ_key(str(u_dup.get("key") or ""))
+                c1, c2 = ActionInvariantValidator._count_copies(board, bench, ck_dup)
+                if not ((c1 >= 2) or (c2 >= 2 and c1 >= 2)):
+                    return False, "Hàng chờ đã đầy 9/9 — Máy Nhân Bản chỉ dùng được khi đủ ghép sao tức thì!"
 
         # 7) Augment / Armory bounds & Augment Reroll safety guards
         elif at in (ActionType.PICK_AUGMENT, ActionType.REROLL_AUGMENT):

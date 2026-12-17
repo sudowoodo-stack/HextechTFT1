@@ -2,8 +2,38 @@
 
 from __future__ import annotations
 
+import ctypes
 import re
+import sys
 from typing import Any, Dict, List, Optional, Tuple
+
+if sys.platform == "win32":
+    from ctypes import wintypes
+
+    class _WIN32_RECT(ctypes.Structure):
+        _fields_ = [
+            ("left", wintypes.LONG),
+            ("top", wintypes.LONG),
+            ("right", wintypes.LONG),
+            ("bottom", wintypes.LONG),
+        ]
+
+    class _MONITORINFOEXW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("rcMonitor", _WIN32_RECT),
+            ("rcWork", _WIN32_RECT),
+            ("dwFlags", wintypes.DWORD),
+            ("szDevice", wintypes.WCHAR * 32),
+        ]
+
+    _MONITOR_ENUM_PROC = ctypes.WINFUNCTYPE(
+        wintypes.BOOL,
+        wintypes.HMONITOR,
+        wintypes.HDC,
+        ctypes.POINTER(_WIN32_RECT),
+        wintypes.LPARAM,
+    )
 
 from PySide6.QtCore import QPointF, QRect, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QGuiApplication, QLinearGradient, QPainter, QPen
@@ -13,6 +43,45 @@ from ..config import BotConfig
 from ..data.game_constants import BASE_COMPONENTS_VI, ITEM_VI_NAMES, strip_accents
 from ..engine.bot_runner import BotRunner
 from ..theme import TIER_COLORS, apply_win32_click_through
+
+
+def _get_win32_monitor_rects() -> List[Tuple[str, int, int, int, int]]:
+    """Return [(device_name, left, top, width, height), ...] in Win32 physical pixels."""
+    if sys.platform != "win32":
+        return []
+    monitors: List[Tuple[str, int, int, int, int]] = []
+    try:
+        user32 = ctypes.windll.user32
+        get_monitor_info = user32.GetMonitorInfoW
+        get_monitor_info.argtypes = [wintypes.HMONITOR, ctypes.c_void_p]
+        get_monitor_info.restype = wintypes.BOOL
+
+        enum_monitors = user32.EnumDisplayMonitors
+        enum_monitors.argtypes = [wintypes.HDC, ctypes.c_void_p, _MONITOR_ENUM_PROC, wintypes.LPARAM]
+        enum_monitors.restype = wintypes.BOOL
+
+        def _cb(hmon, _hdc, lprect, _lparam) -> bool:
+            mi = _MONITORINFOEXW()
+            mi.cbSize = ctypes.sizeof(_MONITORINFOEXW)
+            if get_monitor_info(hmon, ctypes.byref(mi)):
+                r = mi.rcMonitor
+                w = int(r.right - r.left)
+                h = int(r.bottom - r.top)
+                if w > 0 and h > 0:
+                    monitors.append((str(mi.szDevice or ""), int(r.left), int(r.top), w, h))
+            elif lprect:
+                r = lprect.contents
+                w = int(r.right - r.left)
+                h = int(r.bottom - r.top)
+                if w > 0 and h > 0:
+                    monitors.append(("", int(r.left), int(r.top), w, h))
+            return True
+
+        cb = _MONITOR_ENUM_PROC(_cb)
+        enum_monitors(None, None, cb, 0)
+    except Exception:
+        return []
+    return monitors
 
 
 class _ClickThroughLayer(QWidget):
@@ -25,6 +94,7 @@ class _ClickThroughLayer(QWidget):
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
             | Qt.WindowType.WindowTransparentForInput
+            | Qt.WindowType.WindowDoesNotAcceptFocus
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
@@ -35,6 +105,94 @@ class _ClickThroughLayer(QWidget):
         cx = left + width // 2
         cy = top + height // 2
         screens = QGuiApplication.screens()
+
+        # Windows mixed-DPI multi-monitor path: resolve true physical monitor origin via Win32 EnumDisplayMonitors
+        plat = (QGuiApplication.platformName() or "").lower()
+        if screens and plat not in ("offscreen", "minimal", "minimalegl"):
+            win_monitors = _get_win32_monitor_rects()
+            if win_monitors:
+                hit_mon_idx: Optional[int] = None
+                nearest_mon_idx: Optional[int] = None
+                nearest_mon_dist_sq: Optional[int] = None
+                for idx, (_dev, ml, mt, mw, mh) in enumerate(win_monitors):
+                    if ml <= cx < ml + mw and mt <= cy < mt + mh:
+                        hit_mon_idx = idx
+                        break
+                    dx = 0 if ml <= cx <= ml + mw else (ml - cx if cx < ml else cx - (ml + mw))
+                    dy = 0 if mt <= cy <= mt + mh else (mt - cy if cy < mt else cy - (mt + mh))
+                    d2 = dx * dx + dy * dy
+                    if nearest_mon_dist_sq is None or d2 < nearest_mon_dist_sq:
+                        nearest_mon_dist_sq = d2
+                        nearest_mon_idx = idx
+
+                mon_idx = hit_mon_idx if hit_mon_idx is not None else nearest_mon_idx
+                if mon_idx is not None:
+                    dev_name, phys_l, phys_t, phys_w, phys_h = win_monitors[mon_idx]
+                    matched_scr = None
+
+                    # 1) Exact match by Win32 display device name (e.g. \\.\DISPLAY1)
+                    if dev_name:
+                        dev_norm = dev_name.strip().lower()
+                        for s in screens:
+                            if (s.name() or "").strip().lower() == dev_norm:
+                                matched_scr = s
+                                break
+
+                    # 2) Match by physical pixel resolution round(geo.width()*dpr) x round(geo.height()*dpr)
+                    if matched_scr is None:
+                        size_matches = []
+                        for s_idx, s in enumerate(screens):
+                            g = s.geometry()
+                            s_dpr = max(1.0, float(s.devicePixelRatio() or 1.0))
+                            sw = int(round(g.width() * s_dpr))
+                            sh = int(round(g.height() * s_dpr))
+                            if abs(sw - phys_w) <= 2 and abs(sh - phys_h) <= 2:
+                                size_matches.append((s_idx, s))
+                        if len(size_matches) == 1:
+                            matched_scr = size_matches[0][1]
+                        elif len(size_matches) > 1:
+                            for _si, s in size_matches:
+                                g = s.geometry()
+                                if g.x() == phys_l and g.y() == phys_t:
+                                    matched_scr = s
+                                    break
+                            if matched_scr is None and phys_l == 0 and phys_t == 0:
+                                prim = QGuiApplication.primaryScreen()
+                                if any(s is prim for _si, s in size_matches):
+                                    matched_scr = prim
+                            if matched_scr is None:
+                                for si, s in size_matches:
+                                    if si == mon_idx:
+                                        matched_scr = s
+                                        break
+                            if matched_scr is None:
+                                matched_scr = min(
+                                    (s for _si, s in size_matches),
+                                    key=lambda s: (s.geometry().x() - phys_l) ** 2 + (s.geometry().y() - phys_t) ** 2,
+                                )
+
+                    # 3) Fallback by monitor index order when screen counts align on real display backends
+                    if (
+                        matched_scr is None
+                        and len(screens) == len(win_monitors)
+                        and 0 <= mon_idx < len(screens)
+                        and any((s.name() or "").strip() for s in screens)
+                    ):
+                        matched_scr = screens[mon_idx]
+
+                    if matched_scr is not None:
+                        geo = matched_scr.geometry()
+                        dpr = max(1.0, float(matched_scr.devicePixelRatio() or 1.0))
+                        lx = geo.x() + int(round((left - phys_l) / dpr))
+                        ly = geo.y() + int(round((top - phys_t) / dpr))
+                        lw = max(1, int(round(width / dpr)))
+                        lh = max(1, int(round(height / dpr)))
+                        if self.windowHandle() is not None:
+                            self.windowHandle().setScreen(matched_scr)
+                        self.setGeometry(lx, ly, lw, lh)
+                        return dpr
+
+        # Fallback Qt-only screen mapping (offscreen / headless / non-Windows / unmatched)
         target_scr = None
         nearest_scr = None
         nearest_dist_sq: Optional[int] = None
@@ -321,14 +479,38 @@ class ItemCraftHUD(_ClickThroughLayer):
         p.setPen(QColor("#7DD3FC"))
         p.drawText(int(10 * ui_sc), int(18 * ui_sc), "⚒️ GỢI Ý GHÉP / LẮP ĐỒ")
 
-        p.setFont(QFont("Segoe UI", max(7, int(round(8 * ui_sc))), QFont.Weight.DemiBold))
+        row_font = QFont("Segoe UI", max(7, int(round(8 * ui_sc))), QFont.Weight.DemiBold)
+        p.setFont(row_font)
+        fm = QFontMetrics(row_font)
+        max_txt_w = max(80, int(self.width() - 18 * ui_sc))
         for i, a in enumerate(self._advice):
+            if not isinstance(a, dict):
+                continue
             y = int((38 + i * 26) * ui_sc)
-            comps = a.get("components") or []
+            tag = str(a.get("tag") or "GỢI Ý").strip()
+            tag_up = tag.upper()
+            champ_name = str(a.get("champ_name") or "").strip()
+            item_name = str(a.get("item_name") or a.get("reason") or a.get("text") or "").strip()
+            comps = [str(c) for c in (a.get("components") or []) if c]
             comp_str = " + ".join(BASE_COMPONENTS_VI.get(c, c)[:7] for c in comps)
-            txt = f"[{a['tag']}] {a['champ_name']} ← {a['item_name']}" + (f" ({comp_str})" if comp_str else "")
-            p.setPen(QColor("#6EE7B7") if "BIS" in a["tag"] else QColor("#FDE68A"))
-            p.drawText(int(10 * ui_sc), y, txt[:48])
+
+            if champ_name and item_name:
+                body = f"{champ_name} ← {item_name}"
+            elif item_name:
+                body = item_name
+            elif champ_name:
+                body = champ_name
+            else:
+                body = "Giữ mảnh chờ xoay BIS đầu vòng" if "PANDORA" in tag_up else ""
+
+            txt = (f"[{tag}] {body}".strip() + (f" ({comp_str})" if comp_str else "")).strip()
+            if tag_up == "PANDORA" or "PANDORA" in tag_up:
+                p.setPen(QColor("#C084FC"))
+            elif "BIS" in tag_up:
+                p.setPen(QColor("#6EE7B7"))
+            else:
+                p.setPen(QColor("#FDE68A"))
+            p.drawText(int(10 * ui_sc), y, fm.elidedText(txt, Qt.TextElideMode.ElideRight, max_txt_w))
 
 
 # ---------------------------------------------------------------------------

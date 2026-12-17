@@ -8,13 +8,15 @@ import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from ..config import CACHE_DIR, ICONS_AUGMENT_DIR, ICONS_CHAMP_DIR, ICONS_ITEM_DIR, ensure_dirs
 from .augment_data import AugmentCatalog, AugmentInfo, CompAugmentRec, META_TIER_RANK
 from .game_constants import (
+    BASE_COMPONENTS_VI,
     POOL_SIZES,
     classify_champion_role,
     normalize_champ_key,
@@ -84,6 +86,7 @@ class MetaComp:
     comp_augments: Dict[str, str] = field(default_factory=dict)
     comp_augment_distance: float = 1.0
     recommended_augments: List[CompAugmentRec] = field(default_factory=list)
+    comp_augment_stats: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
     @property
     def tier(self) -> str:
@@ -141,10 +144,14 @@ def assign_unique_board_slots(
     pos_map: Dict[str, List[Tuple[int, int]]],
     champs: List[str],
     mirror_side: bool = False,
+    frontline_keys: Optional[set[str]] = None,
 ) -> Dict[Tuple[int, int], str]:
     """Assign non-overlapping #1 hex cells for a comp's champions."""
     used: set[Tuple[int, int]] = set()
     assigned: Dict[Tuple[int, int], str] = {}
+    norm_frontline: Optional[set[str]] = None
+    if frontline_keys is not None:
+        norm_frontline = set(frontline_keys) | {normalize_champ_key(k) for k in frontline_keys}
     for ck in champs:
         candidates = pos_map.get(ck, [])
         chosen: Optional[Tuple[int, int]] = None
@@ -154,15 +161,21 @@ def assign_unique_board_slots(
                 chosen = (r, mc)
                 break
         if chosen is None:
-            # Fallback empty slot
-            for r in range(4):
-                for c in range(7):
+            # Role-aware fallback empty slot so squishy backline carries never fall back into frontline row 0
+            if norm_frontline is not None and ck not in norm_frontline and normalize_champ_key(ck) not in norm_frontline:
+                row_order = (3, 2, 1, 0)
+                col_order = (6, 0, 5, 1, 4, 2, 3) if mirror_side else (0, 6, 1, 5, 2, 4, 3)
+            else:
+                row_order = (0, 1, 2, 3)
+                col_order = (3, 2, 4, 1, 5, 0, 6)
+            for r in row_order:
+                for c in col_order:
                     if (r, c) not in used:
                         chosen = (r, c)
                         break
-                if chosen:
+                if chosen is not None:
                     break
-        if chosen:
+        if chosen is not None:
             used.add(chosen)
             assigned[chosen] = ck
     return assigned
@@ -186,7 +199,7 @@ class MetaTFTDatabase:
         self.champions: Dict[str, ChampionInfo] = {}
         self.code_to_champ: Dict[str, str] = {}
         self.traits_map: Dict[str, str] = {}  # apiName -> display name
-        self.trait_breakpoints: Dict[str, List[int]] = {}  # trait name / apiName -> sorted [minUnits >= 2]
+        self.trait_breakpoints: Dict[str, List[int]] = {}  # trait name / apiName -> sorted [minUnits >= 1]
         self.all_traits_vi: List[str] = []
         self.items_map: Dict[str, Dict[str, Any]] = {}
         self.augment_catalog: AugmentCatalog = AugmentCatalog()
@@ -196,6 +209,8 @@ class MetaTFTDatabase:
         self.tft_set: str = f"TFTSet{season}"
         self._comp_details_cache: Dict[str, Dict[str, Any]] = {}
         self._session = requests.Session()
+        self._session.mount("https://", HTTPAdapter(pool_connections=16, pool_maxsize=16))
+        self._session.mount("http://", HTTPAdapter(pool_connections=16, pool_maxsize=16))
         self._session.headers.update(HEADERS)
 
     # ---- Cache paths ----
@@ -232,7 +247,9 @@ class MetaTFTDatabase:
         raw: Optional[Dict[str, Any]] = None
         if not force_online and cache_p.exists():
             try:
-                raw = json.loads(cache_p.read_text(encoding="utf-8"))
+                age_s = time.time() - cache_p.stat().st_mtime
+                if age_s < 3600 * 24:
+                    raw = json.loads(cache_p.read_text(encoding="utf-8"))
             except Exception:
                 raw = None
 
@@ -265,6 +282,7 @@ class MetaTFTDatabase:
 
         # Traits
         trait_names_set: set[str] = set()
+        trait_disp_to_api: Dict[str, str] = {}
         for t in raw.get("traits", []):
             api = t.get("apiName", "")
             name = t.get("name", api)
@@ -274,12 +292,16 @@ class MetaTFTDatabase:
                 # Also index without trailing season digits
                 short_api = re.sub(r"\d+$", "", api)
                 new_traits_map.setdefault(short_api, name)
+                if name:
+                    trait_disp_to_api.setdefault(strip_accents(str(name)).lower().strip(), api)
+                if en_name:
+                    trait_disp_to_api.setdefault(strip_accents(str(en_name)).lower().strip(), api)
             if name:
                 trait_names_set.add(name)
             bps = sorted({
                 int(eff.get("minUnits") or 0)
                 for eff in (t.get("effects") or [])
-                if isinstance(eff, dict) and int(eff.get("minUnits") or 0) >= 2
+                if isinstance(eff, dict) and int(eff.get("minUnits") or 0) >= 1
             })
             if bps:
                 if name:
@@ -305,13 +327,43 @@ class MetaTFTDatabase:
             ck = normalize_champ_key(api_name or asset)
             if not ck:
                 continue
-            # Prefer shopUnit=True if duplicates exist
-            if ck in new_champs and not u.get("shopUnit", False):
-                continue
+            code = str(u.get("code") or "").lower().strip()
+            raw_trait_apis: List[str] = [str(ta).strip() for ta in (u.get("traitApiNames") or []) if str(ta).strip()]
+            if not raw_trait_apis and traits:
+                for tr_disp in traits:
+                    tr_s = str(tr_disp).strip()
+                    if not tr_s:
+                        continue
+                    mapped_api = (
+                        tr_s
+                        if tr_s in new_traits_map
+                        else trait_disp_to_api.get(strip_accents(tr_s).lower())
+                    )
+                    if mapped_api and mapped_api not in raw_trait_apis:
+                        raw_trait_apis.append(mapped_api)
+            prev = new_champs.get(ck)
+            if prev is not None:
+                # Dual-form champions (e.g. DA_AkaliKDA19 + DA_Akali_TrueDamage19 sharing key 'akali'):
+                # preserve order-preserving union of traits & trait_api_names instead of discarding first form.
+                merged_traits = list(prev.traits)
+                for tr in traits:
+                    if tr and tr not in merged_traits:
+                        merged_traits.append(tr)
+                merged_trait_apis = list(prev.trait_api_names)
+                for ta in raw_trait_apis:
+                    if ta and ta not in merged_trait_apis:
+                        merged_trait_apis.append(ta)
+                if not u.get("shopUnit", False):
+                    prev.traits = merged_traits
+                    prev.trait_api_names = merged_trait_apis
+                    if code:
+                        new_code_to_champ[code] = ck
+                    continue
+                traits = merged_traits
+                raw_trait_apis = merged_trait_apis
             stats = u.get("stats") or {}
             atk_range = int(stats.get("range") or 1)
             role = classify_champion_role(u.get("role") or "", traits, atk_range)
-            code = str(u.get("code") or "").lower().strip()
             icon_p = ICONS_CHAMP_DIR / f"{ck}.png"
             info = ChampionInfo(
                 key=ck,
@@ -322,11 +374,11 @@ class MetaTFTDatabase:
                 cost=cost,
                 pool_size=int(u.get("poolCount") or POOL_SIZES.get(cost, 9)),
                 traits=list(traits),
-                trait_api_names=list(u.get("traitApiNames") or []),
+                trait_api_names=raw_trait_apis,
                 role=role,
                 attack_range=atk_range,
-                planner_code=code,
-                icon_path=icon_p if icon_p.exists() else None,
+                planner_code=code or (prev.planner_code if prev is not None else ""),
+                icon_path=icon_p if icon_p.exists() else (prev.icon_path if prev is not None else None),
             )
             new_champs[ck] = info
             if code:
@@ -344,7 +396,11 @@ class MetaTFTDatabase:
                 "name": it.get("name") or it.get("en_name") or ik,
                 "en_name": it.get("en_name") or it.get("name") or ik,
                 "desc": _clean_desc(it.get("desc") or ""),
-                "composition": [normalize_item_key(c) for c in (it.get("composition") or [])],
+                "composition": [normalize_item_key(c) for c in (it.get("composition") or []) if normalize_item_key(c)],
+                "incompatible_traits": list(it.get("incompatibleTraits") or it.get("incompatible_traits") or []),
+                "associated_traits": list(it.get("associatedTraits") or it.get("associated_traits") or []),
+                "tags": list(it.get("tags") or []),
+                "unique": bool(it.get("unique", False)),
                 "asset": api.lower(),
             }
 
@@ -453,8 +509,129 @@ class MetaTFTDatabase:
         return attached > 0
 
     def resolve_augment(self, raw: str, stage: str = "", rarity: str = "") -> Optional[AugmentInfo]:
-        """Resolve an augment by uid, apiName, legacy TFT*_Augment_* ID, or VI/EN title."""
-        return self.augment_catalog.resolve(raw, stage=stage, tier=rarity)
+        """Resolve an augment by uid, apiName, legacy TFT*_Augment_* ID, or VI/EN title (stage-aware)."""
+        hit = self.augment_catalog.resolve(raw, stage=stage, tier=rarity)
+        if hit is not None or not self.augments:
+            return hit
+        # Stage-aware fallback when self.augments is populated directly without rebuilding self.augment_catalog
+        raw_s = (raw or "").strip()
+        if not raw_s:
+            return None
+        raw_low = raw_s.lower()
+        st_s = (stage or "").strip()
+        rar_low = (rarity or "").strip().lower()
+        st_bucket = ""
+        m_st = re.match(r"^\s*(\d+)\s*[-–:]\s*(\d+)\s*$", st_s)
+        if m_st:
+            s_num = int(m_st.group(1))
+            st_bucket = "2-1" if s_num <= 2 else ("3-2" if s_num == 3 else "4-2")
+        cands = [
+            a for a in self.augments
+            if (getattr(a, "uid", "") or "").lower() == raw_low
+            or (a.api_name or "").lower() == raw_low
+            or (a.name or "").strip().lower() == raw_low
+            or (a.en_name or "").strip().lower() == raw_low
+        ]
+        if not cands:
+            return None
+        if len(cands) == 1:
+            return cands[0]
+
+        def _cand_key(a: AugmentInfo) -> Tuple[int, int, int]:
+            st_score = 0
+            if st_s:
+                stages = list(getattr(a, "available_stages", None) or getattr(a, "rounds", None) or [])
+                if st_s in stages:
+                    st_score = 3
+                elif st_bucket and st_bucket in stages:
+                    st_score = 2
+                elif callable(getattr(a, "available_at_stage", None)) and a.available_at_stage(st_s):
+                    st_score = 1
+                elif stages:
+                    st_score = -1
+            rar_score = 1 if (rar_low and (a.tier or "").lower() == rar_low) else 0
+            elig = 1 if getattr(a, "is_catalog_eligible", True) else 0
+            return (elig, rar_score, st_score)
+
+        cands.sort(key=_cand_key, reverse=True)
+        return cands[0]
+
+    def get_emblem_incompatible_traits(self, item_key: str) -> Set[str]:
+        """Return Riot trait API names incompatible with equipping this item (e.g. Emblem trait)."""
+        ik = normalize_item_key(item_key)
+        if not ik:
+            return set()
+        it = self.items_map.get(ik)
+        if not it:
+            return set()
+        incompat = [str(t).strip() for t in (it.get("incompatible_traits") or []) if str(t).strip()]
+        if not incompat:
+            tags = [str(tag).lower() for tag in (it.get("tags") or [])]
+            is_emblem = "emblem" in ik or any("emblem" in tag for tag in tags)
+            if is_emblem:
+                incompat = [str(t).strip() for t in (it.get("associated_traits") or []) if str(t).strip()]
+        return set(incompat)
+
+    def champ_has_incompatible_trait(self, champ_key: str, item_key: str) -> bool:
+        """Return True if champion already natively has a trait incompatible with item_key (e.g. same Emblem)."""
+        incompat = self.get_emblem_incompatible_traits(item_key)
+        if not incompat:
+            return False
+        ck = normalize_champ_key(champ_key)
+        ch = self.champions.get(ck) or self.champions.get(champ_key)
+        if ch is None:
+            return False
+
+        # 1) Direct case-insensitive Riot trait API name intersection
+        incompat_low = {t.lower() for t in incompat}
+        champ_apis_low = {str(t).strip().lower() for t in (ch.trait_api_names or []) if str(t).strip()}
+        if champ_apis_low & incompat_low:
+            return True
+
+        # 2) Localized display-name fallback via traits_map (works even when champion only stores display traits)
+        champ_disp_norm = {
+            strip_accents(str(t)).lower().strip()
+            for t in (ch.traits or [])
+            if str(t).strip()
+        }
+        if not champ_disp_norm:
+            return False
+
+        traits_map_ci: Optional[Dict[str, str]] = None
+        for t_api in incompat:
+            disp = self.traits_map.get(t_api)
+            if not disp:
+                short_api = re.sub(r"\d+$", "", t_api)
+                disp = self.traits_map.get(short_api)
+            if not disp:
+                if traits_map_ci is None:
+                    traits_map_ci = {str(k).lower(): str(v) for k, v in self.traits_map.items()}
+                disp = traits_map_ci.get(t_api.lower()) or traits_map_ci.get(re.sub(r"\d+$", "", t_api).lower())
+            if disp and strip_accents(str(disp)).lower().strip() in champ_disp_norm:
+                return True
+            if strip_accents(t_api).lower().strip() in champ_disp_norm:
+                return True
+        return False
+
+    def get_dynamic_emblem_recipes(self) -> Dict[Tuple[str, str], str]:
+        """Extract all 2-component craftable Emblem recipes {(comp_a, comp_b): item_key} from items_map."""
+        recipes: Dict[Tuple[str, str], str] = {}
+        for ik, it in self.items_map.items():
+            comp = [normalize_item_key(c) for c in (it.get("composition") or []) if normalize_item_key(c)]
+            if len(comp) != 2 or comp[0] not in BASE_COMPONENTS_VI or comp[1] not in BASE_COMPONENTS_VI:
+                continue
+            tags = [str(tag).lower() for tag in (it.get("tags") or [])]
+            is_emblem = (
+                "emblem" in ik
+                or any("emblem" in tag for tag in tags)
+                or bool(it.get("incompatible_traits"))
+                or bool(it.get("associated_traits"))
+            )
+            if not is_emblem:
+                continue
+            pair = (comp[0], comp[1]) if comp[0] <= comp[1] else (comp[1], comp[0])
+            recipes[pair] = ik
+        return recipes
 
     def _load_comps(self, force_online: bool = False) -> bool:
         cache_p = self._comps_cache_path()
@@ -689,7 +866,8 @@ class MetaTFTDatabase:
                 _merge_comp_augment_tier(merged_comp_augs, aid, t)
             comp.comp_augments = merged_comp_augs
 
-        # Parse non-empty detail['augments'] entries into avg_place / stage_avg if present
+        # Parse non-empty detail['augments'] entries into per-comp stats (avoid polluting shared AugmentInfo)
+        comp_aug_stats: Dict[str, Dict[str, Any]] = dict(comp.comp_augment_stats)
         for aentry in res.get("augments") or []:
             if not isinstance(aentry, dict):
                 continue
@@ -699,9 +877,13 @@ class MetaTFTDatabase:
             aug_info = self.augment_catalog.resolve(aug_raw)
             if aug_info is None:
                 continue
+            stat_entry: Dict[str, Any] = dict(comp_aug_stats.get(aug_info.api_name) or {})
+            stage_map: Dict[str, float] = dict(stat_entry.get("stage_avg") or {})
             if aentry.get("avg") is not None:
                 try:
-                    aug_info.avg_place = float(aentry["avg"])
+                    avg_val = float(aentry["avg"])
+                    stat_entry["avg"] = avg_val
+                    stat_entry["avg_place"] = avg_val
                 except (TypeError, ValueError):
                     pass
             orders = aentry.get("orders")
@@ -710,9 +892,17 @@ class MetaTFTDatabase:
                     stage_lbl = _STAGE_ORDER_MAP.get(str(ord_k))
                     if stage_lbl and isinstance(ord_v, dict) and ord_v.get("avg") is not None:
                         try:
-                            aug_info.stage_avg[stage_lbl] = float(ord_v["avg"])
+                            s_avg = float(ord_v["avg"])
+                            stage_map[stage_lbl] = s_avg
                         except (TypeError, ValueError):
                             pass
+            if stage_map:
+                stat_entry["stage_avg"] = stage_map
+            if stat_entry:
+                comp_aug_stats[aug_info.api_name] = stat_entry
+
+        if comp_aug_stats:
+            comp.comp_augment_stats = comp_aug_stats
 
         return pos, early_clean
 

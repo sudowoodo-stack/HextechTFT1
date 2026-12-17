@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import base64
 import ctypes
+import ctypes.wintypes as wintypes
 import json
 import os
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -63,17 +65,58 @@ def is_league_client_running() -> bool:
     return False
 
 
+def _init_win_apis() -> Tuple[Any, Any, Any, Any]:
+    """Create private WinDLL handles with explicit Win64 argtypes/restype & use_last_error=True."""
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    adv.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    adv.OpenProcessToken.restype = wintypes.BOOL
+    adv.GetTokenInformation.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    adv.GetTokenInformation.restype = wintypes.BOOL
+
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+    u32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    u32.PostMessageW.restype = wintypes.BOOL
+
+    sh32 = ctypes.WinDLL("shell32", use_last_error=True)
+    sh32.IsUserAnAdmin.argtypes = []
+    sh32.IsUserAnAdmin.restype = wintypes.BOOL
+    sh32.ShellExecuteW.argtypes = [
+        wintypes.HWND,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        ctypes.c_int,
+    ]
+    sh32.ShellExecuteW.restype = ctypes.c_void_p
+    return k32, adv, u32, sh32
+
+
+_KERNEL32, _ADVAPI32, _USER32, _SHELL32 = _init_win_apis()
+_ERROR_ACCESS_DENIED = 5
+
+
 def is_current_process_admin() -> bool:
     try:
-        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        return bool(_SHELL32.IsUserAnAdmin())
     except Exception:
         return False
 
 
 def is_tft_process_elevated() -> Optional[bool]:
     """Check if the running TFT game process is elevated (Admin) to detect Windows UIPI input blocking."""
-    kernel32 = ctypes.windll.kernel32
-    advapi32 = ctypes.windll.advapi32
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     TOKEN_QUERY = 0x0008
     TokenElevation = 20
@@ -84,35 +127,50 @@ def is_tft_process_elevated() -> Optional[bool]:
             if name not in ("tftclient-win64-shipping.exe", "tftclient.exe", "league of legends.exe"):
                 continue
             pid = int(proc.info["pid"])
-            h_proc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            ctypes.set_last_error(0)
+            h_proc = _KERNEL32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
             if not h_proc:
                 # Do NOT assume elevated on generic OpenProcess failure / Vanguard PPL
                 continue
             try:
-                h_tok = ctypes.c_void_p()
-                if not advapi32.OpenProcessToken(h_proc, TOKEN_QUERY, ctypes.byref(h_tok)):
+                h_tok = wintypes.HANDLE()
+                ctypes.set_last_error(0)
+                if not _ADVAPI32.OpenProcessToken(h_proc, TOKEN_QUERY, ctypes.byref(h_tok)):
+                    if ctypes.get_last_error() == _ERROR_ACCESS_DENIED:
+                        return True
                     continue
                 try:
                     elev = ctypes.c_uint32(0)
-                    ret_len = ctypes.c_uint32(0)
-                    ok = advapi32.GetTokenInformation(
+                    ret_len = wintypes.DWORD(0)
+                    ok = _ADVAPI32.GetTokenInformation(
                         h_tok, TokenElevation, ctypes.byref(elev), ctypes.sizeof(elev), ctypes.byref(ret_len)
                     )
                     if ok:
                         return bool(elev.value)
                 finally:
-                    kernel32.CloseHandle(h_tok)
+                    _KERNEL32.CloseHandle(h_tok)
             finally:
-                kernel32.CloseHandle(h_proc)
+                _KERNEL32.CloseHandle(h_proc)
         except Exception:
             continue
     return None
 
 
-def check_uipi_elevation_mismatch() -> Tuple[bool, str]:
+def check_uipi_elevation_mismatch(tft_hwnd: int = 0) -> Tuple[bool, str]:
     """Return (mismatch, message) if TFT runs elevated while our app does not."""
     if is_current_process_admin():
         return False, ""
+    if tft_hwnd:
+        try:
+            ctypes.set_last_error(0)
+            ok = _USER32.PostMessageW(wintypes.HWND(int(tft_hwnd)), 0x0000, 0, 0)
+            if not ok and ctypes.get_last_error() == _ERROR_ACCESS_DENIED:
+                return (
+                    True,
+                    "TFT đang chạy quyền Administrator (UIPI chặn gửi input) — cần mở lại tool bằng quyền Admin để chuột/phím hoạt động!",
+                )
+        except Exception:
+            pass
     tft_elev = is_tft_process_elevated()
     if tft_elev is True:
         return True, "TFT đang chạy quyền Administrator — cần mở lại tool bằng quyền Admin để chuột/phím hoạt động!"
@@ -122,9 +180,9 @@ def check_uipi_elevation_mismatch() -> Tuple[bool, str]:
 def relaunch_as_admin() -> bool:
     """Relaunch the current Python application with Windows UAC elevation."""
     try:
-        params = " ".join(f'"{a}"' for a in sys.argv)
-        rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, params, os.getcwd(), 1)
-        return int(rc) > 32
+        params = subprocess.list2cmdline(sys.argv)
+        rc = _SHELL32.ShellExecuteW(None, "runas", sys.executable, params, os.getcwd(), 1)
+        return bool(rc and int(rc) > 32)
     except Exception:
         return False
 
@@ -133,6 +191,7 @@ class RiotClientBridge:
     """Connects to Riot Client / LCU local API and TFT Standalone logs/preferences."""
 
     def __init__(self) -> None:
+        self._lock = threading.RLock()
         self._lcu_port: Optional[int] = None
         self._lcu_password: Optional[str] = None
         self._riot_port: Optional[int] = None
@@ -149,41 +208,54 @@ class RiotClientBridge:
         self._session = requests.Session()
         self._session.verify = False
 
-    def _find_lockfiles(self) -> None:
-        local_app = Path(os.environ.get("LOCALAPPDATA", ""))
-        riot_lock = local_app / "Riot Games" / "Riot Client" / "Config" / "lockfile"
-        if riot_lock.exists():
-            try:
-                parts = riot_lock.read_text(encoding="utf-8", errors="ignore").strip().split(":")
-                if len(parts) >= 4:
-                    self._riot_port = int(parts[2])
-                    self._riot_password = parts[3]
-            except Exception:
-                pass
-        else:
-            self._riot_port = None
-            self._riot_password = None
+    def is_tft_standalone_running(self) -> bool:
+        return is_tft_standalone_running()
 
-        # Only read LCU lockfile if LeagueClient is actually running (avoid stale orphan lockfiles)
-        if is_league_client_running():
-            candidates = [
-                Path(r"C:\Riot Games\League of Legends\lockfile"),
-                Path(r"D:\Riot Games\League of Legends\lockfile"),
-                Path(r"E:\Riot Games\League of Legends\lockfile"),
-            ]
-            for c in candidates:
-                if c.exists():
-                    try:
-                        parts = c.read_text(encoding="utf-8", errors="ignore").strip().split(":")
-                        if len(parts) >= 4:
-                            self._lcu_port = int(parts[2])
-                            self._lcu_password = parts[3]
-                            break
-                    except Exception:
-                        pass
-        else:
-            self._lcu_port = None
-            self._lcu_password = None
+    def check_uipi_elevation_mismatch(self, tft_hwnd: int = 0) -> Tuple[bool, str]:
+        return check_uipi_elevation_mismatch(tft_hwnd=tft_hwnd)
+
+    def _find_lockfiles(self) -> None:
+        with self._lock:
+            local_app = Path(os.environ.get("LOCALAPPDATA", ""))
+            riot_lock = local_app / "Riot Games" / "Riot Client" / "Config" / "lockfile"
+            riot_port: Optional[int] = None
+            riot_password: Optional[str] = None
+            if riot_lock.exists():
+                try:
+                    parts = riot_lock.read_text(encoding="utf-8", errors="ignore").strip().split(":")
+                    if len(parts) >= 4:
+                        pid = int(parts[1])
+                        if pid > 0 and psutil.pid_exists(pid):
+                            riot_port = int(parts[2])
+                            riot_password = parts[3]
+                except Exception:
+                    pass
+            self._riot_port = riot_port
+            self._riot_password = riot_password
+
+            # Only read LCU lockfile if LeagueClient is actually running (avoid stale orphan lockfiles)
+            lcu_port: Optional[int] = None
+            lcu_password: Optional[str] = None
+            if is_league_client_running():
+                candidates = [
+                    Path(r"C:\Riot Games\League of Legends\lockfile"),
+                    Path(r"D:\Riot Games\League of Legends\lockfile"),
+                    Path(r"E:\Riot Games\League of Legends\lockfile"),
+                ]
+                for c in candidates:
+                    if c.exists():
+                        try:
+                            parts = c.read_text(encoding="utf-8", errors="ignore").strip().split(":")
+                            if len(parts) >= 4:
+                                pid = int(parts[1])
+                                if pid > 0 and psutil.pid_exists(pid):
+                                    lcu_port = int(parts[2])
+                                    lcu_password = parts[3]
+                                    break
+                        except Exception:
+                            pass
+            self._lcu_port = lcu_port
+            self._lcu_password = lcu_password
 
     def _local_request(self, port: int, password: str, method: str, endpoint: str, timeout: float = 2.0) -> Optional[Any]:
         token = base64.b64encode(f"riot:{password}".encode()).decode()
@@ -196,8 +268,11 @@ class RiotClientBridge:
                     headers={"Authorization": f"Basic {token}"},
                     timeout=timeout,
                 )
-                if r.status_code == 200:
-                    return r.json() if r.text else {}
+                if 200 <= r.status_code < 300:
+                    try:
+                        return r.json() if r.text.strip() else {}
+                    except ValueError:
+                        return {}
         except Exception:
             pass
         return None
@@ -264,11 +339,11 @@ class RiotClientBridge:
 
     def read_tft_log_phase(self) -> Optional[str]:
         """Parse tail of TFT Standalone TFT.log for live lobby/matchmaking/readycheck/in-progress phase."""
-        if not is_tft_standalone_running():
+        if not self.is_tft_standalone_running():
             return None
         log_p = find_tft_log_path()
         if not log_p:
-            return "Lobby"
+            return "InProgress" if self.last_phase == "InProgress" else "Lobby"
         try:
             size = log_p.stat().st_size
             read_from = max(0, size - 262144)
@@ -276,29 +351,34 @@ class RiotClientBridge:
                 f.seek(read_from)
                 tail = f.read().decode("utf-8", errors="ignore")
 
-            for line in reversed(tail.splitlines()):
+            lines = tail.splitlines()
+            if read_from > 0 and lines:
+                lines = lines[1:]
+
+            saw_matchmaking = False
+            for line in reversed(lines):
                 if (
                     "Exiting LobbyState[ETFTLobbyState::EndOfGameSummary]" in line
                     or "Entering LobbyState[ETFTLobbyState::Frontend]" in line
                     or "Entering LobbyState[ETFTLobbyState::SoloMode]" in line
                     or "Exiting LobbyState[ETFTLobbyState::InGame]" in line
-                    or "Exiting LobbyState[ETFTLobbyState::Matchmaking]" in line
                     or "updated phase from Gameplay to Idle" in line
                 ):
-                    return "Lobby"
+                    return "Matchmaking" if saw_matchmaking else "Lobby"
                 if (
                     "Entering LobbyState[ETFTLobbyState::EndOfGameSummary]" in line
                     or "EndOfGameInterstitial" in line
                     or "GameState[TERMINATED]" in line
+                    or "leaf-most node [WB_Victory_C" in line
                 ):
-                    return "WaitingForStats"
+                    return "Matchmaking" if saw_matchmaking else "WaitingForStats"
                 if (
                     "updated phase from Idle to Gameplay" in line
                     or "Entering LobbyState[ETFTLobbyState::InGame]" in line
                     or "game-update/IN_PROGRESS" in line
                     or "ETFTPhaseType::" in line
                 ):
-                    return "InProgress"
+                    return "Matchmaking" if saw_matchmaking else "InProgress"
                 if "Accepted match" in line or "Joining game server" in line:
                     return "Matchmaking"
                 if "Match found, showing AFK Check Modal" in line:
@@ -311,17 +391,19 @@ class RiotClientBridge:
                     if (age_s is not None and age_s > 15.0) or (
                         (now_mono - self._last_readycheck_seen_ts) > 15.0
                     ):
-                        return "Lobby"
+                        return "Matchmaking" if saw_matchmaking else "Lobby"
                     return "ReadyCheck"
                 if (
                     "Entered matchmaking" in line
                     or "Entering LobbyState[ETFTLobbyState::Matchmaking]" in line
                     or "Player started matchmaking" in line
                 ):
-                    return "Matchmaking"
-            return "Lobby"
+                    saw_matchmaking = True
+            if saw_matchmaking:
+                return "Matchmaking"
+            return "InProgress" if self.last_phase == "InProgress" else "Lobby"
         except Exception:
-            return "Lobby"
+            return "InProgress" if self.last_phase == "InProgress" else "Lobby"
 
     def read_armory_modal_hint(self, max_age_s: float = 25.0) -> Optional[bool]:
         """Lightweight UE 5.7 TFT.log hint for open/closed Armory choice modal (None if inconclusive)."""
@@ -375,22 +457,56 @@ class RiotClientBridge:
     def get_gameflow_phase(self) -> Optional[str]:
         """Return 'Lobby' | 'Matchmaking' | 'ReadyCheck' | 'ChampSelect' | 'InProgress' | 'WaitingForStats' | None."""
         self._find_lockfiles()
-        if self._lcu_port and self._lcu_password:
-            res = self._local_request(self._lcu_port, self._lcu_password, "GET", "/lol-gameflow/v1/gameflow-phase", 1.5)
+        st_phase: Optional[str] = None
+        if self.is_tft_standalone_running():
+            st_phase = self.read_tft_log_phase()
+            if st_phase and st_phase not in ("None", "Lobby"):
+                self.last_phase = st_phase
+                return st_phase
+
+        with self._lock:
+            lcu_port, lcu_password = self._lcu_port, self._lcu_password
+        lcu_phase: Optional[str] = None
+        if lcu_port and lcu_password:
+            res = self._local_request(lcu_port, lcu_password, "GET", "/lol-gameflow/v1/gameflow-phase", 1.5)
             if isinstance(res, str):
-                self.last_phase = res
-                return res
-        st_phase = self.read_tft_log_phase()
-        self.last_phase = st_phase
-        return st_phase
+                lcu_phase = res
+
+        if lcu_phase and lcu_phase not in ("None", "Lobby"):
+            self.last_phase = lcu_phase
+            return lcu_phase
+
+        if st_phase is not None:
+            self.last_phase = st_phase
+            return st_phase
+
+        self.last_phase = lcu_phase
+        return lcu_phase
 
     def get_player_identity(self) -> Tuple[str, str]:
         """Read Riot ID (Name#Tag) & active client label reliably from Riot Client API + TFT.log."""
         self._find_lockfiles()
-        if self._riot_port and self._riot_password:
+        with self._lock:
+            riot_port, riot_password = self._riot_port, self._riot_password
+
+        if self.is_tft_standalone_running():
+            client = "TFT Standalone"
+        elif is_league_client_running():
+            client = "LMHT Client"
+        elif riot_port:
+            client = "Riot Client"
+        else:
+            client = ""
+
+        if not client:
+            self.riot_id = ""
+            self.puuid = ""
+            return "", ""
+
+        if riot_port and riot_password:
             # 1) Verified active Riot Client alias endpoint
             alias = self._local_request(
-                self._riot_port, self._riot_password, "GET", "/player-account/aliases/v1/active", 1.5
+                riot_port, riot_password, "GET", "/player-account/aliases/v1/active", 1.5
             )
             if isinstance(alias, dict) and alias.get("game_name"):
                 gn = str(alias["game_name"]).strip()
@@ -399,11 +515,17 @@ class RiotClientBridge:
 
             # 2) Verified RSO userinfo endpoint (provides both acct & PUUID)
             uinfo = self._local_request(
-                self._riot_port, self._riot_password, "GET", "/rso-auth/v1/authorization/userinfo", 1.5
+                riot_port, riot_password, "GET", "/rso-auth/v1/authorization/userinfo", 1.5
             )
             if isinstance(uinfo, dict):
                 raw_inner = uinfo.get("userInfo")
-                inner = json.loads(raw_inner) if isinstance(raw_inner, str) else (raw_inner or {})
+                if isinstance(raw_inner, str):
+                    try:
+                        inner = json.loads(raw_inner)
+                    except (ValueError, TypeError):
+                        inner = {}
+                else:
+                    inner = raw_inner if isinstance(raw_inner, dict) else {}
                 if isinstance(inner, dict):
                     if inner.get("sub"):
                         self.puuid = str(inner["sub"])
@@ -429,28 +551,22 @@ class RiotClientBridge:
                                 self.riot_id = f"{m.group(1)}#{m.group(2)}"
                         if not self.puuid:
                             mp = re.search(r'puuid\\?"\s*:\s*\\?"([0-9a-fA-F-]{32,40})\\?"', txt)
-                            if mp:
+                            if mp and mp.group(1) != "00000000-0000-0000-0000-000000000000":
                                 self.puuid = mp.group(1)
                     except Exception:
                         pass
 
-        if is_tft_standalone_running():
-            client = "TFT Standalone"
-        elif is_league_client_running():
-            client = "LMHT Client"
-        elif self._riot_port:
-            client = "Riot Client"
-        else:
-            client = ""
         return self.riot_id, client
 
     def accept_ready_check_lcu(self) -> bool:
         """Accept Ready Check via LCU local API."""
         self._find_lockfiles()
-        if self._lcu_port and self._lcu_password:
+        with self._lock:
+            lcu_port, lcu_password = self._lcu_port, self._lcu_password
+        if lcu_port and lcu_password:
             res = self._local_request(
-                self._lcu_port,
-                self._lcu_password,
+                lcu_port,
+                lcu_password,
                 "POST",
                 "/lol-matchmaking/v1/ready-check/accept",
                 2.0,
@@ -462,16 +578,18 @@ class RiotClientBridge:
         """Read Team Planner comps from TFT Standalone Riot Client API or TFTTeamPlansPreferences.yaml."""
         teams: List[MetaComp] = []
         self._find_lockfiles()
+        with self._lock:
+            riot_port, riot_password = self._riot_port, self._riot_password
 
         # 1) Verified TFT Standalone & League Client local player-preferences API endpoints
-        if self._riot_port and self._riot_password:
+        if riot_port and riot_password:
             endpoints = [
                 "/player-preferences/v1/data-json/productId/teamfighttactics/type/TFTU.TeamPlannerPreferences",
                 "/player-preferences/v1/data-json/productId/league_of_legends/type/TFTTeamPlansPreferences",
                 "/player-preferences/v1/data-json/TFTU.TeamPlannerPreferences",
             ]
             for ep in endpoints:
-                data = self._local_request(self._riot_port, self._riot_password, "GET", ep, 2.0)
+                data = self._local_request(riot_port, riot_password, "GET", ep, 2.0)
                 if isinstance(data, dict) and data:
                     parsed = self._parse_team_planner_dict(data, source="riot_ingame")
                     if parsed:
@@ -497,7 +615,19 @@ class RiotClientBridge:
                 except Exception:
                     pass
 
-        return teams
+        # Deduplicate across Riot Client API & YAML fallback, prioritizing 'riot_ingame'
+        deduped: Dict[Tuple[str, Tuple[str, ...]], MetaComp] = {}
+        order: List[Tuple[str, Tuple[str, ...]]] = []
+        for comp in teams:
+            key = (comp.title.strip().lower(), tuple(sorted(comp.champs)))
+            existing = deduped.get(key)
+            if existing is None:
+                deduped[key] = comp
+                order.append(key)
+            elif existing.source != "riot_ingame" and comp.source == "riot_ingame":
+                deduped[key] = comp
+
+        return [deduped[k] for k in order]
 
     def _parse_team_planner_dict(self, data: Dict[str, Any], source: str) -> List[MetaComp]:
         out: List[MetaComp] = []
@@ -519,7 +649,7 @@ class RiotClientBridge:
 
         _collect_plans(data)
 
-        seen_titles: set[str] = set()
+        seen_keys: set[Tuple[str, Tuple[str, ...]]] = set()
         for idx, p in enumerate(plans):
             title = str(p.get("name") or p.get("title") or f"Đội hình #{idx + 1}").strip()
             raw_units = p.get("units") or p.get("champions") or p.get("championIds") or p.get("characters") or []
@@ -532,8 +662,9 @@ class RiotClientBridge:
                 ck = normalize_champ_key(uid)
                 if ck and ck not in champs:
                     champs.append(ck)
-            if champs and title not in seen_titles:
-                seen_titles.add(title)
+            dedup_key = (title.lower(), tuple(champs))
+            if champs and dedup_key not in seen_keys:
+                seen_keys.add(dedup_key)
                 out.append(
                     MetaComp(
                         title=f"[Trong game] {title}",
@@ -574,9 +705,9 @@ class RiotClientBridge:
             if cfg.exists():
                 try:
                     txt = cfg.read_text(encoding="utf-8", errors="ignore")
-                    w = re.search(r"Width\s*=\s*(\d+)", txt)
-                    h = re.search(r"Height\s*=\s*(\d+)", txt)
-                    wm = re.search(r"WindowMode\s*=\s*(\d+)", txt)
+                    w = re.search(r"(?m)^Width\s*=\s*(\d+)", txt)
+                    h = re.search(r"(?m)^Height\s*=\s*(\d+)", txt)
+                    wm = re.search(r"(?m)^WindowMode\s*=\s*(\d+)", txt)
                     mode_num = int(wm.group(1)) if wm else 2
                     return {
                         "resolution": f"{w.group(1)}x{h.group(1)}" if (w and h) else None,

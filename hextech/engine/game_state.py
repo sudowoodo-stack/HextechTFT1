@@ -55,6 +55,7 @@ class TrackedUnit:
     star: int = 1
     items: List[str] = field(default_factory=list)
     missing_ticks: int = 0
+    identity_verified: bool = True
 
 
 class TFTGameStateTracker:
@@ -86,16 +87,33 @@ class TFTGameStateTracker:
         self._domain_ts: Dict[str, float] = {
             "shop": 0.0,
             "gold": 0.0,
+            "xp": 0.0,
             "item_bench": 0.0,
             "board": 0.0,
             "bench": 0.0,
         }
-        # Pending 2-frame confirmation for multi-level / multi-stage passive OCR jumps [H3]
+        # Pending multi-frame confirmations for passive OCR spikes & self-recovery [H3]
         self._pending_level: Optional[Tuple[int, int]] = None
         self._pending_stage: Optional[Tuple[str, int]] = None
-        # Stale TFTEoGStats.json item-overwrite guard (prevents same-round EoG from restoring removed items!)
+        self._pending_stage_down: Optional[Tuple[str, int]] = None
+        self._last_stage_ts: float = 0.0
+        self._pending_gold_drop: Optional[Tuple[int, int]] = None
+        self._pending_xp_drop: Optional[Tuple[int, int]] = None
+        # Bench unknown creation 2-frame debounce & recent-slot reclamation timestamps
+        self._pending_bench_unknowns: Dict[int, int] = {}
+        self._unknown_bench_created_ts: Dict[int, float] = {}
+        # Stale TFTEoGStats.json item/star overwrite guards (timestamped per board hex)
         self._last_eog_version: float = -1.0
-        self._item_mutated_units: set[Tuple[int, int]] = set()
+        self._unit_item_mutated_ts: Dict[Tuple[int, int], float] = {}
+        self._unit_star_mutated_ts: Dict[Tuple[int, int], float] = {}
+        self.visible_board_bar_count: int = 0
+        # Last verified board hex per champion key (preserves board identity across brief HP-bar flicker)
+        self._last_known_hex_by_key: Dict[str, Tuple[int, int]] = {}
+
+    @property
+    def _item_mutated_units(self) -> set[Tuple[int, int]]:
+        """Backward-compatible set view of board hexes with pending local item mutations."""
+        return set(self._unit_item_mutated_ts.keys())
 
     def _touch_domain(self, *domains: str, ts: Optional[float] = None) -> None:
         stamp = time.time() if ts is None else float(ts)
@@ -136,8 +154,17 @@ class TFTGameStateTracker:
                 self._domain_ts[k] = 0.0
             self._pending_level = None
             self._pending_stage = None
+            self._pending_stage_down = None
+            self._last_stage_ts = 0.0
+            self._pending_gold_drop = None
+            self._pending_xp_drop = None
+            self._pending_bench_unknowns.clear()
+            self._unknown_bench_created_ts.clear()
             self._last_eog_version = -1.0
-            self._item_mutated_units.clear()
+            self._unit_item_mutated_ts.clear()
+            self._unit_star_mutated_ts.clear()
+            self.visible_board_bar_count = 0
+            self._last_known_hex_by_key.clear()
 
     def update_hud(
         self,
@@ -160,68 +187,174 @@ class TFTGameStateTracker:
             if stage is not None:
                 cur_st = _parse_stage_tuple(self.stage)
                 new_st = _parse_stage_tuple(stage)
+                now_stage_ts = float(capture_ts) if capture_ts is not None else time.time()
                 if allow_stage_decrease or cur_st is None or new_st is None:
                     self.stage = stage
                     self._pending_stage = None
+                    self._pending_stage_down = None
+                    self._last_stage_ts = now_stage_ts
                 elif new_st >= cur_st:
-                    # Passive OCR multi-stage or multi-round jump: require 2 consecutive identical readings [H3 / P2-3]
                     old_s, old_r = cur_st
                     new_s, new_r = new_st
-                    is_stage_jump = (new_s > old_s + 1) or (new_s == old_s and new_r > old_r + 1)
-                    if capture_ts is not None and is_stage_jump:
-                        if self._pending_stage is not None and self._pending_stage[0] == stage:
-                            cnt = self._pending_stage[1] + 1
-                            if cnt >= 2:
-                                self.stage = stage
-                                self._pending_stage = None
-                            else:
-                                self._pending_stage = (stage, cnt)
+                    if capture_ts is not None and new_s > old_s + 1:
+                        # Never accept impossible passive OCR stage jump (e.g. 1-1 -> 3-1) unless stuck on 1-1 > 120s
+                        can_escape_11 = (
+                            self.stage == "1-1"
+                            and self._last_stage_ts > 0.0
+                            and (float(capture_ts) - self._last_stage_ts) > 120.0
+                        )
+                        if not can_escape_11:
+                            if self.stage == "1-1" and self._last_stage_ts == 0.0:
+                                self._last_stage_ts = float(capture_ts)
+                            self._pending_stage = None
                         else:
-                            self._pending_stage = (stage, 1)
+                            if self._pending_stage is not None and self._pending_stage[0] == stage:
+                                cnt = self._pending_stage[1] + 1
+                                if cnt >= 2:
+                                    self.stage = stage
+                                    self._pending_stage = None
+                                    self._pending_stage_down = None
+                                    self._last_stage_ts = float(capture_ts)
+                                else:
+                                    self._pending_stage = (stage, cnt)
+                            else:
+                                self._pending_stage = (stage, 1)
                     else:
-                        self.stage = stage
-                        self._pending_stage = None
+                        # Passive OCR multi-round jump within same stage: require 2 consecutive identical readings [H3 / P2-3]
+                        is_stage_jump = (new_s > old_s + 1) or (new_s == old_s and new_r > old_r + 1)
+                        if capture_ts is not None and is_stage_jump:
+                            if self._pending_stage is not None and self._pending_stage[0] == stage:
+                                cnt = self._pending_stage[1] + 1
+                                if cnt >= 2:
+                                    self.stage = stage
+                                    self._pending_stage = None
+                                    self._pending_stage_down = None
+                                    self._last_stage_ts = float(capture_ts)
+                                else:
+                                    self._pending_stage = (stage, cnt)
+                            else:
+                                self._pending_stage = (stage, 1)
+                        else:
+                            self.stage = stage
+                            self._pending_stage = None
+                            self._pending_stage_down = None
+                            self._last_stage_ts = now_stage_ts
                 else:
+                    # Lower-stage passive OCR self-recovery (guards against a stuck higher stage)
                     self._pending_stage = None
+                    if capture_ts is not None:
+                        new_s, new_r = new_st
+                        if 1 <= new_s <= 9 and 1 <= new_r <= 7 and not (new_s == 1 and new_r > 4):
+                            if self._pending_stage_down is not None:
+                                prev_s_str, prev_cnt = self._pending_stage_down
+                                prev_st = _parse_stage_tuple(prev_s_str)
+                                if prev_s_str == stage:
+                                    cnt_down = prev_cnt + 1
+                                elif prev_st is not None and (
+                                    (new_s == prev_st[0] and new_r == prev_st[1] + 1)
+                                    or (new_s == prev_st[0] + 1 and new_r == 1)
+                                ):
+                                    # Sequential +1 round at lower stage (e.g. 2-1 -> 2-2) counts as +2
+                                    cnt_down = prev_cnt + 2
+                                else:
+                                    cnt_down = 1
+                            else:
+                                cnt_down = 1
+                            if cnt_down >= 4:
+                                self.stage = stage
+                                self._pending_stage_down = None
+                                self._last_stage_ts = float(capture_ts)
+                            else:
+                                self._pending_stage_down = (stage, cnt_down)
             if hp is not None:
                 self.hp = hp
             if gold is not None and not self._is_stale("gold", capture_ts):
-                self.gold = int(gold)
-                self._touch_domain("gold", ts=capture_ts)
-            if level is not None:
-                lvl_int = int(level)
-                if allow_level_decrease:
-                    self.level = lvl_int
-                    self._pending_level = None
-                elif lvl_int >= self.level:
-                    # Passive OCR multi-level jump or premature +1 jump with >8 XP remaining: require 2 consecutive identical readings [H3 / P2-3]
-                    is_level_jump = (
-                        lvl_int > self.level + 1
-                        or (
-                            lvl_int == self.level + 1
-                            and self.max_xp > 0
-                            and (self.max_xp - self.cur_xp) > 8
-                        )
-                    )
-                    if capture_ts is not None and is_level_jump:
-                        if self._pending_level is not None and self._pending_level[0] == lvl_int:
-                            cnt = self._pending_level[1] + 1
-                            if cnt >= 2:
-                                self.level = lvl_int
-                                self._pending_level = None
-                            else:
-                                self._pending_level = (lvl_int, cnt)
-                        else:
-                            self._pending_level = (lvl_int, 1)
+                g_int = max(0, int(gold))
+                if capture_ts is None:
+                    self.gold = g_int
+                    self._pending_gold_drop = None
+                    self._touch_domain("gold", ts=None)
+                elif self.gold >= 20 and g_int < 10:
+                    # Guard passive OCR dropping ones digit (e.g. 71->7, 63->6, 54->6): require >=3 consecutive low readings
+                    cnt_g = (self._pending_gold_drop[1] + 1) if self._pending_gold_drop is not None else 1
+                    if cnt_g >= 3:
+                        self.gold = g_int
+                        self._pending_gold_drop = None
+                        self._touch_domain("gold", ts=capture_ts)
                     else:
+                        self._pending_gold_drop = (g_int, cnt_g)
+                else:
+                    self.gold = g_int
+                    self._pending_gold_drop = None
+                    self._touch_domain("gold", ts=capture_ts)
+            if (level is not None or cur_xp is not None or max_xp is not None) and not self._is_stale("xp", capture_ts):
+                prev_level = self.level
+                prev_max_xp = self.max_xp
+                level_held = False
+                level_rejected = False
+                xp_updated = False
+                if level is not None:
+                    lvl_int = int(level)
+                    if allow_level_decrease:
                         self.level = lvl_int
                         self._pending_level = None
-                else:
-                    self._pending_level = None
-            if cur_xp is not None:
-                self.cur_xp = cur_xp
-            if max_xp is not None:
-                self.max_xp = max_xp
+                        xp_updated = True
+                    elif lvl_int >= self.level:
+                        # Passive OCR multi-level jump or premature +1 jump with >8 XP remaining: require 2 consecutive identical readings [H3 / P2-3]
+                        is_level_jump = (
+                            lvl_int > self.level + 1
+                            or (
+                                lvl_int == self.level + 1
+                                and self.max_xp > 0
+                                and (self.max_xp - self.cur_xp) > 8
+                            )
+                        )
+                        if capture_ts is not None and is_level_jump:
+                            if self._pending_level is not None and self._pending_level[0] == lvl_int:
+                                cnt = self._pending_level[1] + 1
+                                if cnt >= 2:
+                                    self.level = lvl_int
+                                    self._pending_level = None
+                                    xp_updated = True
+                                else:
+                                    self._pending_level = (lvl_int, cnt)
+                                    level_held = True
+                            else:
+                                self._pending_level = (lvl_int, 1)
+                                level_held = True
+                        else:
+                            self.level = lvl_int
+                            self._pending_level = None
+                            xp_updated = True
+                    else:
+                        self._pending_level = None
+                        if capture_ts is not None:
+                            level_rejected = True
+                if not level_held and not level_rejected:
+                    if max_xp is not None:
+                        self.max_xp = int(max_xp)
+                        xp_updated = True
+                    if cur_xp is not None:
+                        cxp_int = max(0, int(cur_xp))
+                        level_or_max_changed = (self.level != prev_level) or (self.max_xp != prev_max_xp)
+                        if capture_ts is None or level_or_max_changed or cxp_int >= self.cur_xp:
+                            self.cur_xp = cxp_int
+                            self._pending_xp_drop = None
+                            xp_updated = True
+                        else:
+                            # Prevent passive OCR cur_xp backward drop (e.g. 10/20 -> 1/20) when level & max_xp unchanged
+                            if self._pending_xp_drop is not None and self._pending_xp_drop[0] == cxp_int:
+                                cnt_xp = self._pending_xp_drop[1] + 1
+                                if cnt_xp >= 2:
+                                    self.cur_xp = cxp_int
+                                    self._pending_xp_drop = None
+                                    xp_updated = True
+                                else:
+                                    self._pending_xp_drop = (cxp_int, cnt_xp)
+                            else:
+                                self._pending_xp_drop = (cxp_int, 1)
+                if xp_updated:
+                    self._touch_domain("xp", ts=capture_ts)
             if streak is not None:
                 self.streak = streak
             if in_combat is not None:
@@ -279,6 +412,7 @@ class TFTGameStateTracker:
         if not ck:
             return
         with self._lock:
+            now_ts = time.time()
             # Prefer upgrading highest-star copy already on board, else bench
             board_locs = sorted(
                 (rc for rc, u in self.board.items() if u.key == ck),
@@ -291,26 +425,50 @@ class TFTGameStateTracker:
                 reverse=True,
             )
             if board_locs:
-                keeper = self.board[board_locs[0]]
+                keep_rc = board_locs[0]
+                keeper = self.board[keep_rc]
                 if keeper.star < st_val:
                     keeper.star = st_val
-                # Collapse lower-star duplicates that merged into this star-up
+                # Collapse up to 2 lower-star duplicates across BOTH extra board copies (board_locs[1:]) & bench_locs
                 merged_items: List[str] = list(keeper.items)
-                for bi in [i for i in bench_locs if self.bench[i].star < st_val][:2]:
-                    merged_items.extend(self.bench[bi].items)
-                    del self.bench[bi]
+                candidates: List[Tuple[str, Any, int]] = []
+                for b_rc in board_locs[1:]:
+                    if self.board[b_rc].star < st_val:
+                        candidates.append(("board", b_rc, self.board[b_rc].star))
+                for bi in bench_locs:
+                    if self.bench[bi].star < st_val:
+                        candidates.append(("bench", bi, self.bench[bi].star))
+                candidates.sort(key=lambda t: (t[2], 1 if t[0] == "board" else 0), reverse=True)
+                for z_loc, loc_id, _st in candidates[:2]:
+                    if z_loc == "board":
+                        merged_items.extend(self.board[loc_id].items)
+                        del self.board[loc_id]
+                        self._unit_star_mutated_ts.pop(loc_id, None)
+                        self._unit_item_mutated_ts.pop(loc_id, None)
+                    else:
+                        merged_items.extend(self.bench[loc_id].items)
+                        del self.bench[loc_id]
+                        self._unknown_bench_created_ts.pop(loc_id, None)
+                        self._pending_bench_unknowns.pop(loc_id, None)
                 keeper.items = merged_items[:3]
+                self._unit_star_mutated_ts[keep_rc] = now_ts
+                self._unit_item_mutated_ts[keep_rc] = now_ts
                 self._recount_equipped()
                 self._touch_domain("board", "bench")
             elif bench_locs:
-                keeper = self.bench[bench_locs[0]]
+                keep_b = bench_locs[0]
+                keeper = self.bench[keep_b]
                 if keeper.star < st_val:
                     keeper.star = st_val
                 merged_items = list(keeper.items)
                 for bi in [i for i in bench_locs[1:] if self.bench[i].star < st_val][:2]:
                     merged_items.extend(self.bench[bi].items)
                     del self.bench[bi]
+                    self._unknown_bench_created_ts.pop(bi, None)
+                    self._pending_bench_unknowns.pop(bi, None)
                 keeper.items = merged_items[:3]
+                self._unknown_bench_created_ts.pop(keep_b, None)
+                self._pending_bench_unknowns.pop(keep_b, None)
                 self._recount_equipped()
                 self._touch_domain("bench")
             else:
@@ -321,12 +479,17 @@ class TFTGameStateTracker:
                 )
                 if dst_b is not None:
                     self.bench[dst_b] = TrackedUnit(key=ck, star=st_val, items=[])
+                    self._unknown_bench_created_ts.pop(dst_b, None)
+                    self._pending_bench_unknowns.pop(dst_b, None)
                     self._touch_domain("bench")
 
     def remove_bench_unit(self, slot: int) -> Optional[TrackedUnit]:
         """Thread-safely remove a sold/displaced bench unit and recount equipped items."""
         with self._lock:
-            u = self.bench.pop(int(slot), None)
+            s_idx = int(slot)
+            u = self.bench.pop(s_idx, None)
+            self._unknown_bench_created_ts.pop(s_idx, None)
+            self._pending_bench_unknowns.pop(s_idx, None)
             if u is not None:
                 self._recount_equipped()
             self._touch_domain("bench")
@@ -337,6 +500,8 @@ class TFTGameStateTracker:
         with self._lock:
             key = (int(rc[0]), int(rc[1]))
             u = self.board.pop(key, None)
+            self._unit_item_mutated_ts.pop(key, None)
+            self._unit_star_mutated_ts.pop(key, None)
             if u is not None:
                 self._recount_equipped()
             self._touch_domain("board")
@@ -388,6 +553,8 @@ class TFTGameStateTracker:
                         rec = CRAFT_RECIPES.get(pair)
                         if rec:
                             target.items[idx] = rec[0]
+                            if zone == "board" and isinstance(loc, (list, tuple)) and len(loc) == 2:
+                                self._unit_item_mutated_ts[(int(loc[0]), int(loc[1]))] = time.time()
                             self._recount_equipped()
                             self._touch_domain("board" if zone == "board" else "bench")
                             return True
@@ -396,7 +563,7 @@ class TFTGameStateTracker:
                 return False
             target.items.append(ik)
             if zone == "board" and isinstance(loc, (list, tuple)) and len(loc) == 2:
-                self._item_mutated_units.add((int(loc[0]), int(loc[1])))
+                self._unit_item_mutated_ts[(int(loc[0]), int(loc[1]))] = time.time()
             self._recount_equipped()
             self._touch_domain("board" if zone == "board" else "bench")
             return True
@@ -405,11 +572,21 @@ class TFTGameStateTracker:
         """Flip all tracked board unit coordinates horizontally: (r, c) -> (r, 6 - c)."""
         with self._lock:
             self.board = {(r, 6 - c): u for (r, c), u in self.board.items()}
+            self._last_known_hex_by_key = {
+                k: (r, 6 - c) for k, (r, c) in self._last_known_hex_by_key.items()
+            }
+            self._unit_item_mutated_ts = {
+                (r, 6 - c): ts for (r, c), ts in self._unit_item_mutated_ts.items()
+            }
+            self._unit_star_mutated_ts = {
+                (r, 6 - c): ts for (r, c), ts in self._unit_star_mutated_ts.items()
+            }
             self._touch_domain("board")
 
-    def _check_star_merge(self, ck: str) -> bool:
-        """Automatically merge 3 identical-star units (1★->2★->3★) prioritizing units on board."""
+    def _check_star_merge_detail(self, ck: str) -> Tuple[bool, bool]:
+        """Automatically merge 3 identical-star units (1★->2★->3★) prioritizing board; returns (merged_any, merged_board)."""
         merged_any = False
+        merged_board = False
         for star in (1, 2):
             board_locs = [rc for rc, u in self.board.items() if u.key == ck and u.star == star]
             # Sort real bench slots (0..8) before any temporary sentinel (-1) so real slots are kept & sentinel consumed first
@@ -438,15 +615,25 @@ class TFTGameStateTracker:
                     bi = bench_locs.pop()
                     all_items.extend(self.bench[bi].items)
                     del self.bench[bi]
+                    self._unknown_bench_created_ts.pop(bi, None)
+                    self._pending_bench_unknowns.pop(bi, None)
                     removed += 1
                 while removed < 3 and board_locs:
                     rc = board_locs.pop(0)
                     all_items.extend(self.board[rc].items)
                     del self.board[rc]
+                    self._unit_star_mutated_ts.pop(rc, None)
+                    self._unit_item_mutated_ts.pop(rc, None)
+                    merged_board = True
                     removed += 1
 
                 if keeper_loc[0] == "board":
-                    u = self.board[keeper_loc[1]]
+                    keep_rc = keeper_loc[1]
+                    u = self.board[keep_rc]
+                    now_ts = time.time()
+                    self._unit_star_mutated_ts[keep_rc] = now_ts
+                    self._unit_item_mutated_ts[keep_rc] = now_ts
+                    merged_board = True
                 else:
                     u = self.bench[keeper_loc[1]]
                 u.star = star + 1
@@ -458,27 +645,49 @@ class TFTGameStateTracker:
                     key=lambda idx: (1 if idx < 0 else 0, idx),
                 )
                 total = len(board_locs) + len(bench_locs)
+        return merged_any, merged_board
+
+    def _check_star_merge(self, ck: str) -> bool:
+        """Automatically merge 3 identical-star units (1★->2★->3★) prioritizing units on board."""
+        merged_any, _ = self._check_star_merge_detail(ck)
         return merged_any
 
     def record_buy(self, champ_key: str) -> Optional[int]:
-        """Record a champion purchase into the first free bench slot (or merge on 9/9 full bench) and run star-merge."""
+        """Record a champion purchase into the first free bench slot (reclaiming recent 'unknown' slot or merging on 9/9 full bench) and run star-merge."""
         ck = normalize_champ_key(champ_key)
         if not ck:
             return None
         with self._lock:
-            slot = next((i for i in range(9) if i not in self.bench), None)
+            now = time.time()
+            first_empty = next((i for i in range(9) if i not in self.bench), None)
+            max_search = first_empty if first_empty is not None else 9
+            reclaim_slot = next(
+                (
+                    i for i in range(max_search)
+                    if i in self.bench
+                    and self.bench[i].key == "unknown"
+                    and (now - self._unknown_bench_created_ts.get(i, 0.0)) <= 3.5
+                ),
+                None,
+            )
+            slot = reclaim_slot if reclaim_slot is not None else first_empty
             if slot is not None:
                 self.bench[slot] = TrackedUnit(key=ck, star=1)
-                self._check_star_merge(ck)
+                self._unknown_bench_created_ts.pop(slot, None)
+                self._pending_bench_unknowns.pop(slot, None)
+                _, merged_board = self._check_star_merge_detail(ck)
                 self._recount_equipped()
-                self._touch_domain("bench", "board")
+                if merged_board:
+                    self._touch_domain("bench", "board")
+                else:
+                    self._touch_domain("bench")
                 return slot
             # Bench 9/9 full: allow legal 3-copy merge via temporary sentinel slot (-1)
             c1_board = sum(1 for u in self.board.values() if u.key == ck and u.star == 1)
             c1_bench = sum(1 for u in self.bench.values() if u.key == ck and u.star == 1)
             if c1_board + c1_bench >= 2:
                 self.bench[-1] = TrackedUnit(key=ck, star=1)
-                merged = self._check_star_merge(ck)
+                merged, merged_board = self._check_star_merge_detail(ck)
                 if -1 in self.bench:
                     sentinel_u = self.bench.pop(-1)
                     if merged:
@@ -486,15 +695,29 @@ class TFTGameStateTracker:
                         if free is not None:
                             self.bench[free] = sentinel_u
                 self._recount_equipped()
-                self._touch_domain("bench", "board")
+                if merged_board:
+                    self._touch_domain("bench", "board")
+                else:
+                    self._touch_domain("bench")
                 return -1 if merged else None
             return None
 
     def set_board_unit(self, row: int, col: int, champ_key: str, star: int = 1, items: Optional[List[str]] = None) -> None:
         ck = normalize_champ_key(champ_key)
         with self._lock:
+            rc_key = (int(row), int(col))
             norm_items = [normalize_item_key(x) for x in (items or []) if normalize_item_key(x)]
-            self.board[(row, col)] = TrackedUnit(key=ck, star=star, items=norm_items)
+            verified = bool(ck and ck != "unknown")
+            self.board[rc_key] = TrackedUnit(
+                key=ck,
+                star=star,
+                items=norm_items,
+                identity_verified=verified,
+            )
+            self._unit_item_mutated_ts.pop(rc_key, None)
+            self._unit_star_mutated_ts.pop(rc_key, None)
+            if verified:
+                self._last_known_hex_by_key[ck] = rc_key
             self._recount_equipped()
             self._touch_domain("board")
 
@@ -504,19 +727,77 @@ class TFTGameStateTracker:
             if 0 <= slot < 9:
                 norm_items = [normalize_item_key(x) for x in (items or []) if normalize_item_key(x)]
                 self.bench[slot] = TrackedUnit(key=ck, star=star, items=norm_items)
+                self._pending_bench_unknowns.pop(slot, None)
+                if ck == "unknown":
+                    self._unknown_bench_created_ts[slot] = time.time()
+                else:
+                    self._unknown_bench_created_ts.pop(slot, None)
                 self._recount_equipped()
                 self._touch_domain("bench")
 
     def move_unit(self, src: Tuple[str, Any], dst: Tuple[str, Any]) -> None:
         """Record drag/swap between ('bench', idx) and ('board', (r, c))."""
         with self._lock:
+            now_ts = time.time()
+            src_rc_key: Optional[Tuple[int, int]] = (
+                (int(src[1][0]), int(src[1][1]))
+                if src[0] == "board" and isinstance(src[1], (list, tuple)) and len(src[1]) == 2
+                else None
+            )
+            dst_rc_key: Optional[Tuple[int, int]] = (
+                (int(dst[1][0]), int(dst[1][1]))
+                if dst[0] == "board" and isinstance(dst[1], (list, tuple)) and len(dst[1]) == 2
+                else None
+            )
+            src_item_ts = self._unit_item_mutated_ts.pop(src_rc_key, 0.0) if src_rc_key is not None else 0.0
+            src_star_ts = self._unit_star_mutated_ts.pop(src_rc_key, 0.0) if src_rc_key is not None else 0.0
+            dst_item_ts = self._unit_item_mutated_ts.pop(dst_rc_key, 0.0) if dst_rc_key is not None else 0.0
+            dst_star_ts = self._unit_star_mutated_ts.pop(dst_rc_key, 0.0) if dst_rc_key is not None else 0.0
+            if src[0] == "bench":
+                self._unknown_bench_created_ts.pop(int(src[1]), None)
+                self._pending_bench_unknowns.pop(int(src[1]), None)
+            if dst[0] == "bench":
+                self._unknown_bench_created_ts.pop(int(dst[1]), None)
+                self._pending_bench_unknowns.pop(int(dst[1]), None)
+
             src_map = self.bench if src[0] == "bench" else self.board
             dst_map = self.bench if dst[0] == "bench" else self.board
             u_src = src_map.pop(src[1], None)
             u_dst = dst_map.pop(dst[1], None)
+            is_intentional_swap = (u_src is not None and u_dst is not None)
             if u_src is not None:
+                if dst[0] == "board" and dst_rc_key is not None:
+                    if u_src.key and u_src.key != "unknown":
+                        if src[0] == "bench" or is_intentional_swap:
+                            u_src.identity_verified = True
+                        self._last_known_hex_by_key[u_src.key] = dst_rc_key
+                    if src[0] == "board":
+                        if src_item_ts > 0.0:
+                            self._unit_item_mutated_ts[dst_rc_key] = src_item_ts
+                        if src_star_ts > 0.0:
+                            self._unit_star_mutated_ts[dst_rc_key] = src_star_ts
+                    else:
+                        if u_src.items:
+                            self._unit_item_mutated_ts[dst_rc_key] = now_ts
+                        if u_src.star >= 2:
+                            self._unit_star_mutated_ts[dst_rc_key] = now_ts
                 dst_map[dst[1]] = u_src
             if u_dst is not None:
+                if src[0] == "board" and src_rc_key is not None:
+                    if u_dst.key and u_dst.key != "unknown":
+                        if dst[0] == "bench" or is_intentional_swap:
+                            u_dst.identity_verified = True
+                        self._last_known_hex_by_key[u_dst.key] = src_rc_key
+                    if dst[0] == "board":
+                        if dst_item_ts > 0.0:
+                            self._unit_item_mutated_ts[src_rc_key] = dst_item_ts
+                        if dst_star_ts > 0.0:
+                            self._unit_star_mutated_ts[src_rc_key] = dst_star_ts
+                    else:
+                        if u_dst.items:
+                            self._unit_item_mutated_ts[src_rc_key] = now_ts
+                        if u_dst.star >= 2:
+                            self._unit_star_mutated_ts[src_rc_key] = now_ts
                 src_map[src[1]] = u_dst
             self._recount_equipped()
             self._touch_domain("bench" if src[0] == "bench" else "board", "bench" if dst[0] == "bench" else "board")
@@ -537,13 +818,13 @@ class TFTGameStateTracker:
             removed_items = [normalize_item_key(x) for x in target.items if normalize_item_key(x)]
             target.items.clear()
             if zone == "board" and isinstance(loc, (list, tuple)) and len(loc) == 2:
-                self._item_mutated_units.add((int(loc[0]), int(loc[1])))
+                self._unit_item_mutated_ts[(int(loc[0]), int(loc[1]))] = time.time()
             self._recount_equipped()
             self._touch_domain("board" if zone == "board" else "bench")
             return removed_items
 
     def return_items_to_bench(self, item_keys: List[str]) -> None:
-        """Append stripped/sold item keys into free physical item_bench slots (0..9) and decrement equipped_counts cleanly."""
+        """Append stripped/sold item keys into free physical item_bench slots (0..9) preferring right/bottom append and decrement equipped_counts cleanly."""
         if not item_keys:
             return
         norm_keys = [normalize_item_key(x) for x in item_keys if normalize_item_key(x)]
@@ -555,7 +836,13 @@ class TFTGameStateTracker:
             used_slots = {int(it.get("slot", i)) for i, it in enumerate(self.item_bench)}
             added_any = False
             for ik in norm_keys:
-                free_s = next((s for s in range(10) if s not in used_slots), None)
+                free_s: Optional[int] = None
+                if used_slots:
+                    cand_append = max(used_slots) + 1
+                    if 0 <= cand_append < 10 and cand_append not in used_slots:
+                        free_s = cand_append
+                if free_s is None:
+                    free_s = next((s for s in range(10) if s not in used_slots), None)
                 if free_s is not None:
                     used_slots.add(free_s)
                     self.item_bench.append({
@@ -582,13 +869,14 @@ class TFTGameStateTracker:
                 self._touch_domain("item_bench")
 
     def reconcile_vision_board(self, visible_hexes: List[Tuple[int, int]], capture_ts: Optional[float] = None) -> None:
-        """During planning phase, clear tracked board units absent for consecutive vision ticks (3 ticks if empty)."""
+        """During planning phase, clear tracked board units absent for consecutive vision ticks (3 ticks if count drops/empty)."""
         with self._lock:
             if self.in_combat or self._is_stale("board", capture_ts):
                 return
             vis = set(visible_hexes)
-            # Require 3 missing ticks when vision suddenly reports 0 units (guards post-combat return animation!)
-            req_ticks = 3 if (not vis and len(self.board) >= 2) else 2
+            # Require 3 missing ticks when vision reports fewer units than tracked (guards 1-2 tick HP-bar overlap / post-drag)
+            # or when vision suddenly reports 0 units (guards post-combat return animation!)
+            req_ticks = 3 if ((not vis and len(self.board) >= 2) or len(vis) < len(self.board)) else 2
             to_remove = []
             for rc, unit in self.board.items():
                 if rc in vis:
@@ -599,6 +887,8 @@ class TFTGameStateTracker:
                         to_remove.append(rc)
             for rc in to_remove:
                 del self.board[rc]
+                self._unit_item_mutated_ts.pop(rc, None)
+                self._unit_star_mutated_ts.pop(rc, None)
             if to_remove:
                 self._recount_equipped()
 
@@ -610,20 +900,29 @@ class TFTGameStateTracker:
         champ_roles: Optional[Dict[str, str]] = None,
         capture_ts: Optional[float] = None,
         eog_version: Optional[float] = None,
+        hex_item_counts: Optional[Dict[Tuple[int, int], int]] = None,
+        frontline_keys: Optional[set[str]] = None,
+        eog_mtime: Optional[float] = None,
+        raw_green_bar_count: Optional[int] = None,
     ) -> None:
         """Reconcile live vision HP-bar hexes/bench slots with TFTEoGStats.json boardPieces so FSM Planner sees real units."""
         with self._lock:
             if self.in_combat:
                 return
             roles = champ_roles or {}
-            eog_advanced = (eog_version is None) or (float(eog_version) != self._last_eog_version)
-            if eog_version is not None and float(eog_version) != self._last_eog_version:
-                self._last_eog_version = float(eog_version)
-                self._item_mutated_units.clear()
+            norm_frontline: Optional[set[str]] = None
+            if frontline_keys is not None:
+                norm_frontline = set(frontline_keys) | {normalize_champ_key(k) for k in frontline_keys}
 
             # 1) Sync Bench slots from bench_scan_rect green HP bars (preserve identities across merges/slot shifts!)
             if not self._is_stale("bench", capture_ts):
                 vis_bench = set(occupied_bench_slots)
+                prev_bench_keys = set(self.bench.keys())
+                # Reset pending unknown counters for slots no longer visible or already tracked
+                for k_p in list(self._pending_bench_unknowns.keys()):
+                    if k_p not in vis_bench or k_p in self.bench:
+                        del self._pending_bench_unknowns[k_p]
+
                 # Guard combat-exit transition where UE 5.7 temporarily hides bench HP bars (occ_bench=[])
                 req_bench_ticks = 4 if (not vis_bench and len(self.bench) >= 1) else 2
                 missing_known: List[Tuple[int, TrackedUnit]] = []
@@ -640,11 +939,16 @@ class TFTGameStateTracker:
                             to_drop.append(idx)
                 for idx in to_drop:
                     del self.bench[idx]
-                # Re-map displaced known units (e.g. after buy-index offset or 2★ merge) onto new OR 'unknown' bench slots!
-                remap_slots = [
-                    idx for idx in occupied_bench_slots
-                    if idx not in self.bench or self.bench[idx].key == "unknown"
-                ]
+                    self._unknown_bench_created_ts.pop(idx, None)
+                    self._pending_bench_unknowns.pop(idx, None)
+                if to_drop:
+                    self._recount_equipped()
+
+                # Re-map displaced known units ONLY onto brand-new slots (never overwrite pre-existing 'unknown' slots!)
+                remap_slots = list(dict.fromkeys(
+                    idx for idx in occupied_bench_slots if idx not in prev_bench_keys
+                ))
+                remapped_any = False
                 for old_idx, u_m in missing_known:
                     if not remap_slots:
                         break
@@ -652,18 +956,78 @@ class TFTGameStateTracker:
                     remap_slots.remove(best_new)
                     u_m.missing_ticks = 0
                     self.bench[best_new] = u_m
+                    self._pending_bench_unknowns.pop(best_new, None)
+                    self._unknown_bench_created_ts.pop(best_new, None)
+                    remapped_any = True
+                if remapped_any:
+                    self._recount_equipped()
+
+                # Require 2 consecutive frames before creating a new 'unknown' bench unit on passive ticks
+                # (keep single-tick creation when capture_ts is None for unit tests, unless a tracked unit is shifting)
+                has_missing_tracked = any(u.missing_ticks > 0 for u in self.bench.values())
                 for idx in occupied_bench_slots:
                     if idx not in self.bench:
-                        self.bench[idx] = TrackedUnit(key="unknown", star=1, items=[])
+                        if capture_ts is None and not has_missing_tracked:
+                            self.bench[idx] = TrackedUnit(key="unknown", star=1, items=[], identity_verified=False)
+                            self._unknown_bench_created_ts[idx] = time.time()
+                            self._pending_bench_unknowns.pop(idx, None)
+                        else:
+                            cnt_u = self._pending_bench_unknowns.get(idx, 0) + 1
+                            if cnt_u >= 2:
+                                self.bench[idx] = TrackedUnit(key="unknown", star=1, items=[], identity_verified=False)
+                                self._unknown_bench_created_ts[idx] = time.time()
+                                self._pending_bench_unknowns.pop(idx, None)
+                            else:
+                                self._pending_bench_unknowns[idx] = cnt_u
+                    else:
+                        self._pending_bench_unknowns.pop(idx, None)
                 self._touch_domain("bench", ts=capture_ts)
 
             # 2) Sync Board hexes from board_scan_rect green HP bars + TFTEoGStats.json units (guarded by board freshness)
             if not self._is_stale("board", capture_ts):
-                # ALWAYS reconcile board even when occupied_hexes is empty so ghost units clear!
-                self.reconcile_vision_board(occupied_hexes, capture_ts=capture_ts)
+                if raw_green_bar_count is not None:
+                    self.visible_board_bar_count = int(raw_green_bar_count)
+                eog_advanced = (eog_version is None) or (float(eog_version) != self._last_eog_version)
+                if eog_version is not None and float(eog_version) != self._last_eog_version:
+                    self._last_eog_version = float(eog_version)
+                    if eog_mtime is None:
+                        self._unit_item_mutated_ts.clear()
+
+                # Record last known hex for existing verified board units before vision reconciliation
+                for rc, u in self.board.items():
+                    if u.key and u.key != "unknown" and u.identity_verified:
+                        self._last_known_hex_by_key[u.key] = rc
+
+                # Skip dropping tracked units when raw green bars + EoG confirm full board despite hex bar collision
+                skip_board_drop = bool(
+                    raw_green_bar_count is not None
+                    and len(self.board) > 0
+                    and int(raw_green_bar_count) >= len(self.board)
+                    and len(eog_units) >= len(self.board)
+                    and len(occupied_hexes) < int(raw_green_bar_count)
+                )
+                if skip_board_drop:
+                    vis_now = set(occupied_hexes)
+                    for rc_b, u_b in self.board.items():
+                        if rc_b in vis_now:
+                            u_b.missing_ticks = 0
+                else:
+                    # ALWAYS reconcile board even when occupied_hexes is empty so ghost units clear!
+                    self.reconcile_vision_board(occupied_hexes, capture_ts=capture_ts)
+
+                for rc, u in self.board.items():
+                    if u.key and u.key != "unknown" and u.identity_verified:
+                        self._last_known_hex_by_key[u.key] = rc
 
                 if occupied_hexes:
-                    unmapped_hexes = [rc for rc in occupied_hexes if rc not in self.board]
+                    seen_occ: set[Tuple[int, int]] = set()
+                    unmapped_hexes: List[Tuple[int, int]] = []
+                    for raw_rc in occupied_hexes:
+                        rc_t = (int(raw_rc[0]), int(raw_rc[1]))
+                        if rc_t not in self.board and rc_t not in seen_occ:
+                            seen_occ.add(rc_t)
+                            unmapped_hexes.append(rc_t)
+
                     # Normalize all incoming EoG unit records
                     eog_by_key: Dict[str, List[Dict[str, Any]]] = {}
                     for eu in eog_units:
@@ -679,6 +1043,12 @@ class TFTGameStateTracker:
                     for ek_list in eog_by_key.values():
                         ek_list.sort(key=lambda d: (d["star"], len(d["items"])), reverse=True)
 
+                    eog_ts = (
+                        float(eog_mtime)
+                        if eog_mtime is not None
+                        else (float(capture_ts) if (eog_advanced and capture_ts is not None) else 0.0)
+                    )
+
                     # Refresh star & normalized items of already-tracked board units
                     tracked_by_key: Dict[str, List[Tuple[int, int]]] = {}
                     for rc, u in self.board.items():
@@ -692,41 +1062,135 @@ class TFTGameStateTracker:
                                 if not eog_list:
                                     break
                                 matched_eu = eog_list.pop(0)
-                                self.board[rc].star = matched_eu["star"]
-                                # Never clobber mid-round removed/equipped items with stale same-round TFTEoGStats.json!
-                                if eog_advanced or rc not in self._item_mutated_units:
+                                eu_star = int(matched_eu["star"])
+                                star_mut_ts = self._unit_star_mutated_ts.get(rc, 0.0)
+                                if eu_star >= self.board[rc].star or eog_ts > star_mut_ts:
+                                    self.board[rc].star = eu_star
+                                    if eog_ts > star_mut_ts:
+                                        self._unit_star_mutated_ts.pop(rc, None)
+                                # Never clobber mid-round removed/equipped items with stale TFTEoGStats.json!
+                                item_mut_ts = self._unit_item_mutated_ts.get(rc, 0.0)
+                                if (eog_mtime is not None and eog_ts > item_mut_ts) or (
+                                    eog_mtime is None and (eog_advanced or rc not in self._unit_item_mutated_ts)
+                                ):
                                     self.board[rc].items = list(matched_eu["items"])
+                                    if eog_mtime is not None and eog_ts > item_mut_ts:
+                                        self._unit_item_mutated_ts.pop(rc, None)
 
                     rem_eog: List[Dict[str, Any]] = []
                     for ek_list in eog_by_key.values():
                         rem_eog.extend(ek_list)
 
-                    # Refresh any 'unknown' hexes if we have real EoG units
-                    for rc, u in list(self.board.items()):
-                        if u.key == "unknown" and rem_eog:
-                            pick_i = 0
-                            for idx_e, eu in enumerate(rem_eog):
-                                is_front = roles.get(eu["key"], "ad") in ("tank", "bruiser")
-                                if (rc[0] <= 1 and is_front) or (rc[0] >= 2 and not is_front):
-                                    pick_i = idx_e
-                                    break
-                            eu = rem_eog.pop(pick_i)
-                            self.board[rc] = TrackedUnit(key=eu["key"], star=eu["star"], items=eu["items"])
+                    def _is_front(ek: str) -> bool:
+                        if norm_frontline is not None:
+                            return ek in norm_frontline
+                        return roles.get(ek, "ad") in ("tank", "bruiser")
 
-                    for rc in unmapped_hexes:
-                        if rem_eog:
-                            pick_i = 0
-                            for idx_e, eu in enumerate(rem_eog):
-                                is_front = roles.get(eu["key"], "ad") in ("tank", "bruiser")
-                                if (rc[0] <= 1 and is_front) or (rc[0] >= 2 and not is_front):
-                                    pick_i = idx_e
-                                    break
-                            eu = rem_eog.pop(pick_i)
-                            self.board[rc] = TrackedUnit(key=eu["key"], star=eu["star"], items=eu["items"])
+                    def _score_pair(rc: Tuple[int, int], eu: Dict[str, Any]) -> float:
+                        score = 0.0
+                        ek = eu["key"]
+                        if self._last_known_hex_by_key.get(ek) == rc:
+                            score += 35.0
+                        is_f = _is_front(ek)
+                        if (rc[0] <= 1 and is_f) or (rc[0] >= 2 and not is_f):
+                            score += 28.0
                         else:
-                            self.board[rc] = TrackedUnit(key="unknown", star=1, items=[])
+                            score -= 26.0
+                        if hex_item_counts is not None and rc in hex_item_counts:
+                            vis_cnt = int(hex_item_counts[rc])
+                            eog_cnt = len(eu["items"])
+                            # Thief's Gloves shows 3 icons under HP bar when equipped (tg + 2 temp items)
+                            eog_cnt_eff = min(3, eog_cnt)
+                            if vis_cnt == eog_cnt_eff:
+                                score += 50.0 if eog_cnt_eff >= 1 else 22.0
+                            elif (vis_cnt == 0 and eog_cnt_eff >= 1) or (vis_cnt >= 1 and eog_cnt_eff == 0):
+                                score -= 45.0
+                            else:
+                                score -= 10.0 * abs(vis_cnt - eog_cnt_eff)
+                        return score
+
+                    # Unified global matching across ALL 'unknown' + unmapped board hexes
+                    unknown_hexes = [rc for rc, u in self.board.items() if u.key == "unknown"]
+                    need_hexes_initial: List[Tuple[int, int]] = list(unknown_hexes) + list(unmapped_hexes)
+                    rem_eog_initial: List[Dict[str, Any]] = list(rem_eog)
+
+                    score_matrix: Dict[Tuple[Tuple[int, int], int], float] = {}
+                    for rc in need_hexes_initial:
+                        for j, eu in enumerate(rem_eog_initial):
+                            score_matrix[(rc, j)] = _score_pair(rc, eu)
+
+                    rem_hexes: List[Tuple[int, int]] = list(need_hexes_initial)
+                    rem_indices: List[int] = list(range(len(rem_eog_initial)))
+
+                    while rem_hexes and rem_indices:
+                        best_rc = rem_hexes[0]
+                        best_j = rem_indices[0]
+                        best_sc = score_matrix[(best_rc, best_j)]
+                        for rc in rem_hexes:
+                            for j in rem_indices:
+                                sc = score_matrix[(rc, j)]
+                                if sc > best_sc:
+                                    best_sc = sc
+                                    best_rc = rc
+                                    best_j = j
+
+                        eu = rem_eog_initial[best_j]
+                        other_eu_scores = [
+                            score_matrix[(best_rc, j2)]
+                            for j2 in range(len(rem_eog_initial))
+                            if j2 != best_j
+                        ]
+                        other_rc_scores = [
+                            score_matrix[(rc2, best_j)]
+                            for rc2 in need_hexes_initial
+                            if rc2 != best_rc
+                        ]
+                        is_one_to_one = (len(need_hexes_initial) == 1 and len(rem_eog_initial) == 1)
+                        beats_second_eu = bool(other_eu_scores) and ((best_sc - max(other_eu_scores)) >= 18.0)
+                        beats_second_rc = bool(other_rc_scores) and ((best_sc - max(other_rc_scores)) >= 18.0)
+                        has_distinct_margin = (
+                            (beats_second_eu and beats_second_rc)
+                            or (beats_second_eu and not other_rc_scores and best_sc >= 0.0)
+                            or (beats_second_rc and not other_eu_scores and best_sc >= 0.0)
+                        )
+                        verified = bool(
+                            (is_one_to_one and best_sc >= 0.0)
+                            or (self._last_known_hex_by_key.get(eu["key"]) == best_rc)
+                            or has_distinct_margin
+                        )
+                        self.board[best_rc] = TrackedUnit(
+                            key=eu["key"],
+                            star=eu["star"],
+                            items=list(eu["items"]),
+                            identity_verified=verified,
+                        )
+                        if verified:
+                            self._last_known_hex_by_key[eu["key"]] = best_rc
+                        rem_hexes.remove(best_rc)
+                        rem_indices.remove(best_j)
+
+                    for rc in rem_hexes:
+                        if rc not in self.board:
+                            self.board[rc] = TrackedUnit(key="unknown", star=1, items=[], identity_verified=False)
+                        else:
+                            self.board[rc].identity_verified = False
                 self._recount_equipped()
                 self._touch_domain("board", ts=capture_ts)
+
+    def get_equipped_counts_copy(self) -> Dict[str, int]:
+        """Return a thread-safe shallow copy of equipped_counts."""
+        with self._lock:
+            return dict(self.equipped_counts)
+
+    def get_augments_copy(self) -> List[str]:
+        """Return a thread-safe shallow copy of augments_picked."""
+        with self._lock:
+            return list(self.augments_picked)
+
+    def get_board_keys_copy(self) -> List[str]:
+        """Return a thread-safe list of known champion keys currently on the board."""
+        with self._lock:
+            return [u.key for u in self.board.values() if u.key and u.key != "unknown"]
 
     def _recount_equipped(self) -> None:
         counts: Dict[str, int] = {}
@@ -805,10 +1269,11 @@ class TFTGameStateTracker:
     def append_jsonl_record(self, action_obj: Dict[str, Any], path: Optional[Path] = None) -> None:
         ensure_dirs()
         target = path or (DATASET_DIR / "tft_round_dataset.jsonl")
-        rec = {
-            "state": self.to_dict(),
-            "prompt": self.build_vietnamese_round_prompt(),
-            "action": action_obj,
-        }
+        with self._lock:
+            rec = {
+                "state": self.to_dict(),
+                "prompt": self.build_vietnamese_round_prompt(),
+                "action": action_obj,
+            }
         with target.open("a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")

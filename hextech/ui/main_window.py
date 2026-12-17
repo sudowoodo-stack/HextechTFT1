@@ -325,6 +325,7 @@ class HextechMainWindow(QMainWindow):
     icons_ready_signal = Signal(int)
     sync_done_signal = Signal(bool, str)
     comp_details_ready_signal = Signal(object)
+    comp_picker_sync_done_signal = Signal(bool, str)
 
     def __init__(self, cfg: BotConfig, db: MetaTFTDatabase, runner: BotRunner) -> None:
         super().__init__()
@@ -337,6 +338,8 @@ class HextechMainWindow(QMainWindow):
         self._augment_dialog_dnd_hidden: bool = False
         self._latest_aug_payload: Any = None
         self._closing: bool = False
+        self._comp_picker_syncing: bool = False
+        self._active_comp_picker: Optional[MetaCompPickerDialog] = None
         self.sound = SoundManager(
             enabled=cfg.sound_enabled,
             dnd_muted=bool(cfg.dnd_mode and not (self._last_is_tft_fg or self._last_is_app_fg)),
@@ -376,6 +379,12 @@ class HextechMainWindow(QMainWindow):
             self.floating_overlay.set_safe_mode_visual(self.cfg.safe_copilot_mode)
             if hasattr(self.floating_overlay, "set_dnd_visual"):
                 self.floating_overlay.set_dnd_visual(self.cfg.dnd_mode)
+            if hasattr(self.floating_overlay, "set_play_style_visual"):
+                cur_ps = str(
+                    getattr(self.runner, "play_style_override", getattr(self.cfg, "play_style_override", "auto"))
+                    or "auto"
+                )
+                self.floating_overlay.set_play_style_visual(cur_ps)
             if hasattr(self.floating_overlay, "dnd_toggled_signal"):
                 self.floating_overlay.dnd_toggled_signal.connect(self._apply_dnd_state)
             if (
@@ -433,14 +442,21 @@ class HextechMainWindow(QMainWindow):
                 self._restore_from_tray()
 
     def _stop_all_automation(self) -> None:
-        if self.runner.auto_running:
-            self.runner.toggle_auto()
-        if self.runner.xa_running:
-            self.runner.toggle_xa()
-        if self.runner.auto_roll:
-            self.runner.toggle_roll()
-        if self.runner.agent_autoplay_enabled:
-            self.runner.toggle_agent_autoplay()
+        if hasattr(self.runner, "panic_stop") and callable(self.runner.panic_stop):
+            self.runner.panic_stop()
+        else:
+            ctrl = getattr(self.runner, "controller", None)
+            if ctrl is not None and hasattr(ctrl, "request_abort"):
+                ctrl.request_abort()
+            self.runner.auto_running = False
+            self.runner.xa_running = False
+            self.runner.auto_roll = False
+            self.runner.orb_pickup_enabled = False
+            self.runner.agent_autoplay_enabled = False
+            if hasattr(self.runner, "agent_executor"):
+                self.runner.agent_executor.shadow_only = True
+            if hasattr(self.runner, "_emit_status"):
+                self.runner._emit_status()
         self.append_log("⏹ Đã dừng toàn bộ Autoplay từ khay hệ thống.")
 
     def _on_app_state_changed(self, state: Qt.ApplicationState) -> None:
@@ -597,6 +613,33 @@ class HextechMainWindow(QMainWindow):
         r_res.addWidget(lbl_r)
         r_res.addWidget(self.res_cb, 1)
         pl.addLayout(r_res)
+
+        r_style = QHBoxLayout()
+        lbl_style = QLabel("Lối chơi")
+        lbl_style.setFixedWidth(90)
+        self.play_style_cb = QComboBox()
+        self.play_style_cb.setToolTip(
+            "Chế độ Lên cấp / Slow Roll cho Autoplay & Cố vấn:\n"
+            "• Tự động theo bài: theo play_style của đội hình đang chọn\n"
+            "• Slow Roll Lv 5/6/7: khóa cấp 5/6/7 giữ 50 vàng roll tướng 1v/2v/3v 3★\n"
+            "• Fast 8 / Fast 9: ưu tiên mua XP lên cấp 8 / 9 tìm Carry 4v / 5v"
+        )
+        for ps_label, ps_data in [
+            ("Tự động theo bài", "auto"),
+            ("Slow Roll Lv 5 (1v 3★)", "lvl 5"),
+            ("Slow Roll Lv 6 (2v 3★)", "lvl 6"),
+            ("Slow Roll Lv 7 (3v 3★)", "lvl 7"),
+            ("Fast 8 (Carry 4v)", "Fast 8"),
+            ("Fast 9 (Carry 5v)", "Fast 9"),
+        ]:
+            self.play_style_cb.addItem(ps_label, ps_data)
+        init_ps = str(getattr(self.cfg, "play_style_override", "auto") or "auto")
+        init_ps_idx = self.play_style_cb.findData(init_ps)
+        self.play_style_cb.setCurrentIndex(init_ps_idx if init_ps_idx >= 0 else 0)
+        self.play_style_cb.currentIndexChanged.connect(self._on_play_style_changed)
+        r_style.addWidget(lbl_style)
+        r_style.addWidget(self.play_style_cb, 1)
+        pl.addLayout(r_style)
 
         r_eco = QHBoxLayout()
         r_eco.addWidget(QLabel(tr(self.cfg.language, "eco")), 1)
@@ -908,6 +951,7 @@ class HextechMainWindow(QMainWindow):
         self.icons_ready_signal.connect(self._on_icons_downloaded)
         self.sync_done_signal.connect(self._on_sync_done)
         self.comp_details_ready_signal.connect(self._on_comp_details_ready)
+        self.comp_picker_sync_done_signal.connect(self._on_comp_picker_sync_done)
 
     def initialize_data_async(self) -> None:
         self.append_log(f"🌐 Đang đồng bộ MetaTFT Mùa {self.cfg.season} & Đội hình trong game...")
@@ -1106,13 +1150,33 @@ class HextechMainWindow(QMainWindow):
         for ck, card in self._cards.items():
             card.set_selected(ck in self.selected_champs)
 
+        comp_ck = str(getattr(comp, "cluster_key", "") or "").strip()
+        match_idx = -1
         for idx, t in enumerate(self.all_teams):
-            if t.title == comp.title:
-                self.active_team_idx = idx
-                self.comp_cb.blockSignals(True)
-                self.comp_cb.setCurrentIndex(idx + 1)
-                self.comp_cb.blockSignals(False)
+            if t is comp:
+                match_idx = idx
                 break
+        if match_idx < 0 and comp_ck:
+            first_ck_idx = -1
+            for idx, t in enumerate(self.all_teams):
+                if str(getattr(t, "cluster_key", "") or "").strip() == comp_ck:
+                    if first_ck_idx < 0:
+                        first_ck_idx = idx
+                    if getattr(t, "source", "") == getattr(comp, "source", ""):
+                        match_idx = idx
+                        break
+            if match_idx < 0:
+                match_idx = first_ck_idx
+        if match_idx < 0:
+            for idx, t in enumerate(self.all_teams):
+                if t.title == comp.title:
+                    match_idx = idx
+                    break
+        if match_idx >= 0:
+            self.active_team_idx = match_idx
+            self.comp_cb.blockSignals(True)
+            self.comp_cb.setCurrentIndex(match_idx + 1)
+            self.comp_cb.blockSignals(False)
 
         self._sync_selection_to_runner()
         if self.augment_dialog is not None:
@@ -1265,6 +1329,22 @@ class HextechMainWindow(QMainWindow):
                 self.augment_dialog.show()
                 self.augment_dialog.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, prev_no_act)
 
+    @staticmethod
+    def _set_dialog_stay_on_top(dlg: Optional[QWidget], stay_on_top: bool) -> None:
+        if dlg is None:
+            return
+        want = bool(stay_on_top)
+        has_flag = bool(dlg.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+        if has_flag == want:
+            return
+        was_visible = dlg.isVisible()
+        dlg.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, want)
+        if was_visible:
+            prev_no_act = dlg.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+            dlg.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+            dlg.show()
+            dlg.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, prev_no_act)
+
     def _apply_dnd_state(self, enabled: bool) -> None:
         enabled = bool(enabled)
         self.cfg.dnd_mode = enabled
@@ -1279,7 +1359,15 @@ class HextechMainWindow(QMainWindow):
             self._tray_dnd_act.blockSignals(False)
         if self.hud_manager and hasattr(self.hud_manager, "set_dnd_mode"):
             self.hud_manager.set_dnd_mode(enabled)
-        self._sync_board_dialog_dnd()
+        stay_on_top = not enabled
+        if enabled:
+            self._sync_board_dialog_dnd()
+            self._set_dialog_stay_on_top(self.board_dialog, stay_on_top)
+            self._set_dialog_stay_on_top(self.augment_dialog, stay_on_top)
+        else:
+            self._set_dialog_stay_on_top(self.board_dialog, stay_on_top)
+            self._set_dialog_stay_on_top(self.augment_dialog, stay_on_top)
+            self._sync_board_dialog_dnd()
         if self.floating_overlay:
             if hasattr(self.floating_overlay, "set_dnd_visual"):
                 self.floating_overlay.set_dnd_visual(enabled)
@@ -1351,6 +1439,27 @@ class HextechMainWindow(QMainWindow):
         if self.floating_overlay:
             self.floating_overlay.set_safe_mode_visual(safe)
 
+    def _refresh_hotkey_labels(self) -> None:
+        """Refresh hotkey labels in MainWindow and FloatingOverlay without overwriting Safe Mode locks."""
+        if hasattr(self, "row_auto_roll") and hasattr(self.row_auto_roll, "lbl"):
+            self.row_auto_roll.lbl.setText(f"Tự đổi shop [{self.cfg.hotkey_roll.upper()}]")
+        if hasattr(self, "row_overlay") and hasattr(self.row_overlay, "lbl"):
+            self.row_overlay.lbl.setText(f"Hiện bảng HUD [{self.cfg.hotkey_overlay.upper()}]")
+        self._apply_safe_mode_ui(self.cfg.safe_copilot_mode)
+        if not self.cfg.safe_copilot_mode:
+            if getattr(self.runner, "auto_running", False):
+                self.btn_auto.setObjectName("danger_btn")
+                self.btn_auto.setText(f"  DỪNG AUTO  [{self.cfg.hotkey_auto.upper()}]")
+                self.btn_auto.setIcon(make_svg_icon("stop", "#FFFFFF", 14))
+                self.btn_auto.style().unpolish(self.btn_auto)
+                self.btn_auto.style().polish(self.btn_auto)
+            if getattr(self.runner, "xa_running", False):
+                self.btn_xa.setObjectName("amber_btn")
+                self.btn_xa.setStyleSheet("")
+                self.btn_xa.setText(f"  DỪNG XẢ  [{self.cfg.hotkey_xa.upper()}]")
+        if self.floating_overlay and hasattr(self.floating_overlay, "refresh_hotkey_labels"):
+            self.floating_overlay.refresh_hotkey_labels()
+
     def _on_auto_accept_toggle(self, checked: bool) -> None:
         self.cfg.auto_accept = checked
         self.cfg.save()
@@ -1369,6 +1478,16 @@ class HextechMainWindow(QMainWindow):
     def _on_res_changed(self, r: str) -> None:
         self.cfg.resolution = r
         self.cfg.save()
+
+    def _on_play_style_changed(self, _idx: int) -> None:
+        mode = str(self.play_style_cb.currentData() or "auto")
+        if hasattr(self.runner, "set_play_style_override"):
+            self.runner.set_play_style_override(mode)
+        else:
+            setattr(self.cfg, "play_style_override", mode)
+            self.cfg.save()
+        if self.floating_overlay and hasattr(self.floating_overlay, "set_play_style_visual"):
+            self.floating_overlay.set_play_style_visual(mode)
 
     def _on_eco_changed(self, val: int) -> None:
         self.cfg.eco_threshold = val
@@ -1424,15 +1543,44 @@ class HextechMainWindow(QMainWindow):
         QMessageBox.information(self, "Language", "Đã đổi ngôn ngữ! Khởi động lại Tool để áp dụng.")
 
     # ---- Dialog Openers ----
+    def _on_comp_picker_sync_done(self, ok: bool, msg: str) -> None:
+        self._comp_picker_syncing = False
+        self._on_sync_done(ok, msg)
+        dlg = self._active_comp_picker
+        if dlg is not None:
+            try:
+                dlg.finish_async_sync(self.all_teams)
+            except RuntimeError:
+                self._active_comp_picker = None
+
     def open_comp_picker(self) -> None:
-        def _sync_cb() -> List[MetaComp]:
-            self.db.load_or_sync(force_online=True)
-            self._on_sync_done(True, f"MetaTFT Mùa {self.cfg.season}: {len(self.db.comps)} đội hình.")
-            return self.all_teams
+        def _sync_cb() -> Optional[List[MetaComp]]:
+            if self._comp_picker_syncing:
+                return None
+            self._comp_picker_syncing = True
+
+            def _worker() -> None:
+                try:
+                    ok, msg = self.db.load_or_sync(force_online=True)
+                except Exception as exc:
+                    ok, msg = False, f"Lỗi đồng bộ MetaTFT: {exc}"
+                if not self._closing:
+                    self.comp_picker_sync_done_signal.emit(
+                        bool(ok),
+                        msg or f"MetaTFT Mùa {self.cfg.season}: {len(self.db.comps)} đội hình.",
+                    )
+
+            threading.Thread(target=_worker, daemon=True).start()
+            return None
 
         dlg = MetaCompPickerDialog(self.db, self.all_teams, self.active_comp, on_sync=_sync_cb, parent=self)
         dlg.comp_selected.connect(self.apply_comp)
-        dlg.exec()
+        self._active_comp_picker = dlg
+        try:
+            dlg.exec()
+        finally:
+            if self._active_comp_picker is dlg:
+                self._active_comp_picker = None
 
     def open_artifact_advisor(self) -> None:
         title = self.active_comp.title if self.active_comp else "Đội hình đang chọn"
@@ -1522,10 +1670,20 @@ class HextechMainWindow(QMainWindow):
             )
             self.board_dialog.nudge_changed.connect(self._on_board_nudge)
             self.board_dialog.grid_overlay_toggled.connect(self._on_grid_overlay_toggle)
+            self.board_dialog.occupied_changed.connect(self._on_manual_board_edited)
         self._board_dialog_dnd_hidden = False
         self.board_dialog.show()
         self.board_dialog.raise_()
         self.runner.refresh_ghost_board()
+
+    def _on_manual_board_edited(self, hexes: list) -> None:
+        clean_hexes = [(int(r), int(c)) for r, c in hexes]
+        if hasattr(self.runner, "set_manual_board_hexes"):
+            self.runner.set_manual_board_hexes(clean_hexes)
+        else:
+            self.runner.detected_board_hexes = list(clean_hexes)
+        if self.hud_manager and hasattr(self.hud_manager, "refresh_board_grid"):
+            self.hud_manager.refresh_board_grid()
 
     def _on_board_nudge(self, dx: int, dy: int) -> None:
         self.cfg.board_nudge_x = dx
@@ -1541,6 +1699,16 @@ class HextechMainWindow(QMainWindow):
         if visible:
             self.runner.refresh_ghost_board()
 
+    def _on_quick_eco_changed(self, val: int) -> None:
+        clamped = max(0, min(100, int(val)))
+        self.cfg.eco_threshold = clamped
+        if self.eco_spin.value() != clamped:
+            self.eco_spin.blockSignals(True)
+            self.eco_spin.setValue(clamped)
+            self.eco_spin.blockSignals(False)
+        self.cfg.save()
+        self.runner._emit_status()
+
     def open_settings(self) -> None:
         if self.runner.auto_running:
             self.append_log("⚠️ TẮT AUTO trước khi mở Cài Đặt!")
@@ -1549,8 +1717,7 @@ class HextechMainWindow(QMainWindow):
         if dlg.exec():
             self.sound.enabled = self.cfg.sound_enabled
             self.runner.register_hotkeys()
-            self.btn_auto.setText(f"  BẮT ĐẦU AUTO  [{self.cfg.hotkey_auto.upper()}]")
-            self.btn_xa.setText(f"  XẢ VÀNG  [{self.cfg.hotkey_xa.upper()}]")
+            self._refresh_hotkey_labels()
 
     def open_quick_settings(self) -> None:
         dlg = QuickSettingsDialog(
@@ -1558,9 +1725,11 @@ class HextechMainWindow(QMainWindow):
             on_roll_delay_changed=lambda v: self.roll_slider.setValue(v),
             on_open_full_settings=self.open_settings,
             parent=None,
+            on_eco_changed=self._on_quick_eco_changed,
         )
         dlg.exec()
         self.runner.register_hotkeys()
+        self._refresh_hotkey_labels()
 
     def open_guide(self) -> None:
         GuideDialog(self.cfg, parent=self).exec()
@@ -1607,6 +1776,15 @@ class HextechMainWindow(QMainWindow):
     def _on_status_update(self, st: dict) -> None:
         if "dnd_mode" in st and bool(st["dnd_mode"]) != bool(self.cfg.dnd_mode):
             self._apply_dnd_state(bool(st["dnd_mode"]))
+        if "play_style_override" in st and hasattr(self, "play_style_cb"):
+            ps_mode = str(st.get("play_style_override") or "auto")
+            idx_ps = self.play_style_cb.findData(ps_mode)
+            if idx_ps >= 0 and self.play_style_cb.currentIndex() != idx_ps:
+                self.play_style_cb.blockSignals(True)
+                self.play_style_cb.setCurrentIndex(idx_ps)
+                self.play_style_cb.blockSignals(False)
+            if self.floating_overlay and hasattr(self.floating_overlay, "set_play_style_visual"):
+                self.floating_overlay.set_play_style_visual(ps_mode)
         g_str = str(st["gold"]) if st["gold"] is not None else "--"
         if st.get("safe_mode"):
             self.status_lbl.setText(f"🛡️ SAFE CO-PILOT  •  VÀNG {g_str}  •  ECO {st['eco']}")

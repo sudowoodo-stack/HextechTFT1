@@ -85,6 +85,7 @@ class MetaCompPickerDialog(QDialog):
         self.active_comp = active_comp
         self.on_sync = on_sync
         self._filter_mode = "all"
+        self._syncing: bool = False
 
         self.setWindowTitle("📋 Bảng Chọn Đội Hình Meta TFT")
         self.resize(940, 680)
@@ -154,17 +155,28 @@ class MetaCompPickerDialog(QDialog):
             b.setChecked(k == key)
         self._render_list()
 
+    def finish_async_sync(self, comps: Optional[List[MetaComp]] = None) -> None:
+        """Called on GUI thread once an async on_sync worker completes."""
+        self._syncing = False
+        if comps is not None:
+            self.all_comps = list(comps)
+        self.sync_btn.setEnabled(True)
+        self.sync_btn.setText("🌐 Đồng bộ MetaTFT")
+        self._render_list()
+
     def _handle_sync(self) -> None:
-        if self.on_sync:
-            self.sync_btn.setEnabled(False)
-            self.sync_btn.setText("⏳ Đang tải...")
-            QGuiApplication.processEvents()
-            try:
-                self.all_comps = self.on_sync()
-            finally:
-                self.sync_btn.setEnabled(True)
-                self.sync_btn.setText("🌐 Đồng bộ MetaTFT")
-            self._render_list()
+        if not self.on_sync or self._syncing:
+            return
+        self._syncing = True
+        self.sync_btn.setEnabled(False)
+        self.sync_btn.setText("⏳ Đang tải...")
+        try:
+            res = self.on_sync()
+        except Exception:
+            self.finish_async_sync(None)
+            return
+        if isinstance(res, list):
+            self.finish_async_sync(res)
 
     def _render_list(self) -> None:
         while self.list_layout.count():
@@ -207,7 +219,16 @@ class MetaCompPickerDialog(QDialog):
         self.list_layout.addStretch()
 
     def _build_comp_card(self, comp: MetaComp) -> QFrame:
-        is_sel = self.active_comp is not None and self.active_comp.title == comp.title
+        is_sel = False
+        if self.active_comp is not None:
+            act_ck = str(getattr(self.active_comp, "cluster_key", "") or "").strip()
+            cur_ck = str(getattr(comp, "cluster_key", "") or "").strip()
+            if self.active_comp is comp:
+                is_sel = True
+            elif act_ck and cur_ck:
+                is_sel = act_ck == cur_ck and getattr(self.active_comp, "source", "") == getattr(comp, "source", "")
+            else:
+                is_sel = self.active_comp.title == comp.title
         card = QFrame()
         card.setObjectName("comp_card")
         if is_sel:
@@ -385,7 +406,7 @@ class SettingsDialog(QDialog):
         self.cfg = cfg
         self.on_roi_action = on_roi_action
         self.setWindowTitle("Cài Đặt Nâng Cao")
-        self.resize(520, 620)
+        self.resize(520, 650)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(18, 16, 18, 16)
@@ -414,6 +435,7 @@ class SettingsDialog(QDialog):
             ("hotkey_dinh_vi_bc", "Định Vị Bàn Cờ (F11):"),
             ("hotkey_prev_team", "Đội Hình Trước (F12):"),
             ("hotkey_next_team", "Đội Hình Sau (PageDown):"),
+            ("hotkey_panic", "Dừng Khẩn Cấp (Pause):"),
         ]
         self._inputs: Dict[str, QLineEdit] = {}
         for row, (attr, label) in enumerate(hk_specs):
@@ -490,11 +512,14 @@ class QuickSettingsDialog(QDialog):
         on_roll_delay_changed: Optional[Callable[[int], None]] = None,
         on_open_full_settings: Optional[Callable[[], None]] = None,
         parent: Optional[QWidget] = None,
+        on_eco_changed: Optional[Callable[[int], None]] = None,
     ) -> None:
         super().__init__(parent)
         self.cfg = cfg
         self.on_roll_delay_changed = on_roll_delay_changed
         self.on_open_full_settings = on_open_full_settings
+        self.on_eco_changed = on_eco_changed
+        self._dirty: bool = False
         self.setWindowTitle("Điều Khiển Nhanh")
         if not getattr(cfg, "dnd_mode", True):
             self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
@@ -509,19 +534,21 @@ class QuickSettingsDialog(QDialog):
         # Tab 1: Speed & Eco
         t1 = QWidget()
         l1 = QVBoxLayout(t1)
-        self.spd_lbl = QLabel(f"TỐC ĐỘ ROLL: {cfg.roll_delay_ms} ms")
+        init_delay = max(300, min(2000, int(cfg.roll_delay_ms)))
+        self.spd_lbl = QLabel(f"TỐC ĐỘ ROLL: {init_delay} ms")
         self.spd_lbl.setStyleSheet("font-weight: 800; color: #7DD3FC;")
         self.spd_slider = QSlider(Qt.Orientation.Horizontal)
-        self.spd_slider.setRange(120, 800)
-        self.spd_slider.setValue(cfg.roll_delay_ms)
+        self.spd_slider.setRange(300, 2000)
+        self.spd_slider.setValue(init_delay)
         self.spd_slider.valueChanged.connect(self._on_speed)
         l1.addWidget(self.spd_lbl)
         l1.addWidget(self.spd_slider)
 
-        self.eco_lbl = QLabel(f"NGƯỠNG ECO: {cfg.eco_threshold} vàng")
+        init_eco = max(0, min(100, int(cfg.eco_threshold)))
+        self.eco_lbl = QLabel(f"NGƯỠNG ECO: {init_eco} vàng")
         self.eco_slider = QSlider(Qt.Orientation.Horizontal)
         self.eco_slider.setRange(0, 100)
-        self.eco_slider.setValue(cfg.eco_threshold)
+        self.eco_slider.setValue(init_eco)
         self.eco_slider.valueChanged.connect(self._on_eco)
         l1.addWidget(self.eco_lbl)
         l1.addWidget(self.eco_slider)
@@ -556,21 +583,37 @@ class QuickSettingsDialog(QDialog):
         lay.addWidget(more_btn)
 
     def _on_speed(self, val: int) -> None:
-        self.spd_lbl.setText(f"TỐC ĐỘ ROLL: {val} ms")
-        self.cfg.roll_delay_ms = val
+        clamped = max(300, min(2000, int(val)))
+        self.spd_lbl.setText(f"TỐC ĐỘ ROLL: {clamped} ms")
+        self.cfg.roll_delay_ms = clamped
+        self._dirty = True
         if self.on_roll_delay_changed:
-            self.on_roll_delay_changed(val)
+            self.on_roll_delay_changed(clamped)
+        else:
+            self.cfg.save()
 
     def _on_eco(self, val: int) -> None:
-        self.eco_lbl.setText(f"NGƯỠNG ECO: {val} vàng")
-        self.cfg.eco_threshold = val
+        clamped = max(0, min(100, int(val)))
+        self.eco_lbl.setText(f"NGƯỠNG ECO: {clamped} vàng")
+        self.cfg.eco_threshold = clamped
+        self._dirty = True
+        self.cfg.save()
+        if self.on_eco_changed:
+            self.on_eco_changed(clamped)
 
     def _save_mini(self) -> None:
         for attr, ed in self._mini.items():
             if ed.text().strip():
                 setattr(self.cfg, attr, ed.text().strip().lower())
         self.cfg.save()
+        self._dirty = False
         self.accept()
+
+    def done(self, r: int) -> None:
+        if self._dirty:
+            self.cfg.save()
+            self._dirty = False
+        super().done(r)
 
     def _open_full(self) -> None:
         self.accept()
@@ -812,15 +855,27 @@ def _norm_cat_info(raw: Any) -> Tuple[str, str, str]:
     if key in _AUG_DLG_CAT_META:
         return _AUG_DLG_CAT_META[key]
     for k, val in _AUG_DLG_CAT_META.items():
-        if k in key:
+        if len(k) > 2 and k in key:
             return val
     return (key, txt[:12] or "Đa dụng", "#7DD3FC")
 
 
-def _infer_categories_from_text(name: str, en_name: str, desc: str, traits: List[str]) -> List[str]:
+def _infer_categories_from_text(
+    name: str,
+    en_name: str,
+    desc: str,
+    traits: List[str],
+    grants_emblem: bool = False,
+) -> List[str]:
     dl = strip_accents(f"{name} {en_name} {desc}").lower()
+    name_low = (name or "").lower()
     cats: List[str] = []
-    if traits or any(k in dl for k in ("an ", "emblem", "vuong mien", "crest", "crown")):
+    if (
+        traits
+        or bool(grants_emblem)
+        or any(k in dl for k in ("emblem", "crest", "crown", "circlet", "huy hieu", "vuong mien", "vong tron"))
+        or bool(re.search(r"(?:^|\s)ấn(?:\s|$)", name_low))
+    ):
         cats.append("Ấn Tộc/Hệ")
     if any(k in dl for k in ("vang", "gold", "loi tuc", "interest", "xp", "kinh nghiem")):
         cats.append("Kinh tế")
@@ -1993,6 +2048,8 @@ class AugmentAdvisorDialog(QDialog):
                 out["meta_tier"] = getattr(meta, "meta_tier")
             if not out.get("categories") and getattr(meta, "categories", None):
                 out["categories"] = list(getattr(meta, "categories"))
+            if not out.get("grants_emblem") and getattr(meta, "grants_emblem", False):
+                out["grants_emblem"] = True
         if not out.get("rarity"):
             out["rarity"] = "Gold"
         if not out.get("categories"):
@@ -2001,6 +2058,7 @@ class AugmentAdvisorDialog(QDialog):
                 str(out.get("en_name") or ""),
                 str(out.get("desc") or ""),
                 list(out.get("traits") or []),
+                grants_emblem=bool(out.get("grants_emblem", False)),
             )
         return out
 
@@ -2055,7 +2113,16 @@ class AugmentAdvisorDialog(QDialog):
             cats = (
                 list(vi_cats_fn())
                 if callable(vi_cats_fn)
-                else (list(getattr(aug, "categories", []) or []) or _infer_categories_from_text(name, en_name, desc, traits))
+                else (
+                    list(getattr(aug, "categories", []) or [])
+                    or _infer_categories_from_text(
+                        name,
+                        en_name,
+                        desc,
+                        traits,
+                        grants_emblem=bool(getattr(aug, "grants_emblem", False)),
+                    )
+                )
             )
             cat_keys = {_norm_cat_info(c)[0] for c in cats}
             if cat_f_norm and cat_f_norm not in cat_keys:
@@ -2540,8 +2607,11 @@ class AugmentAdvisorDialog(QDialog):
                 except Exception:
                     ctx = {}
 
-        if getattr(self.runner, "active_comp", None) is not None and self.active_comp is None:
-            self.active_comp = self.runner.active_comp
+        runner_comp = ctx.get("target_comp") if isinstance(ctx, dict) else None
+        if runner_comp is None:
+            runner_comp = getattr(self.runner, "active_comp", None)
+        if runner_comp is not None and self.active_comp is None:
+            self.active_comp = runner_comp
 
         # Map any stage (including 2-5, 3-5, 6-1+) -> nearest augment round button
         raw_stage = str(ctx.get("stage") or "").strip()
@@ -2577,11 +2647,24 @@ class AugmentAdvisorDialog(QDialog):
                 cb.setCurrentText(str(picked[i]) if i < len(picked) else "")
                 cb.blockSignals(False)
 
-        live_payload = getattr(self.runner, "_latest_aug_payload", None)
+        live_payload = ctx.get("latest_payload") if isinstance(ctx, dict) else None
         if isinstance(live_payload, dict) and live_payload.get("choices"):
             self.update_live_payload(live_payload)
         else:
-            latest_titles = getattr(self.runner, "_latest_aug_titles", None) or []
+            latest_titles = ctx.get("latest_titles") if isinstance(ctx, dict) else None
+            if not latest_titles and isinstance(live_payload, dict):
+                latest_titles = [
+                    str(c.get("name") or c.get("raw") or "")
+                    for c in (live_payload.get("choices") or [])
+                    if isinstance(c, dict)
+                ]
+            if not latest_titles:
+                modal_lock = getattr(self.runner, "_modal_lock", None)
+                if modal_lock is not None:
+                    with modal_lock:
+                        latest_titles = list(getattr(self.runner, "_latest_aug_titles", None) or [])
+                else:
+                    latest_titles = list(getattr(self.runner, "_latest_aug_titles", None) or [])
             if latest_titles:
                 for i, ed in enumerate(self._slot_edits):
                     ed.blockSignals(True)

@@ -181,6 +181,7 @@ def test_riot_bridge_and_hybrid_shop(db: MetaTFTDatabase) -> None:
         ["jax", "lillia", "nasus", None, "seraphine"],
     )
     assert roll_not_buy == []
+    from hextech.data.metatft_sync import MetaComp
     from hextech.engine.bot_runner import BotRunner
     from hextech.engine.controller import TFTActionController
 
@@ -359,7 +360,7 @@ def test_computer_use_agent_26_ops(db: MetaTFTDatabase) -> None:
     bg = np.full((900, 1440, 3), (24, 18, 12), dtype=np.uint8)
     som_img, som_shown = grounder.annotate_som_image(bg, win, categories={"shop", "bench", "board", "item", "button"})
     assert som_img.shape == bg.shape and len(som_shown) >= 50
-    snap_dir = Path(r"C:\Users\IW\.gemini\antigravity\brain\bec7c950-23d8-41df-8aad-20745ae09466\scratch\ui_verify")
+    snap_dir = Path(os.environ.get("HEXTECH_UI_VERIFY_DIR", str(ROOT / "data" / "ui_verify")))
     snap_dir.mkdir(parents=True, exist_ok=True)
     cv2.imwrite(str(snap_dir / "clone_som_annotated.png"), som_img)
 
@@ -562,7 +563,7 @@ def test_computer_use_agent_26_ops(db: MetaTFTDatabase) -> None:
         for a in p_dup
     ), "Duplicate lower-star unit should never swap onto higher-star copy at desired hex!"
 
-    # Orb blacklist + priority < BUY_SHOP
+    # Orb blacklist + TOP planning priority (#1 prio 95 > OPEN_ANVIL/BUY_SHOP/CRAFT/DEPLOY)
     st_orb = TFTGameStateTracker()
     st_orb.update_hud(stage="2-1", level=4, gold=20, shop=[carry_k, None, None, None, None])
     p_orb = planner.plan(
@@ -573,7 +574,7 @@ def test_computer_use_agent_26_ops(db: MetaTFTDatabase) -> None:
         loot_orbs_xy=[(322, 646), (800, 520)],
         orb_blacklist=[(322, 646)],
     )
-    assert p_orb[0].action_type == ActionType.BUY_SHOP, f"BUY_SHOP must outrank PICKUP_ORB, got {p_orb[0].action_type}"
+    assert p_orb[0].action_type == ActionType.PICKUP_ORB, f"PICKUP_ORB must be #1 top planning priority, got {p_orb[0].action_type}"
     orb_acts = [a for a in p_orb if a.action_type == ActionType.PICKUP_ORB]
     assert len(orb_acts) == 1 and orb_acts[0].params["xy"] == (800, 520)
 
@@ -647,11 +648,12 @@ def test_computer_use_agent_26_ops(db: MetaTFTDatabase) -> None:
 def test_round1_round2_regressions(db: MetaTFTDatabase) -> None:
     """Verify all Round 1 & Round 2 P0/P1/P2 fixes: CRAFT_RECIPES, DND cold-start & F3 guard, Armory, Carousel, OCR spikes, BUY_XP diff."""
     import time as _time
+    from hextech.data.metatft_sync import MetaComp
     from hextech.engine.bot_runner import BotRunner
     from hextech.engine.controller import TFTActionController
 
-    # 1) All 39 CRAFT_RECIPES keys strictly sorted & reachable
-    assert len(CRAFT_RECIPES) == 39, f"Expected 39 recipes, got {len(CRAFT_RECIPES)}"
+    # 1) All 55 CRAFT_RECIPES (36 core + 3 Tactician + 16 Set 19 Emblems) keys strictly sorted & reachable
+    assert len(CRAFT_RECIPES) == 55, f"Expected 55 recipes (39 base + 16 Set 19 Emblems), got {len(CRAFT_RECIPES)}"
     assert all(k == tuple(sorted(k)) for k in CRAFT_RECIPES), "Unsorted tuple key found in CRAFT_RECIPES!"
     assert CRAFT_RECIPES[tuple(sorted(("recurvebow", "needlesslylargerod")))][0] == "guinsoosrageblade"
     assert CRAFT_RECIPES[tuple(sorted(("recurvebow", "giantsbelt")))][0] == "nashorstooth"
@@ -732,9 +734,11 @@ def test_round1_round2_regressions(db: MetaTFTDatabase) -> None:
     st_g = TFTGameStateTracker()
     st_g.update_hud(stage="2-1", level=4, cur_xp=0, max_xp=10, gold=20)
     assert st_g.stage_tuple() == (2, 1)
-    st_g.update_hud(stage="2-7", level=9, capture_ts=500.0)
+    import time as _t
+    t_now = _t.time()
+    st_g.update_hud(stage="2-7", level=9, capture_ts=t_now + 1.0)
     assert st_g.stage == "2-1" and st_g.level == 4, "Single-frame passive OCR spike must be rejected!"
-    st_g.update_hud(stage="2-7", level=9, capture_ts=501.0)
+    st_g.update_hud(stage="2-7", level=9, capture_ts=t_now + 2.0)
     assert st_g.stage == "2-7" and st_g.level == 9, "Two consecutive identical readings should latch!"
     st_g.set_board_unit(0, 3, "garen", star=1, items=["infinityedge", "bfsword"])
     removed_it = st_g.clear_unit_items("board", [0, 3])
@@ -1047,6 +1051,7 @@ def render_ui_snapshots(db: MetaTFTDatabase) -> None:
     print(f"[INFO] Prefetched {dl} new CDN icons")
 
     from PySide6.QtWidgets import QApplication
+    from hextech.data.metatft_sync import MetaComp
     from hextech.engine.bot_runner import BotRunner
     from hextech.theme import LIQUID_GLASS_QSS
     from hextech.ui.board_panel import TacticalBoardDialog
@@ -1057,7 +1062,9 @@ def render_ui_snapshots(db: MetaTFTDatabase) -> None:
 
     app = QApplication.instance() or QApplication([])
     app.setStyleSheet(LIQUID_GLASS_QSS)
-    cfg = BotConfig.load()
+    # Use isolated in-memory BotConfig so tests never mutate user's live data/bot_config.json!
+    cfg = BotConfig()
+    cfg.save = lambda *_a, **_kw: None  # type: ignore[method-assign]
     runner = BotRunner(cfg, db)
     win = HextechMainWindow(cfg, db, runner)
     hud = HUDManager(cfg, runner)
@@ -1070,7 +1077,7 @@ def render_ui_snapshots(db: MetaTFTDatabase) -> None:
     win.apply_comp(db.comps[0])
     app.processEvents()
 
-    snap_dir = Path(r"C:\Users\IW\.gemini\antigravity\brain\bec7c950-23d8-41df-8aad-20745ae09466\scratch\ui_verify")
+    snap_dir = Path(os.environ.get("HEXTECH_UI_VERIFY_DIR", str(ROOT / "data" / "ui_verify")))
     snap_dir.mkdir(parents=True, exist_ok=True)
 
     win.show()
@@ -1081,7 +1088,44 @@ def render_ui_snapshots(db: MetaTFTDatabase) -> None:
     overlay.expanded = True
     overlay.show()
     app.processEvents()
+    # Verify idle CPU optimization: slide to settled pinned target, then 60fps timer stops and hover throttles to 250ms
+    overlay._poll_cursor_hover()
+    for _ in range(45):
+        overlay._step_slide_animation()
+    assert not overlay._anim_timer.isActive(), "FloatingLiquidOverlay _anim_timer must stop when settled!"
+    assert overlay._hover_timer.interval() >= 200, f"Expected pinned hover interval >=200ms, got {overlay._hover_timer.interval()}"
     overlay.grab().save(str(snap_dir / "clone_floating_overlay.png"))
+
+    # Verify QuickSettingsDialog range sync (300-2000ms) + ECO callback + Safe Mode label persistence
+    from hextech.ui.dialogs import QuickSettingsDialog
+    eco_seen: list[int] = []
+    qs = QuickSettingsDialog(cfg, on_eco_changed=lambda v: eco_seen.append(v))
+    assert qs.spd_slider.minimum() == 300 and qs.spd_slider.maximum() == 2000, "QuickSettings roll delay range must match 300-2000ms"
+    orig_eco = cfg.eco_threshold
+    target_eco = 40 if orig_eco != 40 else 30
+    qs.eco_slider.setValue(target_eco)
+    assert cfg.eco_threshold == target_eco and target_eco in eco_seen, "QuickSettings ECO slider must persist & notify callback"
+    qs.eco_slider.setValue(orig_eco)
+    qs.close()
+
+    # Safe Mode label must stay locked after _refresh_hotkey_labels() & Play-Style selector must sync 2-way
+    cfg.safe_copilot_mode = True
+    win._apply_safe_mode_ui(True)
+    win._refresh_hotkey_labels()
+    assert "SAFE MODE" in win.btn_auto.text(), f"Safe Mode button text overwritten: {win.btn_auto.text()}"
+    runner.set_play_style_override("lvl 6")
+    app.processEvents()
+    assert runner.play_style_override == "lvl 6"
+    assert "LV6" in overlay.btn_style.text().upper(), f"Overlay play_style pill did not update: {overlay.btn_style.text()}"
+    runner.set_play_style_override("auto")
+    app.processEvents()
+
+    # TacticalBoardDialog occupied_changed must propagate back to runner.detected_board_hexes
+    win.open_board_panel()
+    assert win.board_dialog is not None
+    win.board_dialog.occupied_changed.emit([(0, 2), (3, 5)])
+    assert runner.detected_board_hexes == [(0, 2), (3, 5)], "Manual board edit must sync to runner.detected_board_hexes"
+    win.board_dialog.close()
 
     picker = MetaCompPickerDialog(db, win.all_teams, win.active_comp)
     picker.show()
@@ -1183,7 +1227,1074 @@ def render_ui_snapshots(db: MetaTFTDatabase) -> None:
     print(f"[PASS] Rendered 8 UI + Shadow + Augment verification screenshots to {snap_dir}")
 
 
+def test_world_class_set19_upgrades(db: MetaTFTDatabase) -> None:
+    """Comprehensive regression suite covering Set 19 data/strategy, engine/agent hardening & performance upgrades."""
+    import tempfile
+    from datetime import datetime, timezone
+    from hextech.agent.som_grounder import _extract_json_dict
+    from hextech.data.event_stream import TFTLogEventStream, _parse_ue_ts_seconds
+    from hextech.data.game_constants import ORNN_ARTIFACTS
+    from hextech.data.metatft_sync import MetaComp
+    from hextech.data.metatft_sync import MetaComp
+    from hextech.engine.bot_runner import BotRunner
+    from hextech.engine.controller import TFTActionController
+    from hextech.engine.planners import AugmentAdvisor, AugmentContext, ItemCraftPlanner
+    from hextech.sound import SoundManager
+    from hextech.vision.live_pool import TFTLivePoolTracker
+
+    # 1) ORNN_ARTIFACTS canonical lowercase keys & alias
+    art_keys = [a["key"] for a in ORNN_ARTIFACTS]
+    assert all(k == k.lower() for k in art_keys), f"Non-lowercase artifact key found: {art_keys}"
+    assert "animavisage" in art_keys and "witsend" in art_keys
+    assert normalize_item_key("witend") == "witsend"
+
+    # 2) fetch_comp_details must isolate per-comp stats without polluting global AugmentInfo
+    sample_aug = next((a for a in db.augments if a.api_name), None)
+    assert sample_aug is not None
+    orig_avg = sample_aug.avg_place
+    orig_stage_avg = dict(sample_aug.stage_avg)
+    sample_aug.avg_place = 4.11
+    sample_aug.stage_avg["2-1"] = 4.05
+    try:
+        c1 = MetaComp(title="TestCompA", champs=["ahri"], play_style="Fast 8", avg_place="#4.00", avg_num=4.0, cluster_id="999", cluster_key="fake_comp_a")
+        db._comp_details_cache["999_fake_comp_a"] = {
+            "positioning": {},
+            "early_options": {},
+            "augments": [{"aug": sample_aug.api_name, "avg": 3.45, "orders": {"0": {"avg": 3.20}}}],
+        }
+        db.fetch_comp_details(c1)
+        assert sample_aug.avg_place == 4.11, "Global AugmentInfo.avg_place was polluted by comp_details!"
+        assert sample_aug.stage_avg["2-1"] == 4.05, "Global AugmentInfo.stage_avg was polluted!"
+        assert c1.comp_augment_stats[sample_aug.api_name]["avg_place"] == 3.45
+        assert c1.comp_augment_stats[sample_aug.api_name]["stage_avg"]["2-1"] == 3.20
+    finally:
+        sample_aug.avg_place = orig_avg
+        sample_aug.stage_avg = orig_stage_avg
+        db._comp_details_cache.pop("999_fake_comp_a", None)
+
+    # 3) RiotClientBridge: log phase hysteresis (don't drop to Lobby on log spam) & YAML/API dedup
+    rb = RiotClientBridge()
+    rb.last_phase = "InProgress"
+    with tempfile.TemporaryDirectory() as td:
+        fake_log = Path(td) / "TFT.log"
+        fake_log.write_text("[2026.12.17-12.00.00:000] LogTemp: ordinary gameplay spam line\n" * 5, encoding="utf-8")
+        import hextech.data.riot_client as rc_mod
+        orig_run = rc_mod.is_tft_standalone_running
+        orig_log = rc_mod.find_tft_log_path
+        try:
+            rc_mod.is_tft_standalone_running = lambda: True
+            rc_mod.find_tft_log_path = lambda: fake_log
+            assert rb.read_tft_log_phase() == "InProgress", "Log spam must not reset InProgress to Lobby!"
+        finally:
+            rc_mod.is_tft_standalone_running = orig_run
+            rc_mod.find_tft_log_path = orig_log
+
+    # 4) EventStream: UTC timestamp parsing + 0.18s unit_purchase dedup
+    ts_utc = _parse_ue_ts_seconds("2026.12.17-14.00.00:500")
+    expected_utc = datetime(2026, 12, 17, 14, 0, 0, 500000, tzinfo=timezone.utc).timestamp()
+    assert ts_utc is not None and abs(ts_utc - expected_utc) < 1e-3, "UE5 log timestamp must be UTC!"
+    es = TFTLogEventStream(start_at_end=False)
+    evs = es.feed_lines([
+        "[2026.12.17-14.00.01:100] Audio.Event.VO.Unit.Purchase Actor[TFTCharacter_77 {DA_19_Ahri}] Trigger",
+        "[2026.12.17-14.00.01:150] Audio.Event.VO.Unit.Purchase Actor[TFTCharacter_77 {DA_19_Ahri}] InterruptChannel",
+        "[2026.12.17-14.00.01:500] Audio.Event.VO.Unit.Purchase Actor[TFTCharacter_77 {DA_19_Ahri}] Trigger",
+    ])
+    buys = [e for e in evs if e.kind == "unit_purchase"]
+    assert len(buys) == 2, f"Expected 2 deduplicated unit_purchase events, got {len(buys)}"
+
+    # 5) TFTLivePoolTracker: Set 19 Matchmaking Queue Predictor + Trait/Combat Augment Power Scoring
+    lp = TFTLivePoolTracker(db)
+    lp.local_riot_id = "Hero#VN"
+    players_8 = [
+        {"riotIdGameName": "Hero", "riotIdTagLine": "VN", "health": 80, "level": 6, "isLocalPlayer": True, "boardPieces": []},
+        *[{"riotIdGameName": f"P{i}", "riotIdTagLine": "VN", "health": 70 + i, "level": 6, "boardPieces": []} for i in range(1, 8)],
+    ]
+    for pname in ("P1", "P2", "P3", "P4"):
+        lp.record_fought_opponent(pname)
+    lp._parse_eog_stats({"gameId": "mm_test_1", "statsBlock": {"players": players_8, "gameLengthSeconds": 600}}, [])
+    eligible_8 = [pl.name for pl in lp.players if not pl.is_me and pl.next_opp_prob > 0]
+    assert set(eligible_8) == {"P5", "P6", "P7"}, f"8-player MM must exclude 4 recent opponents, got {eligible_8}"
+    assert all(pl.next_opp_prob == 33 for pl in lp.players if pl.name in eligible_8)
+
+    # Elimination resets matchmaking history
+    players_8_dead = [dict(p) for p in players_8]
+    players_8_dead[1]["health"] = 0  # P1 eliminated
+    lp._parse_eog_stats({"gameId": "mm_test_1", "statsBlock": {"players": players_8_dead, "gameLengthSeconds": 640}}, [])
+    assert lp._recent_opponents == [], "Elimination must clear recent opponent lockouts"
+
+    # Trait breakpoint synergy + combat augment bonus in _score_board_power
+    trait_sample = None
+    for t_name, bps in db.trait_breakpoints.items():
+        if bps and 2 <= bps[0] <= 3:
+            cands = [ch for ch in db.champions.values() if t_name in ch.traits]
+            if len(cands) >= bps[0]:
+                trait_sample = (t_name, bps[0], cands[: bps[0]])
+                break
+    assert trait_sample is not None
+    _tname, bp_need, syn_champs = trait_sample
+    syn_units = [{"key": ch.key, "tier": 1, "items": []} for ch in syn_champs]
+    # Build same-cost units with zero shared traits
+    non_syn_units = []
+    used_traits: set[str] = set()
+    for ch in syn_champs:
+        alt = next(
+            (
+                cand for cand in db.champions.values()
+                if cand.cost == ch.cost and cand.key not in {u["key"] for u in non_syn_units}
+                and not (set(cand.traits) & used_traits)
+            ),
+            None,
+        )
+        if alt:
+            non_syn_units.append({"key": alt.key, "tier": 1, "items": []})
+            used_traits.update(alt.traits)
+    if len(non_syn_units) == len(syn_units):
+        p_syn = lp._score_board_power(syn_units, level=bp_need)
+        p_raw = lp._score_board_power(non_syn_units, level=bp_need)
+        assert p_syn > p_raw, f"Active trait breakpoint must boost board power ({p_syn} vs {p_raw})"
+
+    combat_aug = next((a for a in db.augments if "combat" in (a.archetypes or []) and a.tier in ("Gold", "Prismatic")), None)
+    if combat_aug is not None:
+        p_no_aug = lp._score_board_power(syn_units, level=bp_need, augments=[])
+        p_with_aug = lp._score_board_power(syn_units, level=bp_need, augments=[combat_aug.api_name])
+        assert p_with_aug > p_no_aug, f"Combat augment must boost board power ({p_with_aug} vs {p_no_aug})"
+
+    # 6) AugmentAdvisor replacement pool score cache hit + invalidation
+    adv = AugmentAdvisor(db)
+    gold_21 = [a.name for a in db.augments if a.tier == "Gold" and "2-1" in (a.rounds or [])][:3]
+    assert len(gold_21) == 3
+    ctx_cache = AugmentContext(stage="2-1", hp=88, gold=14, level=4)
+    adv.score_choices(gold_21, db.comps[0], stage="2-1", ctx=ctx_cache)
+    cache_sz_1 = len(adv._pool_score_cache)
+    assert cache_sz_1 >= 1, "AugmentAdvisor._pool_score_cache must populate on EV reroll calculation"
+    adv.score_choices(gold_21, db.comps[0], stage="2-1", ctx=ctx_cache)
+    assert len(adv._pool_score_cache) == cache_sz_1, "Second identical call must hit cache without extra entries"
+    adv.rebuild_index()
+    assert len(adv._pool_score_cache) == 0, "rebuild_index() must clear replacement pool score cache"
+
+    # 7) GameState auto-combine _item_mutated_units guard against stale same-round EoG
+    gs_mut = TFTGameStateTracker()
+    gs_mut.set_board_unit(0, 3, "ahri", star=2, items=["bfsword"])
+    assert gs_mut.add_unit_item("board", (0, 3), "sparringgloves")
+    assert gs_mut.board[(0, 3)].items == ["infinityedge"]
+    assert (0, 3) in gs_mut._item_mutated_units, "Auto-combine on board must mark unit in _item_mutated_units!"
+    gs_mut._last_eog_version = 420
+    gs_mut.sync_live_board_and_bench(
+        [(0, 3)],
+        [{"key": "ahri", "tier": 2, "items": ["bfsword"]}],
+        [],
+        {"ahri": "ap"},
+        eog_version=420,
+    )
+    assert gs_mut.board[(0, 3)].items == ["infinityedge"], "Same-round EoG must NOT revert auto-combined board item!"
+
+    # 8) BotRunner manual purchase deduplication (Vision vs TFT.log)
+    cfg_t = BotConfig()
+    runner_t = BotRunner(cfg_t, db)
+    with runner_t._event_lock:
+        runner_t._recent_vision_buys["ahri"] = __import__("time").time()
+    runner_t.event_stream.feed_lines([])
+    before_bench = len(runner_t.state.bench)
+    # Simulate TFT.log reporting the same purchase within 2.5s -> must be deduplicated
+    runner_t.event_stream._initialized = True
+    orig_poll = runner_t.event_stream.poll
+    from hextech.data.event_stream import TFTGameEvent
+    runner_t.event_stream.poll = lambda: [TFTGameEvent("unit_purchase", "", {"champ_key": "ahri", "actor_id": "1"})]
+    try:
+        runner_t._process_log_events()
+        assert len(runner_t.state.bench) == before_bench, "Vision manual buy must deduplicate concurrent TFT.log unit_purchase!"
+    finally:
+        runner_t.event_stream.poll = orig_poll
+
+    # 9) FSM Planner: LLM roll override respects <=3s timer guard & bench Magnetic Remover ignores lone component
+    roi = TFTAutoROI()
+    win = roi.compute_rois(0, 0, 1440, 900)
+    win.update({"found": True, "left": 0, "top": 0, "width": 1440, "height": 900})
+    planner = TacticalFSMPlanner(db, ItemCraftPlanner(db), adv, SetOfMarksGrounder())
+    st_llm = TFTGameStateTracker()
+    st_llm.update_hud(stage="3-2", hp=70, gold=50, level=6, shop=[None] * 5)
+    c_target = db.comps[0].champs[0]
+    other_ch = next(k for k in db.champions if k not in set(db.comps[0].champs))
+    st_llm.set_board_unit(0, 3, c_target, star=1)
+    st_llm.set_bench_unit(0, other_ch, star=1, items=["bfsword"])  # lone component only
+    st_llm.update_hud(item_bench=[{"slot": 0, "key": "magneticremover"}])
+    acts_timer = planner.plan(
+        st_llm, win, target_comp=db.comps[0], phase="planning",
+        llm_plan={"action": "roll"}, gold_known=True, round_timer_s=2,
+    )
+    assert all(a.action_type != ActionType.ROLL_SHOP for a in acts_timer), "LLM override must NOT roll with <=3s timer!"
+    assert all(a.action_type != ActionType.USE_MAGNETIC_REMOVER for a in acts_timer), "Do not burn Magnetic Remover on lone bench component!"
+
+    # 10) ClosedLoopExecutor: bonus_team_size from Cursed Crown when max_board_size=None + dual-slot CRAFT_BIS_PAIR partial verify + 3rd fail cooldown
+    ctrl_live = TFTActionController(roi, safe_mode=False, dnd_mode=False)
+    ctrl_live.is_user_busy = lambda: False  # type: ignore[method-assign]
+    ctrl_live.roi.is_tft_foreground = lambda: True  # type: ignore[method-assign]
+    ctrl_live.deploy_bench_to_board = lambda _s, _d: True  # type: ignore[method-assign]
+    ctrl_live.craft_item_pair_on_unit = lambda _a, _b, _c, _u: True  # type: ignore[method-assign]
+
+    st_crown = TFTGameStateTracker()
+    st_crown.update_hud(stage="3-2", hp=80, gold=20, level=2)
+    st_crown.add_augment("Vương Miện Hắc Hóa", canonical_key="TFT_Augment_CursedCrown")
+    st_crown.set_board_unit(0, 1, c_target, star=2)
+    st_crown.set_board_unit(0, 2, other_ch, star=1)
+    st_crown.set_bench_unit(0, c_target, star=1)
+    ex_crown = ClosedLoopExecutor(ctrl_live, SetOfMarksGrounder(), st_crown, shadow_only=False, enable_vision_verify=False)
+    res_crown = ex_crown.step(
+        AgentAction(ActionType.DEPLOY_BENCH_TO_BOARD, {"bench_idx": 0, "row": 0, "col": 3, "champ_key": c_target}),
+        win, phase="planning", max_board_size=None,
+    )
+    assert res_crown.status == "executed", f"Cursed Crown (+2 team size) must allow 3rd unit at Lv2, got {res_crown}"
+
+    # Dual-slot CRAFT_BIS_PAIR partial drag failure: rightmost slot changes, second-to-last stays unchanged -> reject!
+    st_craft = TFTGameStateTracker()
+    st_craft.update_hud(stage="3-2", hp=80, gold=20, level=6, item_bench=[
+        {"slot": 0, "key": "bfsword"},
+        {"slot": 1, "key": "sparringgloves"},
+    ])
+    st_craft.set_board_unit(0, 3, c_target, star=2)
+    s0_rect = tuple(win["item_slots"][0])
+    s1_rect = tuple(win["item_slots"][1])
+    grab_calls = {"s1": 0}
+    def _mock_grab_partial(rect):
+        r = tuple(rect)
+        if r == s0_rect:
+            return np.full((36, 36, 3), 180, dtype=np.uint8)  # stays unchanged (drag #2 failed!)
+        if r == s1_rect:
+            grab_calls["s1"] += 1
+            return np.full((36, 36, 3), 180 if grab_calls["s1"] == 1 else 20, dtype=np.uint8)  # drag #1 succeeded
+        return np.full((36, 36, 3), 100, dtype=np.uint8)
+
+    ex_craft = ClosedLoopExecutor(ctrl_live, SetOfMarksGrounder(), st_craft, shadow_only=False, grab_fn=_mock_grab_partial)
+    craft_act = AgentAction(
+        ActionType.CRAFT_BIS_PAIR,
+        {"slot_a": 0, "slot_b": 1, "zone": "board", "loc": (0, 3), "item_key": "infinityedge", "champ_key": c_target},
+    )
+    res_part = ex_craft.step(craft_act, win, phase="planning", max_board_size=6)
+    assert not res_part.verified and res_part.status == "failed_verify", f"Partial 1-of-2 drag must fail verify, got {res_part}"
+    assert "infinityedge" not in st_craft.board[(0, 3)].items, "Partial craft must NEVER fabricate phantom completed item!"
+    assert len(st_craft.item_bench) == 1, f"Partial craft should consume only 1 slot, got {st_craft.item_bench}"
+
+    # 3rd consecutive verification failure returns status == 'cooldown' immediately
+    ex_cd = ClosedLoopExecutor(ctrl_live, SetOfMarksGrounder(), TFTGameStateTracker(), shadow_only=False, grab_fn=lambda _r: np.full((36, 36, 3), 150, dtype=np.uint8))
+    ex_cd.state.update_hud(gold=30, level=6)
+    ctrl_live.press_roll = lambda: True  # type: ignore[method-assign]
+    ctrl_live.press_roll_or_click = lambda _p=None: True  # type: ignore[method-assign]
+    roll_act = AgentAction(ActionType.ROLL_SHOP, {"gold": 30})
+    r1 = ex_cd.step(roll_act, win, phase="planning", max_board_size=6)
+    r2 = ex_cd.step(roll_act, win, phase="planning", max_board_size=6)
+    r3 = ex_cd.step(roll_act, win, phase="planning", max_board_size=6)
+    assert r1.status == "failed_verify" and r2.status == "failed_verify" and r3.status == "cooldown", (r1.status, r2.status, r3.status)
+
+    # 11) SoM non-greedy JSON decoder + SoundManager hover debounce
+    parsed_som = _extract_json_dict('prefix {"som_id": 7, "reason": "chọn lõi"} trailing {"extra": 99}')
+    assert parsed_som == {"som_id": 7, "reason": "chọn lõi"}, f"Bad SoM JSON decode: {parsed_som}"
+
+    sm = SoundManager(enabled=True, dnd_muted=False)
+    sm.play("hover")
+    t_first = sm._last_play_ts.get("hover", 0.0)
+    assert t_first > 0.0
+    sm.play("hover")
+    assert sm._last_play_ts.get("hover") == t_first, "Hover sound within 45ms should be debounced"
+
+    print("[PASS] World-Class Set 19 Upgrades Regression Suite (11/11 checks passed)")
+
+
+def test_live_match_pandora_and_slowroll_upgrades(db: MetaTFTDatabase) -> None:
+    """Verify live-match Set 19 telemetry learnings, Pandora's Items/Bench optimization, and Slow-Roll Lv6 lock."""
+    from hextech.data.event_stream import TFTLogEventStream
+    from hextech.data.game_constants import EXP_PER_LEVEL, MAX_XP_TO_LEVEL, SHOP_ODDS
+    from hextech.data.metatft_sync import MetaComp
+    from hextech.engine.planners import (
+        AugmentAdvisor,
+        AugmentDirectives,
+        ItemCraftPlanner,
+        LevelingPlanner,
+        infer_play_style,
+        is_board_stabilized,
+    )
+    from hextech.vision.auto_roi import TFTAutoROI
+    from hextech.vision.live_pool import TFTLivePoolTracker
+    from hextech.vision.auto_roi import TFTAutoROI
+    from hextech.vision.ocr import TFTOcrEngine
+
+    # 1) Set 19 live XP & Lv7 Shop Odds constants + English 'Lvl. X' / 'Lv,X' & Set 19 XP OCR parsing
+    assert EXP_PER_LEVEL[3] == 4 and EXP_PER_LEVEL[4] == 8 and EXP_PER_LEVEL[5] == 18
+    assert EXP_PER_LEVEL[6] == 34 and EXP_PER_LEVEL[7] == 58
+    assert MAX_XP_TO_LEVEL[34] == 6 and MAX_XP_TO_LEVEL[58] == 7
+    assert SHOP_ODDS[7][1] == 0.16 and SHOP_ODDS[7][3] == 0.43
+
+    ocr = TFTOcrEngine()
+    if hasattr(ocr, "_parse_level_text"):
+        for raw_txt, exp_lv in [
+            ("Lv,2", 2), ("Lv,3", 3), ("Lv,4", 4), ("Lv,5", 5),
+            ("Lv,6", 6), ("Lv,7", 7), ("Lvl. 8", 8), ("Lv1. 6", 6), ("LvI.4", 4),
+        ]:
+            assert ocr._parse_level_text(raw_txt) == exp_lv, f"Level parse failed for {raw_txt!r}"
+
+    # 2) UE 5.7 EventStream: PvE X-7 Krugs/Wolves streak guard + combat_spell + armory_open/close
+    es = TFTLogEventStream(start_at_end=False)
+    es._combat_rounds_seen = 5
+    es.win_streak = 1
+    es.set_current_stage("2-7")  # Krugs PvE round!
+    evs = es.feed_lines([
+        "[2026.12.17-14.56.30:000] Phase[ETFTPhaseType::PlanningDeparture]",
+        "[2026.12.17-14.56.56:000] Trigger[Audio.Event.VO.Army.Round.UnitCombatVictory] Actor[TFTCharacter_1 {DA_Elise19}]",
+        "[2026.12.17-14.57.07:000] Phase[ETFTPhaseType::CombatDeparture]",
+    ])
+    assert es.win_streak == 1, f"PvE 2-7 Krugs must NOT increment win_streak, got {es.win_streak}"
+
+    es.set_current_stage("3-1")
+    evs_pvp = es.feed_lines([
+        "[2026.12.17-14.57.40:000] Phase[ETFTPhaseType::PlanningDeparture]",
+        "[2026.12.17-14.57.50:000] Trigger[Audio.Event.VO.Unit.Spell] Actor[TFTCharacter_9 {DA_Varus19}]",
+        "[2026.12.17-14.57.52:000] Trigger[Audio.Event.VO.Unit.Spell] Actor[TFTCharacter_8 {DA_Ezreal19}]",
+        "[2026.12.17-14.57.53:000] Trigger[Audio.Event.VO.Unit.Spell] Actor[TFTCharacter_8 {DA_Ezreal19}]",
+        "[2026.12.17-15.21.39:227] Applying input config for leaf-most node [WB_ArmoryChoice_Evergreen_PC_C_1]",
+        "[2026.12.17-15.21.41:513] Cleaning audio component '/Game' for section '/UI_Armory_Evergreen/ArmoryChoice/PC/WB_ArmoryC'",
+    ])
+    spell_evs = [e for e in evs_pvp if e.kind == "combat_spell"]
+    assert [e.data["champ_key"] for e in spell_evs] == ["varus", "ezreal"], f"Unexpected combat_spell events: {spell_evs}"
+    assert any(e.kind == "armory_open" for e in evs_pvp) and any(e.kind == "armory_close" for e in evs_pvp)
+
+    # 3) LivePool: AFK disambiguation & identify_opponent_from_spells -> exact matchmaking exclusion
+    lp = TFTLivePoolTracker(db)
+    lp.apply_afk_event("zeo", True)
+    eog_mid = {
+        "gameId": "afk_disambig_1",
+        "statsBlock": {
+            "gameLengthSeconds": 773,
+            "players": [
+                {"riotIdGameName": "zeo", "riotIdTagLine": "111", "health": 100, "ffaStanding": 1, "isInteractable": True, "PUUID": "00000000-0000-0000-0000-000000000000", "boardPieces": [{"championName": "DA_Varus19"}, {"championName": "DA_Ezreal19"}]},
+                {"riotIdGameName": "Sudozz", "riotIdTagLine": "991", "health": 92, "ffaStanding": 2, "isInteractable": True, "PUUID": "c1a9be8b-20cc-5e1b-901d-aa1cf7c14f71", "boardPieces": [{"championName": "DA_KSante19"}, {"championName": "DA_Sett19"}]},
+                {"riotIdGameName": "EnemyB", "riotIdTagLine": "222", "health": 80, "ffaStanding": 3, "isInteractable": False, "PUUID": "00000000-0000-0000-0000-000000000000", "boardPieces": [{"championName": "DA_Ahri19"}]},
+            ],
+        },
+    }
+    lp._parse_eog_stats(eog_mid, [])
+    me_pl = next((p for p in lp.players if p.is_me), None)
+    assert me_pl is not None and me_pl.name == "Sudozz", f"Mid-match AFK player 'zeo' must NOT be picked as local player! Got {me_pl}"
+    opp_hit = lp.identify_opponent_from_spells({"varus", "ezreal", "sett"}, {"ksante", "sett"})
+    assert opp_hit == "zeo" and "zeo" in lp._recent_opponents, f"Spell opponent matching failed: {opp_hit}"
+
+    # 4) Slow-Roll Lv 6 Hard Discipline: NEVER level up to Lv 7 / Lv 8 while 2-cost carries are not yet 3★ (even at Stage 5-1 with 64g & LLM saying 'level'!)
+    two_cost_champs = [k for k, ch in db.champions.items() if ch.cost == 2][:3]
+    one_cost_champs = [k for k, ch in db.champions.items() if ch.cost == 1][:2]
+    four_cost_tank = next(k for k, ch in db.champions.items() if ch.cost == 4)
+    manual_reroll_champs = one_cost_champs + two_cost_champs + [four_cost_tank]
+
+    ps_auto, stars_auto = infer_play_style(manual_reroll_champs, None, db, override="auto")
+    assert ps_auto == "lvl 6" and two_cost_champs[0] in stars_auto, f"Expected auto-inferred lvl 6, got {ps_auto}, {stars_auto}"
+
+    ps_forced, stars_forced = infer_play_style(db.comps[0].champs, db.comps[0], db, override="lvl 6")
+    assert ps_forced == "lvl 6", f"Explicit override 'lvl 6' must force Slow Roll Lv 6, got {ps_forced}"
+
+    roi = TFTAutoROI()
+    win = roi.compute_rois(0, 0, 1920, 1080)
+    win.update({"found": True, "left": 0, "top": 0, "width": 1920, "height": 1080})
+    planner = TacticalFSMPlanner(db, ItemCraftPlanner(db), AugmentAdvisor(db), SetOfMarksGrounder())
+
+    st_sr6 = TFTGameStateTracker()
+    st_sr6.update_hud(stage="5-1", hp=78, gold=64, level=6, cur_xp=4, max_xp=34, shop=[None] * 5)
+    for idx_u, uk in enumerate(manual_reroll_champs[:6]):
+        st_sr6.set_board_unit(0 if idx_u < 3 else 3, idx_u % 3, uk, star=2)  # Only 2★, NOT 3★ yet!
+
+    assert not is_board_stabilized(st_sr6.to_dict(), None, db, play_style_override="lvl 6", target_champs=manual_reroll_champs)
+    do_xp_51, _ = LevelingPlanner.should_buy_xp("5-1", 6, 64, 78, "lvl 6", AugmentDirectives(), cur_xp=4, max_xp=34, board_stabilized=False)
+    assert not do_xp_51, "Slow Roll Lv 6 MUST NOT buy XP at Stage 5-1 before 3★ carries are completed!"
+
+    acts_sr6 = planner.plan(
+        st_sr6, win, target_comp=None, target_champs=manual_reroll_champs,
+        phase="planning", llm_plan={"action": "level"}, gold_known=True,
+        play_style_override="lvl 6",
+    )
+    assert all(a.action_type != ActionType.BUY_XP for a in acts_sr6), f"Slow Roll Lv 6 leaked BUY_XP: {acts_sr6}"
+    assert any(a.action_type == ActionType.ROLL_SHOP for a in acts_sr6), "Slow Roll Lv 6 with 64g must emit ROLL_SHOP!"
+
+    # Once primary 2-cost carries hit 3★, Slow Roll Lv 6 unlocks leveling to Lv 7!
+    for idx_u, uk in enumerate(two_cost_champs[:2]):
+        st_sr6.set_board_unit(0, idx_u + 3, uk, star=3)
+    assert is_board_stabilized(st_sr6.to_dict(), None, db, play_style_override="lvl 6", target_champs=manual_reroll_champs)
+    do_xp_unlocked, _ = LevelingPlanner.should_buy_xp("5-1", 6, 64, 78, "lvl 6", AugmentDirectives(), cur_xp=4, max_xp=34, board_stabilized=True)
+    assert do_xp_unlocked, "Slow Roll Lv 6 should push Lv 7 once 3★ primary carries are completed!"
+
+    # 5) Pandora's Items Discipline: hold off-BIS completed/Radiant items & loose components on bench instead of slamming!
+    ap_carry = next((k for k, ch in db.champions.items() if ch.role == "ap" and ch.cost >= 4), db.comps[0].champs[0])
+    tank_unit = next((k for k, ch in db.champions.items() if ch.role == "tank" and ch.cost <= 2), one_cost_champs[0])
+    ap_comp = MetaComp(
+        title="AP Pandora Test",
+        champs=[ap_carry, tank_unit],
+        play_style="Fast 8",
+        items={ap_carry: ["bluebuff", "jeweledgauntlet", "nashorstooth"], tank_unit: ["warmogsarmor", "bramblevest"]},
+    )
+    st_pan = TFTGameStateTracker()
+    st_pan.update_hud(
+        stage="3-3", hp=82, gold=50, level=6, shop=[None] * 5,
+        item_bench=[
+            {"slot": 0, "key": "deathblade"},       # Off-BIS AD completed item -> MUST hold on bench for Pandora roll!
+            {"slot": 1, "key": "negatroncloak"},    # Non-BIS loose pair (cloak + cloak = dragon's claw not in BIS) -> MUST hold!
+            {"slot": 2, "key": "negatroncloak"},
+        ],
+    )
+    st_pan.add_augment("Trang Bị Pandora II", canonical_key="DA_PandorasItemsIIPlus")
+    st_pan.set_board_unit(3, 3, ap_carry, star=2)
+    st_pan.set_board_unit(0, 3, tank_unit, star=2)
+
+    icp = ItemCraftPlanner(db)
+    pan_adv = icp.get_item_craft_advice(
+        st_pan.item_bench, ap_comp, [ap_carry, tank_unit], st_pan.equipped_counts, pandora_items=True, hp=82, stage="3-3"
+    )
+    assert all(a.get("tag") not in ("GIỮ MÁU", "LẮP ĐỒ") for a in pan_adv), f"Pandora must not slam off-BIS items: {pan_adv}"
+    acts_pan = planner.plan(st_pan, win, target_comp=ap_comp, phase="planning", gold_known=True)
+    assert all(a.action_type not in (ActionType.EQUIP_ITEM, ActionType.CRAFT_BIS_PAIR) for a in acts_pan), (
+        f"Pandora's Items must hold off-BIS items on bench to reroll, got {acts_pan}"
+    )
+
+    # Pandora + Magnetic Remover: strip completely wrong item off core AP carry back to bench for Pandora reroll (and NEVER burn Reforger!)
+    st_pan.set_board_unit(3, 3, ap_carry, star=2, items=["deathblade"])
+    st_pan.update_hud(item_bench=[{"slot": 0, "key": "magneticremover"}, {"slot": 1, "key": "reforger"}])
+    acts_pan_rem = planner.plan(st_pan, win, target_comp=ap_comp, phase="planning", gold_known=True)
+    assert any(a.action_type == ActionType.USE_MAGNETIC_REMOVER for a in acts_pan_rem), "Pandora + Remover should strip wrong item back to bench!"
+    assert all(a.action_type != ActionType.USE_REFORGER for a in acts_pan_rem), "Never burn Reforger when Pandora + Remover can reroll cleanly!"
+
+    # 6) Pandora's Bench: rescue target unit sitting in rightmost reroll slot #7 before round ends!
+    st_pb = TFTGameStateTracker()
+    st_pb.update_hud(stage="3-2", hp=85, gold=30, level=4, shop=[None] * 5)
+    st_pb.add_augment("Hàng Chờ Pandora", canonical_key="DA_PandorasBench")
+    st_pb.set_bench_unit(0, tank_unit, star=1)
+    st_pb.set_bench_unit(7, tank_unit, star=1)  # Danger zone (slots 6, 7, 8 morph next round!)
+    acts_pb = planner.plan(st_pb, win, target_comp=ap_comp, phase="planning", gold_known=True)
+    deploy_acts = [a for a in acts_pb if a.action_type == ActionType.DEPLOY_BENCH_TO_BOARD]
+    assert deploy_acts and deploy_acts[0].params.get("bench_idx") == 7, (
+        f"Pandora's Bench must rescue target unit from morph slot #7 first, got {deploy_acts}"
+    )
+
+    print("[PASS] Live-Match Set 19 Telemetry, Pandora's Box/Bench & Slow-Roll Lv6 Lock Suite (6/6 checks passed)")
+
+
+def test_loot_orb_priority_and_multitier_sweep(db: MetaTFTDatabase) -> None:
+    """Verify 4-tier loot orb vision, Tactician exclusion, greedy nearest-neighbor sweep, and #1 planning priority (95)."""
+    roi = TFTAutoROI()
+    win = roi.compute_rois(0, 0, 1920, 1080)
+    assert "orb_scan_rect" in win and len(win["orb_scan_rect"]) == 4
+
+    # 1) Multi-tier synthetic arena: Silver halo ring, Blue orb, Gold coin, Prismatic orb + Tactician body exclusion
+    canvas = np.full((650, 1160, 3), (45, 95, 65), dtype=np.uint8)  # Green grass background
+    # Silver ring orb (gray core + white ring) at local (220, 110) -> screen (600, 205)
+    cv2.circle(canvas, (220, 110), 22, (135, 135, 135), -1)
+    cv2.circle(canvas, (220, 110), 23, (245, 245, 245), 4)
+    # Blue '?' orb at local (580, 460) -> screen (960, 555)
+    cv2.circle(canvas, (580, 460), 34, (250, 190, 15), -1)
+    # Gold coin on grass at local (300, 240) -> screen (680, 335)
+    cv2.circle(canvas, (300, 240), 11, (20, 210, 252), -1)
+    # Prismatic magenta-violet orb at local (820, 300) -> screen (1200, 395)
+    cv2.circle(canvas, (820, 300), 28, (235, 70, 245), -1)
+    # Fake Tactician thick green HP bar (96x13) + round cyan River Sprite body 55px directly below it -> MUST BE EXCLUDED!
+    cv2.rectangle(canvas, (150, 380), (246, 393), (40, 225, 40), -1)
+    cv2.circle(canvas, (198, 442), 26, (250, 195, 20), -1)
+
+    tbars = BoardVisionScanner.detect_tactician_bars(canvas, 380, 95, 1.0)
+    assert len(tbars) == 1 and abs(tbars[0][0] - (380 + 198)) <= 4, f"Expected Tactician bar, got {tbars}"
+    orbs = BoardVisionScanner.detect_loot_orbs(
+        canvas, 380, 95, 1.0, arena_cx=960.0, arena_top=0, tactician_bars=tbars
+    )
+    tiers_found = {col for _x, _y, col in orbs}
+    assert tiers_found == {"prismatic", "gold", "blue", "silver"}, f"Expected all 4 orb tiers, got {orbs}"
+    assert not any(abs(ox - (380 + 198)) <= 35 and abs(oy - (95 + 442)) <= 35 for ox, oy, _c in orbs), (
+        f"Tactician cyan River Sprite body must never false-trigger as an orb: {orbs}"
+    )
+
+    # 2) Greedy nearest-neighbor tour from Tactician (438, 598) across 4 Wolves orbs
+    wolves_orbs = [(1358, 576, "blue"), (1111, 688, "blue"), (967, 633, "blue"), (865, 684, "blue")]
+    ordered = BoardVisionScanner.order_orbs_nearest_neighbor(wolves_orbs, start_xy=(438, 598))
+    assert [pt[:2] for pt in ordered] == [(865, 684), (967, 633), (1111, 688), (1358, 576)], (
+        f"Expected smooth left-to-right sweep from Tactician, got {ordered}"
+    )
+
+    # 3) #1 Planning Priority (95): PICKUP_ORB strictly beats OPEN_ANVIL (93), BUY_SHOP (92..93), DEPLOY (87), CRAFT_BIS_PAIR (77)
+    grounder = SetOfMarksGrounder()
+    planner = TacticalFSMPlanner(db, ItemCraftPlanner(db), AugmentAdvisor(db), grounder, DynamicCompSelector(db))
+    comp = db.comps[0]
+    carry = comp.champs[0]
+    st = TFTGameStateTracker()
+    st.update_hud(
+        stage="4-1",
+        level=7,
+        gold=54,
+        hp=82,
+        shop=[carry, carry, None, None, None],
+        item_bench=[
+            {"slot": 0, "key": "componentanvil", "is_component": False, "stacked": False},
+            {"slot": 1, "key": "bfsword", "is_component": True, "stacked": False},
+            {"slot": 2, "key": "bfsword", "is_component": True, "stacked": False},
+        ],
+    )
+    st.set_board_unit(3, 3, carry, star=2)
+    st.set_bench_unit(0, comp.champs[min(1, len(comp.champs) - 1)], star=2)
+    acts = planner.plan(
+        st,
+        win,
+        target_comp=comp,
+        phase="planning",
+        loot_orbs_xy=wolves_orbs,
+        tactician_xy=(438, 598),
+        gold_known=True,
+    )
+    assert len(acts) >= 4 and all(a.action_type == ActionType.PICKUP_ORB for a in acts[:4]), (
+        f"All 4 Wolves orbs must take #1..#4 priority before Anvil/Buy/Deploy/Craft, got {[a.action_type for a in acts]}"
+    )
+    assert acts[0].params["xy"] == (865, 684) and acts[0].src_xy == (438, 598) and acts[0].dst_xy == (865, 684)
+
+    # 4) Modal exclusivity preserved: PICK_ARMORY (97) & RETURN_HOME_BOARD (99) still strictly preempt PICKUP_ORB!
+    armory_acts = planner.plan(
+        st,
+        win,
+        target_comp=comp,
+        phase="planning",
+        loot_orbs_xy=wolves_orbs,
+        armory_items=[{"slot_idx": 0, "index": 0, "key": "bfsword", "name": "bfsword", "rect": [420, 480, 160, 200], "click_pt": (500, 580)}],
+    )
+    assert len(armory_acts) == 1 and armory_acts[0].action_type == ActionType.PICK_ARMORY
+    home_acts = planner.plan(st, win, target_comp=comp, phase="planning", loot_orbs_xy=wolves_orbs, camera_away=True)
+    assert len(home_acts) == 1 and home_acts[0].action_type == ActionType.RETURN_HOME_BOARD
+
+    print("[PASS] Multi-Tier Loot Orb Vision, Tactician Exclusion, Nearest-Neighbor Sweep & #1 Priority Suite (4/4 checks passed)")
+
+
+def test_critical_positioning_and_item_removal_safety(db: MetaTFTDatabase) -> None:
+    """Verify critical live-match positioning, board-sync identity, Reforger, Magnetic Remover & anti-loop swap guards."""
+    from hextech.data.metatft_sync import MetaComp
+    from hextech.data.metatft_sync import MetaComp
+    from hextech.engine.bot_runner import BotRunner
+    from hextech.engine.planners import is_frontline_champ
+
+    # 1) Frontline Trait Classifier (Jax has role=='ap' + Vệ Sĩ/Bodyguard -> MUST be frontline!)
+    assert is_frontline_champ("jax", db) is True, "Jax (Vệ Sĩ/Bodyguard) must be classified as frontline!"
+    assert is_frontline_champ("syndra", db) is False, "Syndra must NOT be classified as frontline!"
+    assert is_frontline_champ("ashe", db) is False, "Ashe must NOT be classified as frontline!"
+
+    jax_comp = next(
+        (c for c in db.comps if "vệ sĩ jax" in c.title.lower() and "jax" in c.champs),
+        None,
+    )
+    assert jax_comp is not None, "Expected 'Vệ Sĩ Jax' comp in MetaTFT Set 19 database!"
+    jax_layout = build_counter_positioning(jax_comp, db)
+    jax_rc = next((rc for rc, ck in jax_layout.items() if ck == "jax"), None)
+    assert jax_rc is not None and jax_rc[0] in (0, 1), (
+        f"build_counter_positioning('Vệ Sĩ Jax') must place Jax on Row 0 or 1, got {jax_rc} in {jax_layout}"
+    )
+
+    # 2) Item-Count + Role Guided Board Sync (sync_live_board_and_bench)
+    champ_roles = {k: ch.role for k, ch in db.champions.items()}
+    st_sync = TFTGameStateTracker()
+    st_sync.update_hud(stage="3-2", level=6, gold=20, in_combat=False)
+    # Deliberately place Syndra first in eog_units to verify guided matching instead of blind FIFO
+    st_sync.sync_live_board_and_bench(
+        occupied_hexes=[(0, 5), (2, 5)],
+        eog_units=[
+            {"key": "syndra", "tier": 2, "items": ["rabadonsdeathcap", "spearofshojin"]},
+            {"key": "jax", "tier": 2, "items": ["bloodthirster", "spearofshojin", "titansresolve"]},
+        ],
+        occupied_bench_slots=[],
+        champ_roles=champ_roles,
+        hex_item_counts={(0, 5): 3, (2, 5): 2},
+        frontline_keys={"jax"},
+    )
+    assert (0, 5) in st_sync.board and st_sync.board[(0, 5)].key == "jax", f"Expected jax at (0,5), got {st_sync.board}"
+    assert (2, 5) in st_sync.board and st_sync.board[(2, 5)].key == "syndra", f"Expected syndra at (2,5), got {st_sync.board}"
+    assert st_sync.board[(0, 5)].identity_verified is True, f"Expected jax identity_verified=True: {st_sync.board[(0, 5)]}"
+    assert st_sync.board[(2, 5)].identity_verified is True, f"Expected syndra identity_verified=True: {st_sync.board[(2, 5)]}"
+
+    # Ambiguous 2-unit 0-item identical-role tanks unmapped simultaneously -> identity_verified MUST be False
+    st_amb = TFTGameStateTracker()
+    st_amb.update_hud(stage="3-2", level=6, gold=20, in_combat=False)
+    st_amb.sync_live_board_and_bench(
+        occupied_hexes=[(0, 2), (0, 4)],
+        eog_units=[
+            {"key": "nasus", "tier": 2, "items": []},
+            {"key": "leona", "tier": 2, "items": []},
+        ],
+        occupied_bench_slots=[],
+        champ_roles=champ_roles,
+        hex_item_counts={(0, 2): 0, (0, 4): 0},
+        frontline_keys={"nasus", "leona"},
+    )
+    assert len(st_amb.board) == 2
+    assert st_amb.board[(0, 2)].identity_verified is False, f"Ambiguous 0-item tank must be unverified: {st_amb.board[(0, 2)]}"
+    assert st_amb.board[(0, 4)].identity_verified is False, f"Ambiguous 0-item tank must be unverified: {st_amb.board[(0, 4)]}"
+
+    roi = TFTAutoROI()
+    win = roi.compute_rois(0, 0, 1920, 1080)
+    win.update({"found": True, "left": 0, "top": 0, "width": 1920, "height": 1080})
+    planner = TacticalFSMPlanner(db, ItemCraftPlanner(db), AugmentAdvisor(db), SetOfMarksGrounder())
+
+    # 3) Anti-Reckless USE_REFORGER Guard (2x Rabadon's Deathcap on 2★ Syndra MUST NEVER be Reforged!)
+    st_ref_syn = TFTGameStateTracker()
+    st_ref_syn.update_hud(
+        stage="4-2",
+        level=7,
+        gold=20,
+        hp=75,
+        in_combat=False,
+        shop=[None] * 5,
+        item_bench=[{"slot": 0, "key": "reforger"}],
+    )
+    st_ref_syn.set_board_unit(3, 0, "syndra", star=2, items=["rabadonsdeathcap", "rabadonsdeathcap"])
+    st_ref_syn.board[(3, 0)].identity_verified = True
+    acts_ref_syn = planner.plan(st_ref_syn, win, target_comp=jax_comp, phase="planning", gold_known=True)
+    assert all(a.action_type != ActionType.USE_REFORGER for a in acts_ref_syn), (
+        f"2x Rabadon's Deathcap on 2★ Syndra must NEVER be Reforged! Got {acts_ref_syn}"
+    )
+
+    # Strictly wrong-role case: 2★ Tank holding pure AP Rabadon's Deathcap (not in bis_all & wrong role)
+    st_ref_tank = TFTGameStateTracker()
+    st_ref_tank.update_hud(
+        stage="4-2",
+        level=7,
+        gold=20,
+        hp=75,
+        in_combat=False,
+        shop=[None] * 5,
+        item_bench=[{"slot": 0, "key": "reforger"}],
+    )
+    st_ref_tank.set_board_unit(0, 3, "nasus", star=2, items=["rabadonsdeathcap"])
+    st_ref_tank.board[(0, 3)].identity_verified = True
+    acts_ref_ok = planner.plan(st_ref_tank, win, target_comp=jax_comp, phase="planning", gold_known=True)
+    assert any(a.action_type == ActionType.USE_REFORGER for a in acts_ref_ok), (
+        f"Strictly wrong-role AP item on verified 2★ Tank should allow USE_REFORGER, got {acts_ref_ok}"
+    )
+    st_ref_tank.board[(0, 3)].identity_verified = False
+    acts_ref_unv = planner.plan(st_ref_tank, win, target_comp=jax_comp, phase="planning", gold_known=True)
+    assert all(a.action_type != ActionType.USE_REFORGER for a in acts_ref_unv), (
+        f"Unverified hex (identity_verified=False) MUST block USE_REFORGER, got {acts_ref_unv}"
+    )
+
+    # 4) Anti-Reckless USE_MAGNETIC_REMOVER Guard
+    st_rem = TFTGameStateTracker()
+    st_rem.update_hud(
+        stage="4-2",
+        level=7,
+        gold=20,
+        hp=75,
+        in_combat=False,
+        shop=[None] * 5,
+        item_bench=[{"slot": 0, "key": "magneticremover"}],
+    )
+    st_rem.set_board_unit(0, 3, "nasus", star=2, items=["thiefsgloves", "redbuff", "guinsoosrageblade"])
+    st_rem.set_board_unit(3, 0, "syndra", star=2, items=["rabadonsdeathcap"])
+    st_rem.set_board_unit(0, 1, "kennen", star=1, items=[])
+    for u_b in st_rem.board.values():
+        u_b.identity_verified = True
+    acts_rem = planner.plan(st_rem, win, target_comp=jax_comp, phase="planning", gold_known=True)
+    assert all(a.action_type != ActionType.USE_MAGNETIC_REMOVER for a in acts_rem), (
+        f"Must NEVER gut 2★ board carries/tanks for 1★ Kennen trait bot or Thief's Gloves! Got {acts_rem}"
+    )
+
+    # Per-champ cooldown ("champ", "malzahar") blocks stripping Malzahar even after moving to a new hex
+    st_malz = TFTGameStateTracker()
+    st_malz.update_hud(
+        stage="4-2",
+        level=7,
+        gold=20,
+        hp=75,
+        in_combat=False,
+        shop=[None] * 5,
+        item_bench=[{"slot": 0, "key": "magneticremover"}],
+    )
+    st_malz.set_board_unit(jax_rc[0], jax_rc[1], "jax", star=2, items=[])
+    st_malz.set_board_unit(3, 5, "malzahar", star=1, items=["spearofshojin", "bloodthirster"])
+    for u_b in st_malz.board.values():
+        u_b.identity_verified = True
+    acts_malz_old_hex = planner.plan(
+        st_malz,
+        win,
+        target_comp=jax_comp,
+        phase="planning",
+        gold_known=True,
+        remover_cooldown_locs={("board", (3, 0))},
+    )
+    assert any(a.action_type == ActionType.USE_MAGNETIC_REMOVER for a in acts_malz_old_hex), (
+        f"Without per-champ cooldown, 1★ Malzahar holding exact 2★ Jax BIS at new hex should be eligible: {acts_malz_old_hex}"
+    )
+    acts_malz_cd = planner.plan(
+        st_malz,
+        win,
+        target_comp=jax_comp,
+        phase="planning",
+        gold_known=True,
+        remover_cooldown_locs={("board", (3, 0)), ("champ", "malzahar")},
+    )
+    assert all(a.action_type != ActionType.USE_MAGNETIC_REMOVER for a in acts_malz_cd), (
+        f"Per-champ cooldown ('champ', 'malzahar') MUST block stripping Malzahar at new hex! Got {acts_malz_cd}"
+    )
+
+    # 5) Anti-Loop Board Positioning Guard (SWAP_BOARD_UNITS)
+    pos_comp = MetaComp(
+        title="Swap Guard Test",
+        champs=["nasus", "leona", "syndra"],
+        play_style="Fast 8",
+        positioning={
+            "nasus": [(0, 3)],
+            "leona": [(0, 2)],
+            "syndra": [(3, 0)],
+        },
+    )
+    st_sw = TFTGameStateTracker()
+    st_sw.update_hud(stage="3-2", level=6, gold=10, hp=80, in_combat=False, shop=[None] * 5)
+    st_sw.set_board_unit(2, 0, "nasus", star=2)
+    st_sw.board[(2, 0)].identity_verified = True
+    acts_sw_ok = planner.plan(st_sw, win, target_comp=pos_comp, phase="planning", round_swaps_done=0)
+    assert any(a.action_type == ActionType.SWAP_BOARD_UNITS for a in acts_sw_ok), (
+        f"Verified frontline Nasus on backline row 2 should swap to empty desired hex (0,3): {acts_sw_ok}"
+    )
+
+    # (a) identity_verified=False -> BLOCKED
+    st_sw.board[(2, 0)].identity_verified = False
+    acts_sw_a = planner.plan(st_sw, win, target_comp=pos_comp, phase="planning", round_swaps_done=0)
+    assert all(a.action_type != ActionType.SWAP_BOARD_UNITS for a in acts_sw_a), (
+        f"Unverified unit must NOT trigger SWAP_BOARD_UNITS: {acts_sw_a}"
+    )
+    st_sw.board[(2, 0)].identity_verified = True
+
+    # (b) round_swaps_done >= 3 -> BLOCKED
+    acts_sw_b = planner.plan(st_sw, win, target_comp=pos_comp, phase="planning", round_swaps_done=3)
+    assert all(a.action_type != ActionType.SWAP_BOARD_UNITS for a in acts_sw_b), (
+        f"round_swaps_done >= 3 must block SWAP_BOARD_UNITS: {acts_sw_b}"
+    )
+
+    # (c) uk in swap_cooldown_champs -> BLOCKED
+    acts_sw_c = planner.plan(
+        st_sw, win, target_comp=pos_comp, phase="planning", swap_cooldown_champs={"nasus"}, round_swaps_done=0
+    )
+    assert all(a.action_type != ActionType.SWAP_BOARD_UNITS for a in acts_sw_c), (
+        f"swap_cooldown_champs containing 'nasus' must block SWAP_BOARD_UNITS: {acts_sw_c}"
+    )
+
+    # (d) Frontline -> backline row >= 2 OR ranged carry -> row 0 -> BLOCKED
+    bad_front_comp = MetaComp(title="Bad Frontline Pos", champs=["nasus"], play_style="Fast 8", positioning={"nasus": [(3, 0)]})
+    st_d1 = TFTGameStateTracker()
+    st_d1.update_hud(stage="3-2", level=6, gold=10, hp=80, in_combat=False, shop=[None] * 5)
+    st_d1.set_board_unit(0, 3, "nasus", star=2)
+    st_d1.board[(0, 3)].identity_verified = True
+    acts_d1 = planner.plan(st_d1, win, target_comp=bad_front_comp, phase="planning", round_swaps_done=0)
+    assert all(a.action_type != ActionType.SWAP_BOARD_UNITS for a in acts_d1), (
+        f"Must NEVER swap frontline unit to backline row >= 2: {acts_d1}"
+    )
+
+    bad_carry_comp = MetaComp(title="Bad Carry Pos", champs=["syndra"], play_style="Fast 8", positioning={"syndra": [(0, 3)]})
+    st_d2 = TFTGameStateTracker()
+    st_d2.update_hud(stage="3-2", level=6, gold=10, hp=80, in_combat=False, shop=[None] * 5)
+    st_d2.set_board_unit(3, 0, "syndra", star=2)
+    st_d2.board[(3, 0)].identity_verified = True
+    acts_d2 = planner.plan(st_d2, win, target_comp=bad_carry_comp, phase="planning", round_swaps_done=0)
+    assert all(a.action_type != ActionType.SWAP_BOARD_UNITS for a in acts_d2), (
+        f"Must NEVER swap ranged carry to frontline row 0: {acts_d2}"
+    )
+
+    # (e) Trying to displace dst_u already sitting at its own desired hex (plus same-row musical chairs guard)
+    st_e1 = TFTGameStateTracker()
+    st_e1.update_hud(stage="3-2", level=6, gold=10, hp=80, in_combat=False, shop=[None] * 5)
+    st_e1.set_board_unit(0, 3, "nasus", star=2)
+    st_e1.set_board_unit(2, 3, "nasus", star=1)
+    for u_b in st_e1.board.values():
+        u_b.identity_verified = True
+    acts_e1 = planner.plan(st_e1, win, target_comp=pos_comp, phase="planning", round_swaps_done=0)
+    assert all(a.action_type != ActionType.SWAP_BOARD_UNITS for a in acts_e1), (
+        f"Must NEVER displace unit already sitting at its own desired hex: {acts_e1}"
+    )
+
+    same_row_comp = MetaComp(title="Same Row Guard", champs=["nasus"], play_style="Fast 8", positioning={"nasus": [(0, 3)]})
+    st_e2 = TFTGameStateTracker()
+    st_e2.update_hud(stage="3-2", level=6, gold=10, hp=80, in_combat=False, shop=[None] * 5)
+    st_e2.set_board_unit(0, 0, "nasus", star=2)
+    st_e2.set_board_unit(0, 3, "leona", star=2)
+    for u_b in st_e2.board.values():
+        u_b.identity_verified = True
+    acts_e2 = planner.plan(st_e2, win, target_comp=same_row_comp, phase="planning", round_swaps_done=0)
+    assert all(a.action_type != ActionType.SWAP_BOARD_UNITS for a in acts_e2), (
+        f"Must skip pointless same-row horizontal swap with properly placed frontline unit: {acts_e2}"
+    )
+
+    # BotRunner per-round swap cap lifecycle & stage-advance reset check
+    runner_sw = BotRunner(BotConfig(), db)
+    assert runner_sw._round_swaps_done == 0 and runner_sw._swap_stage_key == ""
+    runner_sw.state.update_hud(stage="3-2")
+    runner_sw._sync_orb_round_memory()
+    assert runner_sw._swap_stage_key == "3-2" and runner_sw._round_swaps_done == 0
+    runner_sw._round_swaps_done = 3
+    runner_sw._sync_orb_round_memory()
+    assert runner_sw._round_swaps_done == 3, "Same-stage sync must preserve _round_swaps_done"
+    runner_sw.state.update_hud(stage="3-3")
+    runner_sw._sync_orb_round_memory()
+    assert runner_sw._swap_stage_key == "3-3" and runner_sw._round_swaps_done == 0, "New stage must reset _round_swaps_done"
+    runner_sw._round_swaps_done = 2
+    runner_sw.reset_match_state()
+    assert runner_sw._round_swaps_done == 0 and runner_sw._swap_stage_key == ""
+
+    print("[PASS] Critical Positioning, Board-Sync Identity, Reforger, Magnetic Remover & Anti-Loop Swap Safety Suite (5/5 checks passed)")
+
+
+def test_six_round_challenger_audit_regressions(db: MetaTFTDatabase) -> None:
+    """Comprehensive 6-Round Challenger Audit Regression Suite covering Vision/OCR, Closed-Loop/State, Econ, Items, Board/Pivot/Augments & UI/LLM."""
+    import time as _t
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+    from hextech.agent.actions import ActionInvariantValidator, ActionType, AgentAction
+    from hextech.agent.fsm_planner import TacticalFSMPlanner
+    from hextech.agent.som_grounder import SetOfMarksGrounder
+    from hextech.data.game_constants import (
+        BOARD_DEBUFF_GROUPS,
+        CONSUMABLE_KEYS,
+        CRAFTABLE_EMBLEM_RECIPES,
+        PANDORA_PANIC_HP,
+        UNIQUE_PER_CHAMP_ITEMS,
+        is_non_equippable_special_item,
+    )
+    from hextech.data.metatft_sync import MetaComp
+    from hextech.engine.bot_runner import BotRunner
+    from hextech.engine.game_state import TFTGameStateTracker
+    from hextech.engine.llm_advisor import extract_first_json, validate_round_plan
+    from hextech.engine.planners import (
+        AugmentAdvisor,
+        AugmentContext,
+        AugmentDirectives,
+        DynamicCompSelector,
+        ItemCraftPlanner,
+        LevelingPlanner,
+        RollPlanner,
+        build_counter_positioning,
+        effective_eco_cap,
+        is_frontline_champ,
+    )
+    from hextech.ui.floating_overlay import FloatingLiquidOverlay
+    from hextech.ui.hud_overlays import _ClickThroughLayer
+    from hextech.vision.auto_roi import TFTAutoROI
+    from hextech.vision.ocr import TFTOcrEngine
+
+    # --- ROUND 1: Vision/OCR/Constants ---
+    assert TFTOcrEngine._parse_xp_text("418") == (4, 8), "Slash->1 OCR recovery must parse 418 -> (4, 8)"
+    assert TFTOcrEngine._parse_xp_text("4158") == (4, 58), "Slash->1 OCR recovery must parse 4158 -> (4, 58)"
+    assert len(CRAFTABLE_EMBLEM_RECIPES) == 16, f"Expected 16 Set 19 craftable emblem recipes, got {len(CRAFTABLE_EMBLEM_RECIPES)}"
+    assert {"scissorsalvager", "luckyitemchest", "radiantluckyitemchest"}.issubset(CONSUMABLE_KEYS)
+    assert is_non_equippable_special_item("bard19uniqueitem") is True
+    assert is_non_equippable_special_item("heavenscale19dangerousitem") is True
+    assert is_non_equippable_special_item("heavenscale19heavenlyprayer") is True
+    assert PANDORA_PANIC_HP == 25
+
+    # --- ROUND 2: GameState Gold 1-Digit Guard, Stage Lower Recovery & 26 ActionTypes ---
+    assert len(list(ActionType)) == 26, f"Hard invariant broken: expected 26 ActionTypes, got {len(list(ActionType))}"
+    gs = TFTGameStateTracker()
+    gs.update_hud(stage="3-1", level=5, cur_xp=0, max_xp=18, gold=71)
+    t0 = _t.time()
+    gs.update_hud(gold=7, capture_ts=t0 + 1.0)
+    gs.update_hud(gold=7, capture_ts=t0 + 2.0)
+    assert gs.gold == 71, f"Gold 1-digit OCR drop 71->7 must hold until 3 consecutive frames (got {gs.gold})"
+    gs.update_hud(gold=7, capture_ts=t0 + 3.0)
+    assert gs.gold == 7, "Gold drop should latch on 3rd consecutive low reading"
+    # Stuck-high stage self-recovery via sequential lower stage ticks (2-1 -> 2-2 -> 2-3)
+    gs.update_hud(stage="2-1", capture_ts=t0 + 4.0)
+    gs.update_hud(stage="2-2", capture_ts=t0 + 5.0)
+    gs.update_hud(stage="2-3", capture_ts=t0 + 6.0)
+    assert gs.stage == "2-3", f"Sequential lower-stage ticks must self-recover stuck stage (got {gs.stage})"
+
+    # --- ROUND 3: Challenger Econ (Fast 9/Lv10, Combat Roll Block, Cluttered Mind, LOCK_SHOP Unlock, Invested+, Slow-Roll Lv5, Trade Sector) ---
+    fast9_comp = next((c for c in db.comps if "9" in (c.play_style or "").lower()), db.comps[0])
+    fast9_fake = MetaComp(
+        cluster_key="test_fast9",
+        title="Fast 9 Test",
+        avg_num=3.8,
+        play_style="Fast 9",
+        champs=list(fast9_comp.champs),
+        items=dict(fast9_comp.items),
+    )
+    do_roll_f9, _ = RollPlanner.should_roll(
+        stage="4-2", level=8, gold=52, hp=85, play_style="Fast 9", board_stabilized=False,
+    )
+    assert do_roll_f9 is False, "Fast 9 at Lv8 with 85 HP must NOT donkey-roll 52g -> 20g!"
+    buy_xp_10, _ = LevelingPlanner.should_buy_xp(
+        stage="5-5", level=9, gold=60, hp=70, play_style="Fast 9",
+        cur_xp=0, max_xp=84, board_stabilized=True,
+    )
+    assert buy_xp_10 is True, "Stabilized Lv9 with 60g at Stage 5-5 should unlock Lv10 push!"
+
+    # Slow Roll Lv5: NEVER buy XP at Lv4, roll at 3-1 Lv4 (55% 1-cost odds!)
+    xp_sr5, _ = LevelingPlanner.should_buy_xp(
+        stage="3-1", level=4, gold=56, hp=80, play_style="lvl 5", cur_xp=8, max_xp=10,
+    )
+    assert xp_sr5 is False, "Slow Roll lvl 5 must NEVER buy XP at Lv4!"
+    roll_sr5, _ = RollPlanner.should_roll(
+        stage="3-1", level=4, gold=42, hp=80, play_style="lvl 5", board_stabilized=False,
+    )
+    assert roll_sr5 is True, "Slow Roll lvl 5 should roll at 3-1 Lv4 to exploit 55% 1-cost odds!"
+
+    # Invested+ eco_cap=80 & March of Progress can_buy_xp=False
+    dir_inv = AugmentDirectives.from_augments(["Invested+"], db=db)
+    assert effective_eco_cap(dir_inv, hp=75) == 80, f"Invested+ eco_cap must be 80, got {effective_eco_cap(dir_inv, hp=75)}"
+    dir_mop = AugmentDirectives.from_augments(["March of Progress"], db=db)
+    assert dir_mop.can_buy_xp is False
+    xp_mop, _ = LevelingPlanner.should_buy_xp(
+        stage="3-5", level=6, gold=70, hp=80, play_style="Fast 8",
+        directives=dir_mop, cur_xp=0, max_xp=34,
+    )
+    assert xp_mop is False, "March of Progress must disable BUY_XP!"
+
+    # Combat ROLL_SHOP hard block + LOCK_SHOP auto-unlock + Trade Sector free roll with 0g
+    adv_r6 = AugmentAdvisor(db)
+    ip_r6 = ItemCraftPlanner(db)
+    fsm_r6 = TacticalFSMPlanner(db, ip_r6, adv_r6)
+    win_r6 = TFTAutoROI().compute_rois(0, 0, 1920, 1080)
+    st_c = TFTGameStateTracker()
+    st_c.update_hud(stage="4-2", level=8, cur_xp=0, max_xp=72, gold=56, hp=30, shop=[None, None, None, None, None], item_bench=[])
+    st_c.set_board_unit(0, 3, "leona", star=2, items=[])
+    acts_combat = fsm_r6.plan(
+        state=st_c, win=win_r6, target_comp=fast9_fake, target_champs=list(fast9_fake.champs),
+        phase="combat", shop_locked=True,
+    )
+    assert not any(a.action_type == ActionType.ROLL_SHOP for a in acts_combat), "ROLL_SHOP must NEVER fire in combat!"
+    assert any(a.action_type == ActionType.LOCK_SHOP and a.params.get("unlock") for a in acts_combat), "Stale locked shop with nothing to save must auto-UNLOCK!"
+
+    ok_free_roll, _ = ActionInvariantValidator.validate(
+        AgentAction(ActionType.ROLL_SHOP, {"free_roll": True}), "planning", {"gold": 0}, 6,
+    )
+    assert ok_free_roll is True, "Trade Sector free roll must pass validator even at 0g!"
+
+    # --- ROUND 4: Emblems (22/22), Unique/Debuff, Tactician's Crown on item_bench, Masterwork/LuckyChest/GoldenRemover, 7-cost Duplicator, Stage 1-2 No Slam ---
+    assert db.champ_has_incompatible_trait("annie", "arcanist19emblem") is True
+    assert db.champ_has_incompatible_trait("briar", "mosher19emblem") is True
+    assert db.champ_has_incompatible_trait("alune", "tftemblemchangeme") is True
+    assert db.champ_has_incompatible_trait("ahri", "kda19emblem") is True
+    assert db.champ_has_incompatible_trait("leona", "kda19emblem") is True
+    assert db.champ_has_incompatible_trait("olaf", "kda19emblem") is False
+
+    # Tactician's Crown on item_bench -> bonus_team_size == 1 & Armory score == 99.0
+    dir_tc = AugmentDirectives.from_augments([], item_bench=[{"slot": 0, "key": "tacticianscrown"}], db=db)
+    assert dir_tc.bonus_team_size >= 1, f"Tactician's Crown on item_bench must grant +1 team size (got {dir_tc.bonus_team_size})"
+    arm_tc = ip_r6.score_armory_choices(
+        [{"slot_idx": 0, "key": "tacticianscrown"}, {"slot_idx": 1, "key": "bfsword"}],
+        fast9_fake, [], {},
+    )
+    assert arm_tc[0]["key"] == "tacticianscrown" and float(arm_tc[0]["score"]) >= 99.0
+
+    # Unique per-champ hard block in validator & Board debuff groups exported
+    assert {"burn", "shred", "sunder"}.issubset(BOARD_DEBUFF_GROUPS.keys())
+    assert "bluebuff" in UNIQUE_PER_CHAMP_ITEMS and "sunfirecape" in UNIQUE_PER_CHAMP_ITEMS
+    ok_dup_bb, _ = ActionInvariantValidator.validate(
+        AgentAction(ActionType.EQUIP_ITEM, {"slot_idx": 0, "zone": "board", "loc": (3, 0), "item_key": "bluebuff"}),
+        "planning",
+        {"board": {"3,0": {"key": "ahri", "star": 2, "items": ["bluebuffradiant"]}}, "bench": {}, "item_bench": [{"slot": 0, "key": "bluebuff"}]},
+        6,
+    )
+    assert ok_dup_bb is False, "Validator must reject equipping 2nd Blue Buff on unit holding Radiant Blue Buff!"
+
+    # Stage 1-2 PvE with 2 non-BIS components must NOT slam junk
+    pve_advice = ip_r6.get_item_craft_advice(
+        [{"slot": 0, "key": "chainvest", "is_component": True}, {"slot": 1, "key": "negatroncloak", "is_component": True}],
+        fast9_fake, ["leona"], {}, stage="1-2", hp=100,
+    )
+    assert not any(a.get("tag") == "GIỮ MÁU" for a in pve_advice), "Stage 1-2 PvE must NOT tempo-slam junk!"
+
+    # Radiant BIS scored cleanly when pandora_items=False
+    rad_comp = MetaComp(
+        cluster_key="test_rad", title="Radiant Test", avg_num=4.0,
+        champs=["ahri", "leona"], items={"ahri": ["spearofshojin", "jeweledgauntlet"]},
+    )
+    arm_rad = ip_r6.score_armory_choices(
+        [{"slot_idx": 0, "key": "spearofshojinradiant"}, {"slot_idx": 1, "key": "bfsword"}],
+        rad_comp, [], {}, pandora_items=False,
+    )
+    assert arm_rad[0]["key"] == "spearofshojinradiant" and float(arm_rad[0]["score"]) >= 90.0
+
+    # Masterwork Upgrade & Lucky Item Chest ground onto target unit (not arena_center)
+    g_r6 = SetOfMarksGrounder()
+    act_anv = AgentAction(ActionType.OPEN_ANVIL, {"slot_idx": 0, "item_key": "completeditemanvil"})
+    g_r6.attach_coordinates(win_r6, act_anv)
+    act_mw = AgentAction(ActionType.OPEN_ANVIL, {"slot_idx": 0, "item_key": "masterworkupgrade", "zone": "board", "loc": (3, 0)})
+    g_r6.attach_coordinates(win_r6, act_mw)
+    assert act_mw.dst_xy is not None and act_anv.dst_xy is not None and act_mw.dst_xy != act_anv.dst_xy, (
+        "Masterwork Upgrade must target champion hex (3,0), not arena_center!"
+    )
+
+    # --- ROUND 5: 10 Melee Champs Frontline + Range Extenders + Baron 2-Slot + Counter Pos Axis + 48/48 True Emblems + Delayed Risk + Pivot Fail-Closed ---
+    for melee_ck in ("smeech", "rakan", "mordekaiser", "akali", "gwen", "vladimir", "nunu", "locke", "evelynn", "katarina"):
+        if melee_ck in db.champions:
+            assert is_frontline_champ(melee_ck, db) is True, f"Set 19 melee champ '{melee_ck}' MUST be frontline!"
+    assert is_frontline_champ("smeech", db, items=["snipersfocus"]) is False, "Fighter with Sniper's Focus must move to backline!"
+
+    # Baron Nashor occupies 2 team slots
+    ok_baron_over, _ = ActionInvariantValidator.validate(
+        AgentAction(ActionType.DEPLOY_BENCH_TO_BOARD, {"bench_idx": 0, "dst_row": 0, "dst_col": 4, "champ_key": "leona"}),
+        "planning",
+        {
+            "board": {"0,3": {"key": "baronnashor", "star": 1, "items": []}},
+            "bench": {"0": {"key": "leona", "star": 1, "items": []}},
+        },
+        2,
+    )
+    assert ok_baron_over is False, "Baron Nashor (2 slots) fills a max_board=2 board — deploying another unit must be rejected!"
+
+    # Counter positioning axis: enemy_side='left' (enemy hits OUR RIGHT col 4..6) -> tank moves to col 4!
+    pos_comp = MetaComp(
+        cluster_key="test_pos", title="Pos Test", avg_num=4.0,
+        champs=["leona", "ahri"], positioning={"leona": [(0, 3)], "ahri": [(3, 0)]},
+    )
+    pos_left = build_counter_positioning(pos_comp, enemy_side="left", db=db)
+    assert pos_left.get((0, 4)) == "leona", f"enemy_side='left' must counter on OUR right col 4, got {pos_left}"
+
+    # Augment Advisor: 0 false-positive Emblems from unanchored 'an ' + is_delayed_risk fixed for Salvage Bin / Living Forge
+    emblem_count = sum(1 for a in db.augments if adv_r6._grants_emblem(a))
+    assert 40 <= emblem_count <= 56, f"Expected ~48 true Set 19 Emblem augments (no 'an ' FP), got {emblem_count}"
+    salv_aug = db.resolve_augment("DA_SalvageBin")
+    if salv_aug is not None:
+        assert getattr(salv_aug, "is_delayed_risk", False) is False, "Salvage Bin gives immediate power, must NOT be delayed_risk!"
+    kd_aug = next((a for a in db.augments if "tải xuống tri thức ii" in (a.name or "").lower() or "knowledge download ii" in (a.en_name or "").lower()), None)
+    if kd_aug is not None:
+        assert getattr(kd_aug, "is_instant_cashout", False) is False, "Knowledge Download II (DA_GainGold XP) must NOT be instant_cashout!"
+
+    # Auto-Flex Pivot fail-closed on empty stage
+    dcs = DynamicCompSelector(db)
+    assert dcs.find_auto_pivot(fast9_fake, {"board": {}, "bench": {}, "level": 6}, [], "") is None, "Empty/invalid stage must fail-closed (no pivot)!"
+
+    # --- ROUND 6: LLM JSON/Normalize/Buy + Panic Stop + Click-Through Focus Guard ---
+    raw_llm = '<think>hmm unclosed thinking... {"action":"save","note":"giu } 50v","buy":["Lee Sin","K\'Sante"],"sell":["Miss Fortune"]}'
+    parsed_llm = extract_first_json(raw_llm)
+    assert parsed_llm is not None and parsed_llm.get("action") == "save" and "}" in str(parsed_llm.get("note", ""))
+    cleaned_llm = validate_round_plan(
+        parsed_llm,
+        {
+            "board": {},
+            "bench": {"0": {"key": "missfortune", "star": 1, "items": []}},
+            "shop": ["leesin", "ksante", None, None, None],
+            "item_bench": [],
+        },
+        db=db,
+    )
+    assert cleaned_llm.get("sell") == ["missfortune"] and set(cleaned_llm.get("buy") or []) == {"leesin", "ksante"}
+
+    runner_p = BotRunner(BotConfig(), db)
+    runner_p.auto_running = True
+    runner_p.orb_pickup_enabled = True
+    runner_p.auto_roll = True
+    runner_p.panic_stop()
+    assert (
+        runner_p.auto_running is False
+        and runner_p.orb_pickup_enabled is False
+        and runner_p.auto_roll is False
+        and runner_p.controller.abort_requested is True
+    ), "panic_stop() must disable auto, orb pickup, auto_roll and signal controller abort!"
+
+    _app = QApplication.instance() or QApplication([])
+    layer_test = _ClickThroughLayer()
+    assert bool(layer_test.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus), "_ClickThroughLayer must set WindowDoesNotAcceptFocus!"
+    float_test = FloatingLiquidOverlay(runner_p.cfg, db, runner_p, lambda: None, lambda: None, lambda: None)
+    assert bool(float_test.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus), "FloatingLiquidOverlay must set WindowDoesNotAcceptFocus!"
+    layer_test.close()
+    float_test.close()
+
+    print("[PASS] 6-Round Challenger Audit Regression Suite (All Rounds 1-6 P0/P1/P2 invariants verified!)")
+
+
 if __name__ == "__main__":
+    if os.environ.get("QT_QPA_PLATFORM") == "offscreen" and Path(r"C:\Windows\Fonts").exists():
+        os.environ.setdefault("QT_QPA_FONTDIR", r"C:\Windows\Fonts")
     ensure_dirs()
     test_normalizers_and_math()
     test_auto_roi_and_ocr()
@@ -1192,5 +2303,10 @@ if __name__ == "__main__":
     test_riot_bridge_and_hybrid_shop(database)
     test_computer_use_agent_26_ops(database)
     test_round1_round2_regressions(database)
+    test_world_class_set19_upgrades(database)
+    test_live_match_pandora_and_slowroll_upgrades(database)
+    test_loot_orb_priority_and_multitier_sweep(database)
+    test_critical_positioning_and_item_removal_safety(database)
+    test_six_round_challenger_audit_regressions(database)
     render_ui_snapshots(database)
     print("\nALL TESTS PASSED SUCCESSFULLY!")

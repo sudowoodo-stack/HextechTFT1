@@ -21,6 +21,7 @@ class HexBoardCanvas(QWidget):
     """Pure QPainter 4x7 TFT hexagonal board preview (occupied ally units + MetaTFT ghost labels)."""
 
     hex_toggled = Signal(int, int)
+    occupied_changed = Signal(list)
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -131,6 +132,7 @@ class HexBoardCanvas(QWidget):
                 else:
                     self.occupied.add((r, c))
                 self.hex_toggled.emit(r, c)
+                self.occupied_changed.emit(sorted(self.occupied))
                 self.update()
                 break
 
@@ -140,6 +142,7 @@ class TacticalBoardDialog(QDialog):
 
     nudge_changed = Signal(int, int)
     grid_overlay_toggled = Signal(bool)
+    occupied_changed = Signal(list)
 
     def __init__(
         self,
@@ -168,6 +171,7 @@ class TacticalBoardDialog(QDialog):
         lay.addWidget(hdr)
 
         self.canvas = HexBoardCanvas()
+        self.canvas.occupied_changed.connect(self.occupied_changed.emit)
         lay.addWidget(self.canvas, 1)
 
         # Row 1: Primary board controls
@@ -179,7 +183,7 @@ class TacticalBoardDialog(QDialog):
         r1.addWidget(scan_btn)
 
         clr_btn = QPushButton("🗑️ XÓA")
-        clr_btn.clicked.connect(lambda: self.canvas.set_occupied([]))
+        clr_btn.clicked.connect(self._clear_occupied)
         r1.addWidget(clr_btn)
 
         self.grid_btn = QPushButton("🎯 XEM LƯỚI 28 Ô")
@@ -221,6 +225,10 @@ class TacticalBoardDialog(QDialog):
     def _do_scan(self) -> None:
         occ = self.on_scan()
         self.canvas.set_occupied(occ)
+
+    def _clear_occupied(self) -> None:
+        self.canvas.set_occupied([])
+        self.occupied_changed.emit([])
 
     def _nudge(self, dx: int, dy: int) -> None:
         self.nudge_x += dx

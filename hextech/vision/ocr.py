@@ -169,19 +169,41 @@ class TFTOcrEngine:
         """Read player gold (0..999) via HSV white-digit filtering + ddddocr (Beaufort font) + multiscale fallback."""
         if bgr is None or bgr.size == 0:
             return None
-        mask = self.filter_white_hud_text(bgr)
-        if mask.shape[0] < 24:
-            mask = cv2.resize(mask, None, fx=1.6, fy=1.6, interpolation=cv2.INTER_CUBIC)
-        # Prefer ddddocr first on real TFT Beaufort font (fixes '52' -> '5' template misses)
-        if self._ocr_inst is not None:
-            raw = self._classify_mask_ocr(mask)
-            trans = str.maketrans({"o": "0", "O": "0", "D": "0", "l": "1", "I": "1", "|": "1", "s": "5", "S": "5", "b": "8", "B": "8", "z": "2", "Z": "2"})
-            digits = re.sub(r"[^0-9]", "", raw.translate(trans))
-            if digits and len(digits) <= 3:
-                return int(digits)
-        val = self._match_digits_multiscale(mask, min_score=0.60)
-        if val is not None:
-            return val
+        trans = str.maketrans({
+            "o": "0", "O": "0", "D": "0",
+            "l": "1", "I": "1", "|": "1",
+            "s": "5", "S": "5",
+            "b": "8", "B": "8",
+            "z": "2", "Z": "2",
+            "G": "6", "A": "4", "g": "9", "q": "9",
+        })
+        for val_min, sat_max in ((165, 80), (110, 105)):
+            mask = self.filter_white_hud_text(bgr, val_min=val_min, sat_max=sat_max)
+            if not np.any(mask):
+                continue
+            ocr_mask = mask
+            if ocr_mask.shape[0] < 24:
+                ocr_mask = cv2.resize(ocr_mask, None, fx=1.6, fy=1.6, interpolation=cv2.INTER_CUBIC)
+            # Prefer ddddocr first on real TFT Beaufort font (fixes '52' -> '5' template misses)
+            if self._ocr_inst is not None:
+                raw = self._classify_mask_ocr(ocr_mask)
+                digits = re.sub(r"[^0-9]", "", raw.translate(trans))
+                if digits and len(digits) <= 3:
+                    return int(digits)
+            # Normalize ROI height to ~32px before multiscale digit template matching (720p/1080p/1440p/4K)
+            tmpl_mask = mask
+            mh, mw = tmpl_mask.shape[:2]
+            if mh > 0 and abs(mh - 32) > 4:
+                sc = 32.0 / float(mh)
+                interp = cv2.INTER_AREA if sc < 1.0 else cv2.INTER_CUBIC
+                tmpl_mask = cv2.resize(
+                    tmpl_mask,
+                    (max(4, int(round(mw * sc))), 32),
+                    interpolation=interp,
+                )
+            val = self._match_digits_multiscale(tmpl_mask, min_score=0.60)
+            if val is not None:
+                return val
         return None
 
     def read_gold_with_coin_anchor(self, wide_bgr: np.ndarray) -> Optional[int]:
@@ -189,37 +211,50 @@ class TFTOcrEngine:
         if wide_bgr is None or wide_bgr.size == 0:
             return None
         hsv = cv2.cvtColor(wide_bgr, cv2.COLOR_BGR2HSV)
-        coin_mask = cv2.inRange(
-            hsv,
-            np.array([15, 130, 150], dtype=np.uint8),
-            np.array([36, 255, 255], dtype=np.uint8),
-        )
-        cnts, _ = cv2.findContours(coin_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         ih, iw = wide_bgr.shape[:2]
+        min_area = max(16, int((ih * 0.22) ** 2))
+        pad_y = max(4, int(round(ih * 0.12)))
+
+        # Try bright HUD coin first, then dimmed-HUD coin fallback (during Augment/Armory modals)
         coin_box = None
-        best_area = 0.0
-        for c in cnts:
-            x, y, w, h = cv2.boundingRect(c)
-            area = float(w * h)
-            if 25 <= area <= ih * ih * 0.8 and 0.55 <= (w / max(1.0, float(h))) <= 1.65:
-                if area > best_area:
-                    best_area = area
-                    coin_box = (x, y, w, h)
+        for coin_lo, coin_hi in (
+            (np.array([15, 130, 150], dtype=np.uint8), np.array([36, 255, 255], dtype=np.uint8)),
+            (np.array([14, 95, 105], dtype=np.uint8), np.array([38, 255, 255], dtype=np.uint8)),
+        ):
+            coin_mask = cv2.inRange(hsv, coin_lo, coin_hi)
+            cnts, _ = cv2.findContours(coin_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            best_area = 0.0
+            for c in cnts:
+                x, y, w, h = cv2.boundingRect(c)
+                area = float(w * h)
+                if min_area <= area <= ih * ih * 0.8 and 0.55 <= (w / max(1.0, float(h))) <= 1.65:
+                    if area > best_area:
+                        best_area = area
+                        coin_box = (x, y, w, h)
+            if coin_box is not None:
+                break
+
         if coin_box is not None:
             cx, cy, cw, ch = coin_box
             x0 = min(iw - 2, cx + cw + 1)
             x1 = min(iw, x0 + max(int(ih * 1.45), int(cw * 4.2)))
-            y0 = max(0, cy - 4)
-            y1 = min(ih, cy + ch + 4)
+            y0 = max(0, cy - pad_y)
+            y1 = min(ih, cy + ch + pad_y)
             if x1 > x0 + 6 and y1 > y0 + 6:
                 roi_crop = wide_bgr[y0:y1, x0:x1]
-                roi_mask = self.filter_white_hud_text(roi_crop)
-                if float(roi_mask.mean()) < 0.8:
+                roi_mask_hi = self.filter_white_hud_text(roi_crop, val_min=165, sat_max=80)
+                roi_mask_lo = self.filter_white_hud_text(roi_crop, val_min=110, sat_max=105)
+                if float(roi_mask_hi.mean()) < 0.8 and float(roi_mask_lo.mean()) < 0.8:
                     return None
                 val = self.read_gold(roi_crop)
                 if val is not None:
                     return val
-        return self.read_gold(wide_bgr)
+
+        # Mask out yellow coin region before fallback read_gold so coin never misreads as '0'
+        fallback_bgr = wide_bgr.copy()
+        yellow_mask = (hsv[:, :, 0] >= 12) & (hsv[:, :, 0] <= 40) & (hsv[:, :, 1] >= 90)
+        fallback_bgr[yellow_mask] = 0
+        return self.read_gold(fallback_bgr)
 
     @staticmethod
     def _normalize_level_suffix(token: str) -> Optional[int]:
@@ -235,50 +270,63 @@ class TFTOcrEngine:
         if not cleaned:
             return None
         val = int(cleaned)
-        return val if 1 <= val <= 11 else None
+        return val if 1 <= val <= 10 else None
 
-    def read_level(self, bgr: np.ndarray) -> Optional[int]:
-        """Read player level (1..11) from 'Cấp X' / 'Lvl X' panel."""
-        if bgr is None or bgr.size == 0:
+    @classmethod
+    def _parse_level_text(cls, raw: str) -> Optional[int]:
+        """Parse player level (1..10) from OCR text across EN ('Lvl. 6', 'Lv16', 'Lv110') & VI ('Cấp 8')."""
+        if not raw:
             return None
-        mask = self.filter_white_hud_text(bgr)
-        ocr_mask = mask
-        if ocr_mask.shape[0] < 42:
-            scale = max(1.6, 44.0 / max(1, ocr_mask.shape[0]))
-            ocr_mask = cv2.resize(ocr_mask, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-        if self._ocr_inst is not None:
-            raw = self._classify_mask_ocr(ocr_mask)
-            if raw:
-                m = re.search(
-                    r"(?:c[aâăáàảãạấầẩẫậ]p|cap|c[a-z]?p|lvl\.?|lv\.?|ap)\s*[:\-]?\s*([0-9sSlI|!oODbGBzZqgA]{1,2})\b",
-                    raw,
-                    flags=re.I,
-                )
+        cleaned_raw = raw.strip().rstrip(".,;:'\" ")
+        if not cleaned_raw:
+            return None
+        patterns = (
+            r"(?:c[aâăáàảãạấầẩẫậ]p|cap|c[a-z]?p|lvl|[1lI|]vl|ap)\s*[.,:\-_]?\s*([0-9sSlI|!oODbGBzZqgA]{1,2})\s*$",
+            r"(?:lv|[1lI|]v)[1lI|]\s*[.,:\-_]?\s*([0-9sSlI|!oODbGBzZqgA]{1,2})\s*$",
+            r"(?:lv|[1lI|]v)\s*[.,:\-_]?\s*([0-9sSlI|!oODbGBzZqgA]{1,2})\s*$",
+        )
+        for candidate in (cleaned_raw, strip_accents(cleaned_raw)):
+            for pat in patterns:
+                m = re.search(pat, candidate, flags=re.I)
                 if m:
-                    lv = self._normalize_level_suffix(m.group(1))
+                    lv = cls._normalize_level_suffix(m.group(1))
                     if lv is not None:
                         return lv
-                m_trail = re.search(r"(\d{1,2})\s*$", raw)
-                if m_trail:
-                    val = int(m_trail.group(1))
-                    if 1 <= val <= 11:
-                        return val
-        h, w = mask.shape[:2]
-        right_crop = mask[:, int(w * 0.42) :]
-        val = self._match_digits_multiscale(right_crop, min_score=0.58)
-        if val is not None and 1 <= val <= 11:
-            return val
+        m_trail = re.search(r"(?:^|\s)(\d{1,2})\s*$", cleaned_raw)
+        if m_trail:
+            val = int(m_trail.group(1))
+            if 1 <= val <= 10:
+                return val
         return None
 
-    def read_xp(self, bgr: np.ndarray) -> Tuple[Optional[int], Optional[int]]:
-        """Read XP progress ('2/6', '10/18', '44/68', 'MAX', etc.) next to Level label."""
-        if bgr is None or bgr.size == 0 or self._ocr_inst is None:
-            return None, None
-        mask = self.filter_white_hud_text(bgr, val_min=140, sat_max=95)
-        if mask.shape[0] < 44:
-            scale = max(1.6, 46.0 / max(1, mask.shape[0]))
-            mask = cv2.resize(mask, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-        raw = self._classify_mask_ocr(mask)
+    def read_level(self, bgr: np.ndarray) -> Optional[int]:
+        """Read player level (1..10) from 'Cấp X' / 'Lvl. X' panel (with dimmed-HUD fallback)."""
+        if bgr is None or bgr.size == 0:
+            return None
+        masks: List[np.ndarray] = []
+        for val_min, sat_max in ((145, 95), (110, 105)):
+            mask = self.filter_white_hud_text(bgr, val_min=val_min, sat_max=sat_max)
+            masks.append(mask)
+            ocr_mask = mask
+            if ocr_mask.shape[0] < 42:
+                scale = max(1.6, 44.0 / max(1, ocr_mask.shape[0]))
+                ocr_mask = cv2.resize(ocr_mask, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+            if self._ocr_inst is not None:
+                raw = self._classify_mask_ocr(ocr_mask)
+                lv = self._parse_level_text(raw)
+                if lv is not None:
+                    return lv
+        for mask in masks:
+            h, w = mask.shape[:2]
+            right_crop = mask[:, int(w * 0.42) :]
+            val = self._match_digits_multiscale(right_crop, min_score=0.58)
+            if val is not None and 1 <= val <= 10:
+                return val
+        return None
+
+    @staticmethod
+    def _parse_xp_text(raw: str) -> Tuple[Optional[int], Optional[int]]:
+        """Parse 'cur/max' XP text enforcing even 0 <= cur < max_xp (including '/'->'1' & slash-dropped strings)."""
         if not raw:
             return None, None
         if "max" in raw.lower():
@@ -295,26 +343,63 @@ class TFTOcrEngine:
         m = re.search(r"(\d{1,3})\s*/\s*(\d{1,3})", norm)
         if m:
             cur, max_xp = int(m.group(1)), int(m.group(2))
-            if max_xp > 0 and 0 <= cur <= max_xp:
+            if max_xp > 0 and 0 <= cur < max_xp and cur % 2 == 0:
                 return cur, max_xp
         digits = re.sub(r"[^0-9]", "", norm)
-        for valid_max in (100, 84, 80, 76, 68, 60, 56, 48, 40, 36, 34, 32, 20, 18, 10, 6, 4, 2):
+        valid_max_caps = (100, 84, 72, 68, 60, 58, 56, 48, 36, 34, 20, 18, 10, 8, 6, 4, 2)
+
+        raw_match: Optional[Tuple[int, int]] = None
+        raw_any_odd = False
+        for valid_max in valid_max_caps:
             ms = str(valid_max)
             if digits.endswith(ms) and len(digits) > len(ms):
                 cur = int(digits[: -len(ms)])
-                if 0 <= cur <= valid_max:
-                    return cur, valid_max
+                if 0 <= cur < valid_max:
+                    if cur % 2 == 0:
+                        raw_match = (cur, valid_max)
+                        break
+                    raw_any_odd = True
+
+        # '/' -> '1' recovery (e.g. '4/8'->'418', '4/58'->'4158', '28/34'->'28134')
+        slash1_match: Optional[Tuple[int, int]] = None
+        for valid_max in valid_max_caps:
+            ms = str(valid_max)
+            if digits.endswith(ms) and len(digits) >= len(ms) + 2:
+                prefix = digits[: -len(ms)]
+                if prefix.endswith("1") and len(prefix) >= 2:
+                    cur = int(prefix[:-1])
+                    if 0 <= cur < valid_max and cur % 2 == 0:
+                        slash1_match = (cur, valid_max)
+                        break
+
+        if slash1_match is not None:
+            if (
+                raw_match is None
+                or raw_any_odd
+                or (raw_match[1] == 18 and slash1_match[0] < 10 and digits.endswith("18"))
+            ):
+                return slash1_match
+        if raw_match is not None:
+            return raw_match
         return None, None
 
-    def read_stage(self, bgr: np.ndarray) -> Optional[str]:
-        """Read current stage ('1-2', '2-2', '4-2', etc.) from top-center warm-cream stage text."""
+    def read_xp(self, bgr: np.ndarray) -> Tuple[Optional[int], Optional[int]]:
+        """Read XP progress ('2/4', '0/58', '28/34', 'MAX', etc.) next to Level label."""
         if bgr is None or bgr.size == 0 or self._ocr_inst is None:
-            return None
-        mask = self.filter_white_hud_text(bgr, val_min=145, sat_max=100)
-        if mask.shape[0] < 42:
-            scale = max(1.6, 44.0 / max(1, mask.shape[0]))
-            mask = cv2.resize(mask, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-        raw = self._classify_mask_ocr(mask)
+            return None, None
+        for val_min, sat_max in ((140, 95), (105, 110)):
+            mask = self.filter_white_hud_text(bgr, val_min=val_min, sat_max=sat_max)
+            if mask.shape[0] < 44:
+                scale = max(1.6, 46.0 / max(1, mask.shape[0]))
+                mask = cv2.resize(mask, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+            raw = self._classify_mask_ocr(mask)
+            cur, max_xp = self._parse_xp_text(raw)
+            if cur is not None and max_xp is not None:
+                return cur, max_xp
+        return None, None
+
+    @staticmethod
+    def _parse_stage_text(raw: str, require_sep: bool = False) -> Optional[str]:
         if not raw:
             return None
         trans = str.maketrans({
@@ -334,16 +419,61 @@ class TFTOcrEngine:
                 return None
             return f"{s_val}-{r_val}"
 
-        m = re.search(r"([1-8])\s*[-–_:.]\s*([1-7])", norm)
-        if m:
+        for m in re.finditer(r"([1-8])\s*[-–—_:.]\s*([1-7])", norm):
             res = _valid_stage(int(m.group(1)), int(m.group(2)))
             if res:
                 return res
-        digits = re.sub(r"[^0-9]", "", norm)
-        if len(digits) == 2:
-            res = _valid_stage(int(digits[0]), int(digits[1]))
-            if res:
+        if not require_sep:
+            digits = re.sub(r"[^0-9]", "", norm)
+            if len(digits) == 2:
+                res = _valid_stage(int(digits[0]), int(digits[1]))
+                if res:
+                    return res
+        return None
+
+    def read_stage(self, bgr: np.ndarray) -> Optional[str]:
+        """Read current stage ('1-2', '2-2', '4-2', etc.) from top-center stage ROI or wide Stage-1 Top Bar."""
+        if bgr is None or bgr.size == 0 or self._ocr_inst is None:
+            return None
+        for val_min, sat_max in ((145, 100), (105, 110)):
+            mask = self.filter_white_hud_text(bgr, val_min=val_min, sat_max=sat_max)
+            if mask.shape[0] < 42:
+                scale = max(1.6, 44.0 / max(1, mask.shape[0]))
+                mask = cv2.resize(mask, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+            mh, mw = mask.shape[:2]
+            is_wide = mw > mh * 3.2
+            raw = self._classify_mask_ocr(mask)
+            res = self._parse_stage_text(raw, require_sep=is_wide)
+            if res is not None:
                 return res
+            # Wide Top-Bar strip fallback (e.g. Stage 1-2/1-3/1-4 with round timer separated on the right)
+            if is_wide:
+                col_sum = mask.sum(axis=0)
+                gap_thr = max(10, int(mh * 0.45))
+                clusters: List[Tuple[int, int]] = []
+                in_c = False
+                c_start = 0
+                gaps = 0
+                for x, v in enumerate(col_sum.tolist()):
+                    if v > 0:
+                        if not in_c:
+                            c_start = x
+                            in_c = True
+                        gaps = 0
+                    elif in_c:
+                        gaps += 1
+                        if gaps >= gap_thr:
+                            clusters.append((c_start, x - gaps + 1))
+                            in_c = False
+                if in_c:
+                    clusters.append((c_start, mw))
+                for x0, x1 in clusters:
+                    if x1 - x0 < 6:
+                        continue
+                    sub_raw = self._classify_mask_ocr(mask[:, max(0, x0 - 3) : min(mw, x1 + 3)])
+                    sub_res = self._parse_stage_text(sub_raw, require_sep=True)
+                    if sub_res is not None:
+                        return sub_res
         return None
 
     def read_text_line_word_split(self, bgr: np.ndarray) -> str:
@@ -384,10 +514,34 @@ class TFTOcrEngine:
         return " ".join(tokens)
 
     def read_round_timer(self, bgr: np.ndarray) -> Optional[int]:
-        """Read UE 5.7 top-center round countdown seconds (0..60) from timer_rect."""
-        val = self.read_gold(bgr)
-        if val is not None and 0 <= val <= 60:
-            return val
+        """Read UE 5.7 top-center round countdown seconds (0..60) from timer_rect (with dimmed-modal fallback)."""
+        if bgr is None or bgr.size == 0:
+            return None
+        bh, bw = bgr.shape[:2]
+        crop_bgr = bgr[:, : max(1, int(round(bw * 0.94)))] if bw > bh * 1.1 else bgr
+        trans = str.maketrans({
+            "o": "0", "O": "0", "D": "0",
+            "l": "1", "I": "1", "|": "1",
+            "s": "5", "S": "5",
+            "b": "8", "B": "8",
+            "z": "2", "Z": "2",
+            "G": "6",
+        })
+        for val_min, sat_max in ((145, 100), (105, 110)):
+            mask = self.filter_white_hud_text(crop_bgr, val_min=val_min, sat_max=sat_max)
+            t_mask = mask
+            if t_mask.shape[0] < 24:
+                t_mask = cv2.resize(t_mask, None, fx=1.6, fy=1.6, interpolation=cv2.INTER_CUBIC)
+            if self._ocr_inst is not None:
+                raw = self._classify_mask_ocr(t_mask)
+                digits = re.sub(r"[^0-9]", "", raw.translate(trans))
+                if digits and len(digits) <= 3:
+                    val = int(digits)
+                    if 0 <= val <= 60:
+                        return val
+            val = self._match_digits_multiscale(t_mask, min_score=0.60)
+            if val is not None and 0 <= val <= 60:
+                return val
         return None
 
     def read_shop_card_name(
@@ -407,35 +561,39 @@ class TFTOcrEngine:
         strip = slot_bgr[int(sh * 0.80) : int(sh * 0.96), int(sw * 0.03) : int(sw * 0.76)]
         if strip.size == 0:
             return None
-        mask = self.filter_white_hud_text(strip, val_min=160, sat_max=85)
-        if float(mask.mean()) < 2.5:
-            return None
-        if mask.shape[0] < 26:
-            mask = cv2.resize(mask, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
-        raw = self._classify_mask_ocr(mask)
-        if not raw or len(raw) < 2:
-            return None
-        q_raw = re.sub(r"[^a-z0-9]", "", strip_accents(raw).lower())
-        if len(q_raw) < 2:
-            return None
-        q = q_raw.translate(str.maketrans({"0": "o", "1": "i", "5": "s"}))
+        # Try crisp bright nameplate first, then dimmed unaffordable-card text fallback (so LOCK_SHOP works!)
+        for val_min, sat_max in ((160, 85), (105, 105)):
+            mask = self.filter_white_hud_text(strip, val_min=val_min, sat_max=sat_max)
+            if float(mask.mean()) < 2.5:
+                continue
+            if mask.shape[0] < 26:
+                mask = cv2.resize(mask, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+            raw = self._classify_mask_ocr(mask)
+            if not raw or len(raw) < 2:
+                continue
+            q_raw = re.sub(r"[^a-z0-9]", "", strip_accents(raw).lower())
+            if len(q_raw) < 2:
+                continue
+            q = q_raw.translate(str.maketrans({"0": "o", "1": "i", "5": "s"}))
 
-        best_key: Optional[str] = None
-        best_score = 0.0
-        for ck, norm_name, cost in champ_name_index:
-            ratio = difflib.SequenceMatcher(None, q, norm_name).ratio()
-            if q == norm_name or q_raw == norm_name:
-                ratio = 1.0
-            elif min(len(q), len(norm_name)) >= 3 and (q in norm_name or norm_name in q):
-                ratio = max(ratio, 0.86)
-            if cost_hint is not None and cost_hint == (5 if cost >= 5 else cost):
-                ratio += 0.06
-            if ratio > best_score:
-                best_score = ratio
-                best_key = ck
+            best_key: Optional[str] = None
+            best_score = 0.0
+            for ck, norm_name, cost in champ_name_index:
+                ratio = difflib.SequenceMatcher(None, q, norm_name).ratio()
+                min_len = min(len(q), len(norm_name))
+                max_len = max(len(q), len(norm_name))
+                if q == norm_name or q_raw == norm_name:
+                    ratio = 1.0
+                elif min_len >= 4 and (min_len / max(1, max_len)) >= 0.65 and (q in norm_name or norm_name in q):
+                    ratio = max(ratio, 0.86)
+                if cost_hint is not None and cost_hint == (5 if cost >= 5 else cost):
+                    ratio += 0.06
+                if ratio > best_score:
+                    best_score = ratio
+                    best_key = ck
 
-        if best_key and best_score >= 0.66:
-            return best_key, min(0.99, round(best_score, 3))
+            if best_key and best_score >= 0.66:
+                return best_key, min(0.99, round(best_score, 3))
         return None
 
     def read_augment_title(self, title_bgr: np.ndarray, hud_scale: float = 1.0) -> str:
@@ -566,9 +724,9 @@ class TFTOcrEngine:
             clean = np.where((v_r >= 95.0) & (s_r <= 115.0), v_r, 0.0)
             inv = np.clip((255.0 - clean - 25.0) * (255.0 / 160.0), 0.0, 255.0).astype(np.uint8)
 
-            # X-axis word segmentation
+            # X-axis word segmentation (constant gap_thr=6 for fixed target_h=36px)
             col_ink = (inv < 215).any(axis=0)
-            gap_thr = max(4, int(round(5.0 * max(1.0, scale))))
+            gap_thr = 6
             words: List[Tuple[int, int]] = []
             in_word = False
             w_start = 0

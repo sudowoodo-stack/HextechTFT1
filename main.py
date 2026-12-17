@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import sys
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QFont, QIcon
 from PySide6.QtWidgets import QApplication
 
-from hextech.config import BotConfig, ensure_dirs
+from hextech.config import DATA_DIR, BotConfig, ensure_dirs
 from hextech.data.metatft_sync import MetaTFTDatabase
 from hextech.engine.bot_runner import BotRunner
 from hextech.theme import LIQUID_GLASS_QSS
@@ -20,6 +21,10 @@ from hextech.ui.main_window import HextechMainWindow
 
 def main() -> int:
     ensure_dirs()
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("HextechTFT.OpenEdition.Set19")
+    except Exception:
+        pass
     os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "1")
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
@@ -27,6 +32,9 @@ def main() -> int:
 
     app = QApplication(sys.argv)
     app.setApplicationName("Hextech TFT")
+    ico_path = DATA_DIR / "hextech_tft.ico"
+    if ico_path.exists():
+        app.setWindowIcon(QIcon(str(ico_path)))
     app.setFont(QFont("Segoe UI", 10))
     app.setStyleSheet(LIQUID_GLASS_QSS)
 

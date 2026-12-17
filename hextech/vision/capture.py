@@ -43,9 +43,10 @@ def close_mss() -> None:
 def grab_region_bgr(rect: Sequence[int], reject_black: bool = False) -> Optional[np.ndarray]:
     """Capture screen region [left, top, width, height] as a BGR numpy array.
 
-    Clamps coordinates to the virtual desktop bounds (`sct.monitors[0]`) so partially
-    off-screen windowed captures never raise ScreenShotError or truncate silently.
-    Automatically recovers once if the GDI/MSS handle breaks after Alt-Tab or display change.
+    Clamps coordinates to the virtual desktop bounds (`sct.monitors[0]`) and pads back
+    onto a `(height, width, 3)` canvas so partially off-screen windowed captures never
+    raise ScreenShotError or silently shift ROI coordinates.
+    Automatically recovers once via `reset_mss()` on DWM/Alt-Tab black frames or display changes.
     """
     if not rect or len(rect) < 4:
         return None
@@ -67,17 +68,40 @@ def grab_region_bgr(rect: Sequence[int], reject_black: bool = False) -> Optional
             c_bottom = min(v_bottom, top + height)
             c_w = c_right - c_left
             c_h = c_bottom - c_top
-            if c_w <= 0 or c_h <= 0:
+            exceeds_vmon = (
+                left < v_left
+                or top < v_top
+                or (left + width) > v_right
+                or (top + height) > v_bottom
+            )
+            if c_w <= 0 or c_h <= 0 or (exceeds_vmon and attempt == 0):
+                if attempt == 0:
+                    continue
                 return None
 
             monitor = {"left": c_left, "top": c_top, "width": c_w, "height": c_h}
             raw = sct.grab(monitor)
             arr = np.asarray(raw, dtype=np.uint8)
-            if arr.size == 0:
+            if arr.size == 0 or arr.ndim != 3 or arr.shape[2] < 3:
+                if attempt == 0:
+                    continue
                 return None
-            if reject_black and int(arr[:, :, :3].max()) == 0:
+            if reject_black and not np.any(arr[:, :, :3]):
+                if attempt == 0:
+                    continue
                 return None
-            return cv2.cvtColor(arr, cv2.COLOR_BGRA2BGR)
+
+            bgr = arr[:, :, :3].copy() if arr.shape[2] == 3 else cv2.cvtColor(arr, cv2.COLOR_BGRA2BGR)
+            if (c_left, c_top, c_w, c_h) != (left, top, width, height):
+                canvas = np.zeros((height, width, 3), dtype=np.uint8)
+                oy = c_top - top
+                ox = c_left - left
+                bh = min(bgr.shape[0], height - oy)
+                bw = min(bgr.shape[1], width - ox)
+                if bh > 0 and bw > 0:
+                    canvas[oy : oy + bh, ox : ox + bw] = bgr[:bh, :bw]
+                return canvas
+            return bgr
         except Exception:
             if attempt == 1:
                 return None

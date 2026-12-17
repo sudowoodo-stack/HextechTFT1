@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 import psutil
@@ -64,6 +65,7 @@ class TFTAutoROI:
     """
 
     def __init__(self, nudge_x: int = 0, nudge_y: int = 0) -> None:
+        self._lock = threading.RLock()
         self.nudge_x = int(nudge_x)
         self.nudge_y = int(nudge_y)
         self.last_window: Dict[str, Any] = {}
@@ -72,17 +74,23 @@ class TFTAutoROI:
         self._cached_process: str = ""
 
     def set_nudge(self, dx: int, dy: int) -> None:
-        self.nudge_x = int(dx)
-        self.nudge_y = int(dy)
+        with self._lock:
+            self.nudge_x = int(dx)
+            self.nudge_y = int(dy)
 
     def find_tft_window(self) -> Dict[str, Any]:
         """Locate the active TFT game window (with fast cached-HWND path) and return full ROI geometry dict."""
         found_info: Optional[Dict[str, Any]] = None
 
-        # Fast path: reuse last valid HWND without EnumWindows + psutil scans
-        if self._cached_hwnd:
+        with self._lock:
+            cached_hwnd = self._cached_hwnd
+            cached_pid = self._cached_pid
+            cached_process = self._cached_process
+
+        # Fast path: reuse last valid TFT-process HWND without EnumWindows + psutil scans
+        if cached_hwnd:
             try:
-                hwnd = self._cached_hwnd
+                hwnd = cached_hwnd
                 if (
                     win32gui.IsWindow(hwnd)
                     and win32gui.IsWindowVisible(hwnd)
@@ -90,7 +98,7 @@ class TFTAutoROI:
                     and not _is_window_cloaked(hwnd)
                 ):
                     _, pid = win32process.GetWindowThreadProcessId(hwnd)
-                    if not self._cached_pid or pid == self._cached_pid:
+                    if not cached_pid or pid == cached_pid:
                         cl_rect = win32gui.GetClientRect(hwnd)
                         w = cl_rect[2] - cl_rect[0]
                         h = cl_rect[3] - cl_rect[1]
@@ -99,7 +107,7 @@ class TFTAutoROI:
                             found_info = {
                                 "found": True,
                                 "hwnd": hwnd,
-                                "process": self._cached_process,
+                                "process": cached_process,
                                 "title": (win32gui.GetWindowText(hwnd) or "").strip(),
                                 "left": int(left),
                                 "top": int(top),
@@ -107,13 +115,17 @@ class TFTAutoROI:
                                 "height": int(h),
                             }
                 if found_info is None:
-                    self._cached_hwnd = 0
-                    self._cached_pid = 0
-                    self._cached_process = ""
+                    with self._lock:
+                        if self._cached_hwnd == cached_hwnd:
+                            self._cached_hwnd = 0
+                            self._cached_pid = 0
+                            self._cached_process = ""
             except Exception:
-                self._cached_hwnd = 0
-                self._cached_pid = 0
-                self._cached_process = ""
+                with self._lock:
+                    if self._cached_hwnd == cached_hwnd:
+                        self._cached_hwnd = 0
+                        self._cached_pid = 0
+                        self._cached_process = ""
 
         if found_info is None:
             my_pid = os.getpid()
@@ -171,10 +183,17 @@ class TFTAutoROI:
 
             if candidates:
                 candidates.sort(key=lambda c: (c[0], c[1]), reverse=True)
-                _, _, best_pid, found_info = candidates[0]
-                self._cached_hwnd = int(found_info["hwnd"])
-                self._cached_pid = int(best_pid)
-                self._cached_process = str(found_info["process"])
+                best_prio, _, best_pid, found_info = candidates[0]
+                # Never permanently cache priority==0 title-only windows (only cache actual TFT processes)
+                with self._lock:
+                    if best_prio > 0:
+                        self._cached_hwnd = int(found_info["hwnd"])
+                        self._cached_pid = int(best_pid)
+                        self._cached_process = str(found_info["process"])
+                    else:
+                        self._cached_hwnd = 0
+                        self._cached_pid = 0
+                        self._cached_process = ""
 
         if found_info is None:
             sw, sh = _get_primary_screen_size()
@@ -196,7 +215,8 @@ class TFTAutoROI:
             found_info["height"],
         )
         found_info.update(rois)
-        self.last_window = found_info
+        with self._lock:
+            self.last_window = found_info
         return found_info
 
     def is_tft_foreground(self) -> bool:
@@ -205,11 +225,25 @@ class TFTAutoROI:
             fg = win32gui.GetForegroundWindow()
             if not fg or _is_window_cloaked(fg):
                 return False
-            if self.last_window.get("found") and fg == self.last_window.get("hwnd"):
+            with self._lock:
+                cached_hwnd = self._cached_hwnd
+                last_win = self.last_window
+            if cached_hwnd and fg == cached_hwnd:
+                return True
+            if last_win.get("found") and fg == last_win.get("hwnd") and last_win.get("process") in TFT_PROCESS_NAMES:
                 return True
             _, pid = win32process.GetWindowThreadProcessId(fg)
             pname = (psutil.Process(pid).name() or "").lower()
-            return pname in TFT_PROCESS_NAMES
+            if pname in TFT_PROCESS_NAMES:
+                with self._lock:
+                    if fg != self._cached_hwnd:
+                        self._cached_hwnd = 0
+                        self._cached_pid = 0
+                        self._cached_process = ""
+                return True
+            if last_win.get("found") and fg == last_win.get("hwnd"):
+                return True
+            return False
         except Exception:
             return False
 
@@ -304,8 +338,9 @@ class TFTAutoROI:
         # Board + Bench + Combat unified scan boxes
         # Combat scan starts at y_ref=68 (~76px @1920x1200) to catch 100% of enemy backline red HP bars (y=90..117)!
         board_scan_rect = arena_rect(-620, 150, 1240, 525)
-        bench_scan_rect = arena_rect(-620, 675, 1240, 160)
+        bench_scan_rect = arena_rect(-620, 652, 1240, 183)
         combat_scan_rect = arena_rect(-620, 68, 1240, 622)
+        orb_scan_rect = arena_rect(-580, 95, 1160, 650)
 
         board_hexes = self.compute_board_hexes(left, top, width, height)
         bench_slots = self.compute_bench_slots(left, top, width, height)
@@ -337,6 +372,7 @@ class TFTAutoROI:
             "board_scan_rect": board_scan_rect,
             "bench_scan_rect": bench_scan_rect,
             "combat_scan_rect": combat_scan_rect,
+            "orb_scan_rect": orb_scan_rect,
             "board_hexes": board_hexes,
             "bench_slots": bench_slots,
             "item_slots": item_slots,
@@ -399,16 +435,15 @@ class TFTAutoROI:
         base_x = left + int(round(11.0 * s))
         base_y = top + int(round(254.0 * s))
         slot_sz = max(20, int(round(45.0 * s)))
-        step_y = int(round(54.0 * s))
         for i in range(10):
-            slots.append([base_x, base_y + i * step_y, slot_sz, slot_sz])
+            slots.append([base_x, base_y + int(round(i * 54.0 * s)), slot_sz, slot_sz])
         return slots
 
     def compute_augment_cards(self, left: int, top: int, width: int, height: int) -> List[Dict[str, Any]]:
         """Compute 3 UE 5.7 Augment choice cards (live-verified 1920x1200 / 1080p / 1440p geometry + gold reroll buttons)."""
         s = min(height / 1080.0, width / 1480.0)
         cx = left + width / 2.0
-        modal_cy = top + 535.0 * s
+        modal_cy = top + height * (535.0 / 1080.0)
         card_dx = [-430.0, 0.0, 430.0]
         cards: List[Dict[str, Any]] = []
         for idx, dx in enumerate(card_dx):
@@ -440,12 +475,12 @@ class TFTAutoROI:
             ]
             reroll_rect = [
                 int(round(card_cx - 56.0 * s)),
-                int(round(card_bottom + 53.0 * s)),
+                int(round(card_bottom + 52.0 * s)),
                 max(1, int(round(112.0 * s))),
-                max(1, int(round(58.0 * s))),
+                max(1, int(round(44.0 * s))),
             ]
             click_pt = (int(round(card_cx)), int(round(modal_cy)))
-            reroll_pt = (int(round(card_cx)), int(round(card_bottom + 82.0 * s)))
+            reroll_pt = (int(round(card_cx)), int(round(card_bottom + 74.0 * s)))
 
             cards.append({
                 "index": idx,
@@ -480,9 +515,10 @@ class TFTAutoROI:
 
     def clamp_point(self, x: int, y: int) -> Tuple[int, int]:
         """Clamp mouse coordinates strictly inside the TFT window rectangle."""
-        w = self.last_window
-        if not w or not w.get("found"):
-            return int(x), int(y)
-        l, t = int(w["left"]), int(w["top"])
-        r, b = l + int(w["width"]) - 2, t + int(w["height"]) - 2
+        with self._lock:
+            w = self.last_window
+            if not w or not w.get("found"):
+                return int(x), int(y)
+            l, t = int(w["left"]), int(w["top"])
+            r, b = l + int(w["width"]) - 2, t + int(w["height"]) - 2
         return max(l + 2, min(r, int(x))), max(t + 2, min(b, int(y)))

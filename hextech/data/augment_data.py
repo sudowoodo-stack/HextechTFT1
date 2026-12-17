@@ -47,7 +47,6 @@ _DELAYED_RISK_APIS = {
     "DA_ClearMind",
     "DA_ClutteredMind",
     "DA_LatentForge",
-    "DA_LivingForge",
     "DA_Pilfer",
     "DA_InvestedPlus",
     "DA_InvestedPlusPlus",
@@ -58,7 +57,6 @@ _DELAYED_RISK_APIS = {
 }
 
 _INSTANT_CASHOUT_APIS = {
-    "DA_GainGold",
     "DA_AdvancedLoan",
     "DA_AdvancedLoanPlus",
     "DA_HedgeFund",
@@ -621,7 +619,6 @@ def _detect_semantic_flags(
                 "sau khi thua",
             )
         )
-        or bool(re.search(r"sau\s+\d+\s+vong", desc_l))
     )
 
     m_gold_vi = re.search(r"nhan\s+(?:ngay\s+)?(\d+)\s+vang\b", desc_l)

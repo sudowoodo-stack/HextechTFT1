@@ -53,7 +53,7 @@ class ShadowAgentHUD(_ClickThroughLayer):
         foreground: bool = True,
     ) -> None:
         self._win = dict(win or {})
-        self._actions = list(actions[:5])
+        self._actions = list(actions[:4])
         self._phase = phase
         self._safe_mode = bool(safe_mode)
         if not force_show and (not self._win.get("found") or not foreground):
@@ -81,6 +81,8 @@ class ShadowAgentHUD(_ClickThroughLayer):
         rank: int,
         label: str,
         scale: float,
+        canvas_w: float = 0.0,
+        canvas_h: float = 0.0,
     ) -> None:
         sx, sy = src
         dx, dy = dst
@@ -141,7 +143,16 @@ class ShadowAgentHUD(_ClickThroughLayer):
 
         # Mid-arc Vietnamese action pill
         arc_mid = QPointF(0.25 * sx + 0.5 * ctrl.x() + 0.25 * dx, 0.25 * sy + 0.5 * ctrl.y() + 0.25 * dy)
-        ShadowAgentHUD._draw_label_pill(p, arc_mid.x(), arc_mid.y() - 16 * scale, f"#{rank} {label}", color, scale)
+        ShadowAgentHUD._draw_label_pill(
+            p,
+            arc_mid.x(),
+            arc_mid.y() - 16 * scale,
+            f"#{rank} {label}",
+            color,
+            scale,
+            canvas_w=canvas_w,
+            canvas_h=canvas_h,
+        )
 
     @staticmethod
     def _draw_point_target(
@@ -151,6 +162,8 @@ class ShadowAgentHUD(_ClickThroughLayer):
         rank: int,
         label: str,
         scale: float,
+        canvas_w: float = 0.0,
+        canvas_h: float = 0.0,
     ) -> None:
         dx, dy = dst
         outer_r = max(16.0, 22.0 * scale)
@@ -170,17 +183,40 @@ class ShadowAgentHUD(_ClickThroughLayer):
         p.setFont(QFont("Segoe UI", max(7, int(8.5 * scale)), QFont.Weight.Black))
         p.drawText(QRectF(dx - inner_r, dy - inner_r, inner_r * 2, inner_r * 2), Qt.AlignmentFlag.AlignCenter, f"#{rank}")
 
-        ShadowAgentHUD._draw_label_pill(p, dx, dy - outer_r - 18 * scale, f"#{rank} {label}", color, scale)
+        ShadowAgentHUD._draw_label_pill(
+            p,
+            dx,
+            dy - outer_r - 18 * scale,
+            f"#{rank} {label}",
+            color,
+            scale,
+            canvas_w=canvas_w,
+            canvas_h=canvas_h,
+        )
 
     @staticmethod
-    def _draw_label_pill(p: QPainter, cx: float, cy: float, text: str, border_col: QColor, scale: float) -> None:
+    def _draw_label_pill(
+        p: QPainter,
+        cx: float,
+        cy: float,
+        text: str,
+        border_col: QColor,
+        scale: float,
+        canvas_w: float = 0.0,
+        canvas_h: float = 0.0,
+    ) -> None:
         font = QFont("Segoe UI", max(8, int(8.8 * scale)), QFont.Weight.Bold)
         p.setFont(font)
         short = text[:34] + ("…" if len(text) > 34 else "")
         fm = p.fontMetrics()
         pw = fm.horizontalAdvance(short) + 16
         ph = max(20.0, 22.0 * scale)
-        rect = QRectF(cx - pw / 2.0, cy - ph / 2.0, pw, ph)
+        rx = cx - pw / 2.0
+        ry = cy - ph / 2.0
+        if canvas_w > 0 and canvas_h > 0:
+            rx = max(6.0, min(canvas_w - pw - 6.0, rx))
+            ry = max(6.0, min(canvas_h - ph - 6.0, ry))
+        rect = QRectF(rx, ry, pw, ph)
         p.setBrush(QColor(8, 16, 32, 234))
         p.setPen(QPen(border_col, 1.3))
         p.drawRoundedRect(rect, 8, 8)
@@ -249,13 +285,14 @@ class ShadowAgentHUD(_ClickThroughLayer):
                 )
 
         # 2) Draw spatial arrows / target rings for all shown planned actions (up to 4)
+        cw, ch = float(self.width()), float(self.height())
         for rank, act in enumerate(shown_rows, start=1):
             col = _action_accent(act.action_type)
             lbl = act.label or act.action_type.value
             if act.src_xy and act.dst_xy:
                 src_local = (float(act.src_xy[0] - wl) / dpr, float(act.src_xy[1] - wt) / dpr)
                 dst_local = (float(act.dst_xy[0] - wl) / dpr, float(act.dst_xy[1] - wt) / dpr)
-                self._draw_bezier_arrow(p, src_local, dst_local, col, rank, lbl, sc)
+                self._draw_bezier_arrow(p, src_local, dst_local, col, rank, lbl, sc, canvas_w=cw, canvas_h=ch)
             elif act.dst_xy:
                 dst_local = (float(act.dst_xy[0] - wl) / dpr, float(act.dst_xy[1] - wt) / dpr)
-                self._draw_point_target(p, dst_local, col, rank, lbl, sc)
+                self._draw_point_target(p, dst_local, col, rank, lbl, sc, canvas_w=cw, canvas_h=ch)

@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import ctypes
-from ctypes import wintypes
+import sys
 from typing import Dict
+
+if sys.platform == "win32":
+    from ctypes import wintypes
 
 from PySide6.QtCore import QByteArray, Qt
 from PySide6.QtGui import QIcon, QPainter, QPixmap
@@ -280,32 +283,120 @@ def make_svg_icon(name: str, color: str = "#7DD3FC", size: int = 18) -> QIcon:
     return icon
 
 
-def apply_win32_click_through(hwnd: int, exclude_from_capture: bool = True) -> None:
-    """Apply WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE and WDA_EXCLUDEFROMCAPTURE."""
-    try:
-        user32 = ctypes.windll.user32
-        GWL_EXSTYLE = -20
-        WS_EX_LAYERED = 0x00080000
-        WS_EX_TRANSPARENT = 0x00000020
-        WS_EX_NOACTIVATE = 0x08000000
-        WS_EX_TOOLWINDOW = 0x00000080
+_GWL_EXSTYLE = -20
+_WS_EX_LAYERED = 0x00080000
+_WS_EX_TRANSPARENT = 0x00000020
+_WS_EX_NOACTIVATE = 0x08000000
+_WS_EX_TOOLWINDOW = 0x00000080
+_WDA_EXCLUDEFROMCAPTURE = 0x00000011
+_SWP_STYLE_FLAGS = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020  # NOSIZE|NOMOVE|NOZORDER|NOACTIVATE|FRAMECHANGED
 
-        style = user32.GetWindowLongW(wintypes.HWND(hwnd), GWL_EXSTYLE)
-        user32.SetWindowLongW(
-            wintypes.HWND(hwnd),
-            GWL_EXSTYLE,
-            style | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-        )
+_USER32_CONFIGURED = False
+
+
+def _get_configured_user32():
+    """Return ctypes.windll.user32 with Win64-safe argtypes/restype configured once."""
+    global _USER32_CONFIGURED
+    user32 = ctypes.windll.user32
+    if not _USER32_CONFIGURED:
+        try:
+            user32.IsWindow.argtypes = [wintypes.HWND]
+            user32.IsWindow.restype = wintypes.BOOL
+        except Exception:
+            pass
+        try:
+            user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+            user32.GetWindowLongW.restype = wintypes.LONG
+        except Exception:
+            pass
+        try:
+            user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.LONG]
+            user32.SetWindowLongW.restype = wintypes.LONG
+        except Exception:
+            pass
+        try:
+            user32.SetWindowPos.argtypes = [
+                wintypes.HWND,
+                wintypes.HWND,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                wintypes.UINT,
+            ]
+            user32.SetWindowPos.restype = wintypes.BOOL
+        except Exception:
+            pass
+        try:
+            user32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+            user32.SetWindowDisplayAffinity.restype = wintypes.BOOL
+        except Exception:
+            pass
+        try:
+            user32.SetWindowCompositionAttribute.argtypes = [wintypes.HWND, ctypes.c_void_p]
+            user32.SetWindowCompositionAttribute.restype = wintypes.BOOL
+        except Exception:
+            pass
+        _USER32_CONFIGURED = True
+    return user32
+
+
+def apply_win32_click_through(hwnd: int, exclude_from_capture: bool = True) -> None:
+    """Apply WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE, flush via SetWindowPos, and WDA_EXCLUDEFROMCAPTURE."""
+    if sys.platform != "win32" or not hwnd:
+        return
+    try:
+        user32 = _get_configured_user32()
+        hwnd_w = wintypes.HWND(hwnd)
+        if not user32.IsWindow(hwnd_w):
+            return
+        style = int(user32.GetWindowLongW(hwnd_w, _GWL_EXSTYLE))
+        new_style = style | _WS_EX_LAYERED | _WS_EX_TRANSPARENT | _WS_EX_NOACTIVATE | _WS_EX_TOOLWINDOW
+        user32.SetWindowLongW(hwnd_w, _GWL_EXSTYLE, wintypes.LONG(new_style & 0xFFFFFFFF))
+        user32.SetWindowPos(hwnd_w, wintypes.HWND(0), 0, 0, 0, 0, _SWP_STYLE_FLAGS)
         if exclude_from_capture:
-            WDA_EXCLUDEFROMCAPTURE = 0x00000011
-            user32.SetWindowDisplayAffinity(wintypes.HWND(hwnd), WDA_EXCLUDEFROMCAPTURE)
+            user32.SetWindowDisplayAffinity(hwnd_w, _WDA_EXCLUDEFROMCAPTURE)
     except Exception:
         pass
 
 
-def apply_win32_acrylic_blur(hwnd: int, accent_color: int = 0xC8140C07, exclude_from_capture: bool = True) -> None:
-    """Enable Windows Acrylic / Blur Behind effect and exclude overlay from MSS screen capture."""
+def set_win32_click_through(hwnd: int, enabled: bool, keep_no_activate: bool = True) -> None:
+    """Dynamically add/remove WS_EX_TRANSPARENT (+ WS_EX_NOACTIVATE) and flush via SetWindowPos(SWP_FRAMECHANGED)."""
+    if sys.platform != "win32" or not hwnd:
+        return
     try:
+        user32 = _get_configured_user32()
+        hwnd_w = wintypes.HWND(hwnd)
+        if not user32.IsWindow(hwnd_w):
+            return
+        style = int(user32.GetWindowLongW(hwnd_w, _GWL_EXSTYLE))
+        if enabled:
+            new_style = style | _WS_EX_LAYERED | _WS_EX_TRANSPARENT | _WS_EX_NOACTIVATE
+        elif keep_no_activate:
+            new_style = (style & ~_WS_EX_TRANSPARENT) | _WS_EX_NOACTIVATE
+        else:
+            new_style = style & ~(_WS_EX_TRANSPARENT | _WS_EX_NOACTIVATE)
+        user32.SetWindowLongW(hwnd_w, _GWL_EXSTYLE, wintypes.LONG(new_style & 0xFFFFFFFF))
+        user32.SetWindowPos(hwnd_w, wintypes.HWND(0), 0, 0, 0, 0, _SWP_STYLE_FLAGS)
+    except Exception:
+        pass
+
+
+def apply_win32_acrylic_blur(
+    hwnd: int,
+    accent_color: int = 0xC8140C07,
+    exclude_from_capture: bool = True,
+    no_activate: bool = False,
+) -> None:
+    """Enable Windows Acrylic / Blur Behind effect, optional WS_EX_NOACTIVATE, and exclude overlay from MSS capture."""
+    if sys.platform != "win32" or not hwnd:
+        return
+    try:
+        user32 = _get_configured_user32()
+        hwnd_w = wintypes.HWND(hwnd)
+        if not user32.IsWindow(hwnd_w):
+            return
+
         class ACCENT_POLICY(ctypes.Structure):
             _fields_ = [
                 ("AccentState", ctypes.c_int),
@@ -323,9 +414,13 @@ def apply_win32_acrylic_blur(hwnd: int, accent_color: int = 0xC8140C07, exclude_
 
         policy = ACCENT_POLICY(4, 2, accent_color, 0)  # ACCENT_ENABLE_ACRYLICBLURBEHIND
         data = WINDOWCOMPOSITIONATTRIBDATA(19, ctypes.pointer(policy), ctypes.sizeof(policy))
-        ctypes.windll.user32.SetWindowCompositionAttribute(wintypes.HWND(hwnd), ctypes.byref(data))
+        user32.SetWindowCompositionAttribute(hwnd_w, ctypes.byref(data))
+        if no_activate:
+            style = int(user32.GetWindowLongW(hwnd_w, _GWL_EXSTYLE))
+            new_style = style | _WS_EX_NOACTIVATE
+            user32.SetWindowLongW(hwnd_w, _GWL_EXSTYLE, wintypes.LONG(new_style & 0xFFFFFFFF))
+            user32.SetWindowPos(hwnd_w, wintypes.HWND(0), 0, 0, 0, 0, _SWP_STYLE_FLAGS)
         if exclude_from_capture:
-            WDA_EXCLUDEFROMCAPTURE = 0x00000011
-            ctypes.windll.user32.SetWindowDisplayAffinity(wintypes.HWND(hwnd), WDA_EXCLUDEFROMCAPTURE)
+            user32.SetWindowDisplayAffinity(hwnd_w, _WDA_EXCLUDEFROMCAPTURE)
     except Exception:
         pass

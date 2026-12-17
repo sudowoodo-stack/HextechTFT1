@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import json
 import os
-import re
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -213,7 +212,7 @@ class SetOfMarksGrounder:
                 action.dst_xy = pt("board:3,6")
         elif at == ActionType.INSPECT_UNIT:
             # Ground to torso for Shadow HUD ring; ClosedLoopExecutor passes foot point (torso=False) to inspect_unit_at()
-            action.dst_xy = self.resolve_unit_point(win, str(p.get("zone", "board")), p.get("loc", (0, 0)), torso=True)
+            action.dst_xy = self.resolve_unit_point(win, str(p.get("zone", "board")), p.get("loc"), torso=True)
         elif at == ActionType.CLOSE_INSPECT:
             action.dst_xy = pt("inspect_close")
         elif at in (
@@ -223,14 +222,17 @@ class SetOfMarksGrounder:
             ActionType.USE_DUPLICATOR,
         ):
             action.src_xy = pt(f"item:{int(p.get('slot_idx', 0))}")
-            action.dst_xy = self.resolve_unit_point(win, str(p.get("zone", "board")), p.get("loc", (0, 0)), torso=True)
+            action.dst_xy = self.resolve_unit_point(win, str(p.get("zone", "board")), p.get("loc"), torso=True)
         elif at == ActionType.CRAFT_BIS_PAIR:
             hi = max(int(p.get("slot_a", 0)), int(p.get("slot_b", 1)))
             action.src_xy = pt(f"item:{hi}")
-            action.dst_xy = self.resolve_unit_point(win, str(p.get("zone", "board")), p.get("loc", (0, 0)), torso=True)
+            action.dst_xy = self.resolve_unit_point(win, str(p.get("zone", "board")), p.get("loc"), torso=True)
         elif at == ActionType.OPEN_ANVIL:
             action.src_xy = pt(f"item:{int(p.get('slot_idx', 0))}")
-            action.dst_xy = pt("arena_center")
+            if p.get("loc") is not None:
+                action.dst_xy = self.resolve_unit_point(win, str(p.get("zone", "board")), p.get("loc"), torso=True)
+            else:
+                action.dst_xy = pt("arena_center")
         elif at == ActionType.PICK_ARMORY:
             if p.get("xy"):
                 action.dst_xy = (int(p["xy"][0]), int(p["xy"][1]))
@@ -254,6 +256,8 @@ class SetOfMarksGrounder:
             else:
                 action.dst_xy = pt("arena_center")
         elif at == ActionType.PICKUP_ORB:
+            if p.get("tactician_xy"):
+                action.src_xy = (int(p["tactician_xy"][0]), int(p["tactician_xy"][1]))
             if p.get("xy"):
                 action.dst_xy = (int(p["xy"][0]), int(p["xy"][1]))
         elif at in (ActionType.SCOUT_NEXT_BOARD, ActionType.RETURN_HOME_BOARD):
@@ -263,6 +267,14 @@ class SetOfMarksGrounder:
                 action.dst_xy = (int(p["xy"][0]), int(p["xy"][1]))
             elif p.get("tag"):
                 action.dst_xy = pt(str(p["tag"]))
+            elif p.get("som_id") is not None:
+                try:
+                    target_sid = int(p["som_id"])
+                except (TypeError, ValueError):
+                    target_sid = -1
+                el_match = next((el for el in by_tag.values() if el.som_id == target_sid), None)
+                if el_match is not None:
+                    action.dst_xy = el_match.center
         return action
 
     def ground_action(self, win: Dict[str, Any], action: AgentAction) -> AgentAction:
@@ -321,7 +333,7 @@ class SetOfMarksGrounder:
         valid_ids = {e.som_id: e for e in elements}
         prompt = (
             f"TFT Set-of-Marks UI selection. Goal: {instruction}\n"
-            f"Valid numbered boxes: {', '.join(f'{e.som_id}:{e.label}' for e in elements[:35])}.\n"
+            f"Valid numbered boxes: {', '.join(f'{e.som_id}:{e.label}' for e in elements[:72])}.\n"
             'Respond ONLY with strict JSON: {"som_id": <int>, "reason": "<short Vietnamese reason>"}'
         )
 
@@ -376,11 +388,18 @@ class SetOfMarksGrounder:
 
 
 def _extract_json_dict(text: str) -> Optional[Dict[str, Any]]:
-    try:
-        m = re.search(r"\{.*\}", text, re.S)
-        if not m:
-            return None
-        obj = json.loads(m.group(0))
-        return obj if isinstance(obj, dict) else None
-    except Exception:
+    if not text:
         return None
+    decoder = json.JSONDecoder()
+    pos = 0
+    while True:
+        idx = text.find("{", pos)
+        if idx < 0:
+            return None
+        try:
+            obj, _end = decoder.raw_decode(text, idx)
+            if isinstance(obj, dict):
+                return obj
+        except (ValueError, json.JSONDecodeError):
+            pass
+        pos = idx + 1

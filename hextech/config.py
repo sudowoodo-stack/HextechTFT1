@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import copy
 import json
+import math
+import os
 import threading
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Tuple
 
-_CONFIG_SAVE_LOCK = threading.Lock()
+_CONFIG_SAVE_LOCK = threading.RLock()
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
@@ -53,7 +56,8 @@ class BotConfig:
     hotkey_xa: str = "f3"
     hotkey_roll: str = "f4"
     hotkey_scout: str = "f5"
-    hotkey_ai: str = "f5"
+    hotkey_ai: str = "f5"  # Legacy compatibility; unbound in BotRunner
+    hotkey_panic: str = "pause"  # Global emergency stop hotkey (aborts active drags & automation)
     hotkey_cat: str = "f6"
     hotkey_dinh_vi: str = "f7"
     hotkey_dinh_vi_vang: str = "f8"
@@ -81,6 +85,7 @@ class BotConfig:
     agent_shadow_hud: bool = True   # Renders Computer-Use planned arrows click-through (0 Win32 clicks in Safe Mode)
     agent_autoplay_enabled: bool = False  # Full 22+ op Computer-Use Closed-Loop executor (only unlockable outside Safe Mode)
     eco_threshold: int = 50
+    play_style_override: str = "auto"  # "auto" | "lvl 5" | "lvl 6" | "lvl 7" | "Fast 8" | "Fast 9"
     roll_delay_ms: int = 900
     auto_accept: bool = False
     auto_match_toggle: bool = False
@@ -103,47 +108,133 @@ class BotConfig:
     def save(self, path: Path = CONFIG_FILE) -> None:
         with _CONFIG_SAVE_LOCK:
             ensure_dirs()
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(asdict(self), ensure_ascii=False, indent=2), encoding="utf-8")
-            tmp.replace(path)
+            _atomic_write_json(path, asdict(self))
 
     @classmethod
     def load(cls, path: Path = CONFIG_FILE) -> "BotConfig":
-        ensure_dirs()
-        if not path.exists():
-            cfg = cls()
-            cfg.save(path)
-            return cfg
+        with _CONFIG_SAVE_LOCK:
+            ensure_dirs()
+            if not path.exists():
+                cfg = cls()
+                cfg.save(path)
+                return cfg
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    return cls()
+                defaults = asdict(cls())
+                filtered: Dict[str, Any] = {}
+                for k, default_val in defaults.items():
+                    if k in raw:
+                        filtered[k] = _coerce_config_value(raw[k], default_val)
+                return cls(**filtered)
+            except Exception:
+                return cls()
+
+
+def _atomic_write_json(path: Path, payload: Any) -> None:
+    """Write JSON to a PID/thread-unique temp file then atomically replace target path."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(f"{path}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(str(tmp), str(path))
+    except Exception:
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-            valid_fields = {f.name for f in cls.__dataclass_fields__.values()}
-            filtered = {k: v for k, v in raw.items() if k in valid_fields}
-            return cls(**filtered)
+            if tmp.exists():
+                tmp.unlink()
         except Exception:
-            return cls()
+            pass
+        raise
+
+
+def _coerce_config_value(raw_val: Any, default_val: Any) -> Any:
+    """Safely validate/coerce a loaded JSON field to match default_val's type, falling back to default_val."""
+    if raw_val is None:
+        return copy.deepcopy(default_val)
+    if isinstance(default_val, bool):
+        if isinstance(raw_val, bool):
+            return raw_val
+        if isinstance(raw_val, (int, float)) and math.isfinite(float(raw_val)):
+            return bool(raw_val)
+        if isinstance(raw_val, str):
+            s = raw_val.strip().lower()
+            if s in ("true", "1", "yes", "on"):
+                return True
+            if s in ("false", "0", "no", "off"):
+                return False
+        return default_val
+    if isinstance(default_val, int):
+        if isinstance(raw_val, bool):
+            return default_val
+        try:
+            if isinstance(raw_val, float):
+                if not math.isfinite(raw_val):
+                    return default_val
+                return int(round(raw_val))
+            return int(raw_val)
+        except (TypeError, ValueError, OverflowError):
+            return default_val
+    if isinstance(default_val, float):
+        if isinstance(raw_val, bool):
+            return default_val
+        try:
+            f = float(raw_val)
+            return f if math.isfinite(f) else default_val
+        except (TypeError, ValueError, OverflowError):
+            return default_val
+    if isinstance(default_val, str):
+        return raw_val if isinstance(raw_val, str) else default_val
+    if isinstance(default_val, list):
+        if not isinstance(raw_val, (list, tuple)):
+            return copy.deepcopy(default_val)
+        if default_val and all(isinstance(x, int) and not isinstance(x, bool) for x in default_val):
+            if len(raw_val) != len(default_val):
+                return copy.deepcopy(default_val)
+            coerced_ints: List[int] = []
+            for item in raw_val:
+                if isinstance(item, bool):
+                    return copy.deepcopy(default_val)
+                try:
+                    coerced_ints.append(int(item))
+                except (TypeError, ValueError, OverflowError):
+                    return copy.deepcopy(default_val)
+            return coerced_ints
+        return list(raw_val)
+    return copy.deepcopy(default_val)
 
 
 def load_board_positions(path: Path = BOARD_POS_FILE) -> Dict[str, Tuple[int, int]]:
-    ensure_dirs()
-    if not path.exists():
-        return {}
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        out: Dict[str, Tuple[int, int]] = {}
-        for k, v in raw.items():
-            if isinstance(v, (list, tuple)) and len(v) == 2:
-                out[str(k)] = (int(v[0]), int(v[1]))
-        return out
-    except Exception:
-        return {}
+    with _CONFIG_SAVE_LOCK:
+        ensure_dirs()
+        if not path.exists():
+            return {}
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return {}
+            out: Dict[str, Tuple[int, int]] = {}
+            for k, v in raw.items():
+                if (
+                    isinstance(v, (list, tuple))
+                    and len(v) == 2
+                    and not isinstance(v[0], bool)
+                    and not isinstance(v[1], bool)
+                ):
+                    try:
+                        out[str(k)] = (int(v[0]), int(v[1]))
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+            return out
+        except Exception:
+            return {}
 
 
 def save_board_positions(pos: Dict[str, Tuple[int, int]], path: Path = BOARD_POS_FILE) -> None:
-    ensure_dirs()
-    serializable = {k: [int(v[0]), int(v[1])] for k, v in pos.items()}
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(serializable, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    with _CONFIG_SAVE_LOCK:
+        ensure_dirs()
+        serializable = {str(k): [int(v[0]), int(v[1])] for k, v in pos.items()}
+        _atomic_write_json(path, serializable)
 
 
 STRINGS: Dict[str, Dict[str, str]] = {

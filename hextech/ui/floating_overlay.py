@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import ctypes
+import sys
+import time
 from typing import Callable, Dict, List, Optional, Tuple
 
 from PySide6.QtCore import QPoint, QRect, QRectF, Qt, QTimer, Signal
@@ -20,7 +23,17 @@ from PySide6.QtWidgets import (
 from ..config import BotConfig
 from ..data.metatft_sync import MetaComp, MetaTFTDatabase
 from ..engine.bot_runner import BotRunner
-from ..theme import COST_COLORS, apply_win32_acrylic_blur, make_svg_icon
+from ..theme import COST_COLORS, apply_win32_acrylic_blur, make_svg_icon, set_win32_click_through
+
+
+def _is_alt_held() -> bool:
+    """Return True while the user is physically holding the Alt key (VK_MENU = 0x12)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        return bool(ctypes.windll.user32.GetAsyncKeyState(0x12) & 0x8000)
+    except Exception:
+        return False
 
 
 class FloatingLiquidOverlay(QWidget):
@@ -65,12 +78,14 @@ class FloatingLiquidOverlay(QWidget):
         self._drag_offset = QPoint()
         self._current_y: float = 0.0
         self._target_y: float = 0.0
+        self._click_through_active: bool = False
 
         self.setWindowTitle("HextechTFT")
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
@@ -100,10 +115,14 @@ class FloatingLiquidOverlay(QWidget):
         self.move(x, int(self._current_y))
 
         self._build_ui()
+        init_ps = str(
+            getattr(self.runner, "play_style_override", getattr(self.cfg, "play_style_override", "auto")) or "auto"
+        )
+        self.set_play_style_visual(init_ps)
 
-        # 40Hz hover detector + 60fps Y-slide animator (started lazily in showEvent for 0% CPU when hidden)
+        # 40Hz hover detector (4Hz when pinned) + on-demand 60fps Y-slide animator (0% CPU when idle/hidden)
         self._hover_timer = QTimer(self)
-        self._hover_timer.setInterval(25)
+        self._hover_timer.setInterval(250 if self.pinned else 25)
         self._hover_timer.timeout.connect(self._poll_cursor_hover)
 
         self._anim_timer = QTimer(self)
@@ -114,11 +133,20 @@ class FloatingLiquidOverlay(QWidget):
 
     def showEvent(self, ev) -> None:
         super().showEvent(ev)
-        apply_win32_acrylic_blur(int(self.winId()))
+        hwnd = int(self.winId())
+        apply_win32_acrylic_blur(hwnd, no_activate=True)
+        want_ct = self._should_click_through()
+        set_win32_click_through(hwnd, want_ct)
+        self._click_through_active = want_ct
+        live_auto = self._is_live_autoplay_active()
+        self._hover_timer.setInterval(250 if (self.pinned and not live_auto) else 25)
         if not self._hover_timer.isActive():
             self._hover_timer.start()
-        if not self._anim_timer.isActive():
-            self._anim_timer.start()
+        if abs(self._target_y - self._current_y) >= 0.8:
+            if not self._anim_timer.isActive():
+                self._anim_timer.start()
+        elif self._anim_timer.isActive():
+            self._anim_timer.stop()
         self.refresh_target_strip()
 
     def hideEvent(self, ev) -> None:
@@ -147,10 +175,14 @@ class FloatingLiquidOverlay(QWidget):
             if not self.isVisible():
                 self.show()
             if self.isVisible():
+                self._hover_timer.setInterval(250 if self.pinned else 25)
                 if not self._hover_timer.isActive():
                     self._hover_timer.start()
-                if not self._anim_timer.isActive():
-                    self._anim_timer.start()
+                if abs(self._target_y - self._current_y) >= 0.8:
+                    if not self._anim_timer.isActive():
+                        self._anim_timer.start()
+                elif self._anim_timer.isActive():
+                    self._anim_timer.stop()
         else:
             self._suppressed_by_dnd = False
             if self.isVisible():
@@ -214,9 +246,9 @@ class FloatingLiquidOverlay(QWidget):
         btn_art.clicked.connect(self.on_open_artifacts)
         r1.addWidget(btn_art)
 
-        btn_scout = self._pill_btn(f"🔭 SCOUT ({self.cfg.hotkey_scout.upper()})", "#A5F3FC")
-        btn_scout.clicked.connect(self.runner.trigger_scout_7)
-        r1.addWidget(btn_scout)
+        self.btn_scout = self._pill_btn(f"🔭 SCOUT ({self.cfg.hotkey_scout.upper()})", "#A5F3FC")
+        self.btn_scout.clicked.connect(self.runner.trigger_scout_7)
+        r1.addWidget(self.btn_scout)
 
         self.btn_orb = self._pill_btn("✨ NHẶT ĐỒ", "#C4B5FD")
         self.btn_orb.clicked.connect(self.runner.toggle_orb_pickup)
@@ -234,6 +266,13 @@ class FloatingLiquidOverlay(QWidget):
         self.btn_flex = self._pill_btn("🎯 FLEX", "#6EE7B7")
         self.btn_flex.clicked.connect(self.runner.toggle_flex)
         r1.addWidget(self.btn_flex)
+
+        self.btn_style = self._pill_btn("🎯 AUTO", "#7DD3FC")
+        self.btn_style.setToolTip(
+            "Chế độ lên cấp / Slow Roll (Bấm để chuyển nhanh: AUTO → LV5 → LV6 → LV7 → FAST8 → FAST9)"
+        )
+        self.btn_style.clicked.connect(self._cycle_play_style)
+        r1.addWidget(self.btn_style)
 
         r1.addStretch()
 
@@ -374,35 +413,83 @@ class FloatingLiquidOverlay(QWidget):
         scr = QGuiApplication.screenAt(self.geometry().center()) or QGuiApplication.primaryScreen()
         return scr.geometry()
 
+    def _is_live_autoplay_active(self) -> bool:
+        if bool(getattr(self.runner, "safe_mode", True)):
+            return False
+        return bool(
+            getattr(self.runner, "auto_running", False)
+            or getattr(self.runner, "xa_running", False)
+            or getattr(self.runner, "agent_autoplay_enabled", False)
+        )
+
+    def _is_bot_input_recent(self) -> bool:
+        ctrl = getattr(self.runner, "controller", None)
+        if ctrl is None:
+            return False
+        if bool(getattr(ctrl, "is_bot_dragging", False)):
+            return True
+        last_ts = float(getattr(ctrl, "last_bot_input_ts", 0.0) or 0.0)
+        return last_ts > 0.0 and (time.time() - last_ts) < 0.8
+
+    def _should_click_through(self) -> bool:
+        return self._is_live_autoplay_active() and not _is_alt_held()
+
+    def _set_click_through(self, enabled: bool) -> None:
+        want = bool(enabled)
+        if want == self._click_through_active:
+            return
+        self._click_through_active = want
+        if self.isVisible():
+            set_win32_click_through(int(self.winId()), want)
+
     def _poll_cursor_hover(self) -> None:
         if not self.isVisible() or self._dragging:
             return
+        live_auto = self._is_live_autoplay_active()
+        alt_held = _is_alt_held()
+        bot_recent = self._is_bot_input_recent()
+
+        # Dynamically toggle Win32 click-through so SendInput clicks/drags never hit the overlay or steal TFT focus
+        self._set_click_through(live_auto and not alt_held)
+
+        desired_iv = 250 if (self.pinned and not live_auto) else 25
+        if self._hover_timer.interval() != desired_iv:
+            self._hover_timer.setInterval(desired_iv)
         scr = self._current_screen_rect()
         if self.pinned:
             self.expanded = True
             self._target_y = float(scr.y())
-            return
-
-        pos = QCursor.pos()
-        in_x = self.x() - 20 <= pos.x() <= self.x() + self.width() + 20
-        if not self.expanded:
-            if in_x and pos.y() <= scr.y() + 18:
-                self.expanded = True
         else:
-            # Stay expanded while cursor is inside overlay bounds (+24px cushion)
-            if not (in_x and pos.y() <= scr.y() + self.height() + 24):
+            if (live_auto or bot_recent) and not alt_held:
+                # Never expand/slide down on top-edge hover caused by bot cursor during live Autoplay
                 self.expanded = False
+            else:
+                pos = QCursor.pos()
+                in_x = self.x() - 20 <= pos.x() <= self.x() + self.width() + 20
+                if not self.expanded:
+                    if in_x and pos.y() <= scr.y() + 18:
+                        self.expanded = True
+                else:
+                    # Stay expanded while cursor is inside overlay bounds (+24px cushion)
+                    if not (in_x and pos.y() <= scr.y() + self.height() + 24):
+                        self.expanded = False
 
-        self._target_y = float(scr.y()) if self.expanded else float(scr.y() - self.height() + 14)
+            self._target_y = float(scr.y()) if self.expanded else float(scr.y() - self.height() + 14)
+
+        if abs(self._target_y - self._current_y) >= 0.8 and not self._anim_timer.isActive():
+            self._anim_timer.start()
 
     def _step_slide_animation(self) -> None:
         if not self.isVisible() or self._dragging:
             return
         diff = self._target_y - self._current_y
         if abs(diff) < 0.8:
-            if self.y() != int(round(self._target_y)):
-                self._current_y = self._target_y
-                self.move(self.x(), int(round(self._current_y)))
+            self._current_y = self._target_y
+            target_int = int(round(self._current_y))
+            if self.y() != target_int:
+                self.move(self.x(), target_int)
+            if self._anim_timer.isActive():
+                self._anim_timer.stop()
             return
         self._current_y += diff * 0.24
         self.move(self.x(), int(round(self._current_y)))
@@ -416,6 +503,18 @@ class FloatingLiquidOverlay(QWidget):
             f" color: {'#FDE68A' if self.pinned else '#94A3B8'}; border: 1px solid rgba(255,255,255,0.20);"
             " border-radius: 10px; font-weight: 700; font-size: 10px; }}"
         )
+        scr = self._current_screen_rect()
+        if self.pinned:
+            self.expanded = True
+            self._target_y = float(scr.y())
+        else:
+            pos = QCursor.pos()
+            in_x = self.x() - 20 <= pos.x() <= self.x() + self.width() + 20
+            self.expanded = bool(in_x and pos.y() <= scr.y() + self.height() + 24)
+            self._target_y = float(scr.y()) if self.expanded else float(scr.y() - self.height() + 14)
+        self._hover_timer.setInterval(250 if self.pinned else 25)
+        if abs(self._target_y - self._current_y) >= 0.8 and not self._anim_timer.isActive():
+            self._anim_timer.start()
 
     # Horizontal drag support
     def mousePressEvent(self, ev) -> None:
@@ -453,12 +552,32 @@ class FloatingLiquidOverlay(QWidget):
         self.active_comp = comp
         if comp:
             self.meta_lbl.setText(f"META • {comp.title} • {comp.play_style} • {comp.avg_place}")
+            comp_ck = str(getattr(comp, "cluster_key", "") or "").strip()
+            match_idx = -1
             for i, t in enumerate(self.all_teams):
-                if t.title == comp.title:
-                    self.comp_cb.blockSignals(True)
-                    self.comp_cb.setCurrentIndex(i + 1)
-                    self.comp_cb.blockSignals(False)
+                if t is comp:
+                    match_idx = i
                     break
+            if match_idx < 0 and comp_ck:
+                first_ck_idx = -1
+                for i, t in enumerate(self.all_teams):
+                    if str(getattr(t, "cluster_key", "") or "").strip() == comp_ck:
+                        if first_ck_idx < 0:
+                            first_ck_idx = i
+                        if getattr(t, "source", "") == getattr(comp, "source", ""):
+                            match_idx = i
+                            break
+                if match_idx < 0:
+                    match_idx = first_ck_idx
+            if match_idx < 0:
+                for i, t in enumerate(self.all_teams):
+                    if t.title == comp.title:
+                        match_idx = i
+                        break
+            if match_idx >= 0:
+                self.comp_cb.blockSignals(True)
+                self.comp_cb.setCurrentIndex(match_idx + 1)
+                self.comp_cb.blockSignals(False)
             self._render_early_line()
         else:
             self.meta_lbl.setText("META • Đội hình tự chọn")
@@ -650,11 +769,90 @@ class FloatingLiquidOverlay(QWidget):
                 "QPushButton:hover { background: rgba(56,189,248,0.28); color: #FFFFFF; border-color: rgba(56,189,248,0.72); }"
             )
 
+    _PLAY_STYLE_ORDER: Tuple[str, ...] = ("auto", "lvl 5", "lvl 6", "lvl 7", "Fast 8", "Fast 9")
+
+    def _cycle_play_style(self) -> None:
+        cur = str(
+            getattr(self.runner, "play_style_override", getattr(self.cfg, "play_style_override", "auto")) or "auto"
+        )
+        try:
+            idx = self._PLAY_STYLE_ORDER.index(cur)
+        except ValueError:
+            idx = 0
+        next_mode = self._PLAY_STYLE_ORDER[(idx + 1) % len(self._PLAY_STYLE_ORDER)]
+        self.set_play_style_visual(next_mode)
+        if hasattr(self.runner, "set_play_style_override"):
+            self.runner.set_play_style_override(next_mode)
+        else:
+            setattr(self.cfg, "play_style_override", next_mode)
+            self.cfg.save()
+
+    def set_play_style_visual(self, mode: str) -> None:
+        if not hasattr(self, "btn_style"):
+            return
+        raw = str(mode or "auto").strip().lower()
+        norm_map = {
+            "auto": "auto",
+            "lvl 5": "lvl 5",
+            "lv 5": "lvl 5",
+            "lv5": "lvl 5",
+            "lvl 6": "lvl 6",
+            "lv 6": "lvl 6",
+            "lv6": "lvl 6",
+            "lvl 7": "lvl 7",
+            "lv 7": "lvl 7",
+            "lv7": "lvl 7",
+            "fast 8": "Fast 8",
+            "fast8": "Fast 8",
+            "fast 9": "Fast 9",
+            "fast9": "Fast 9",
+        }
+        norm = norm_map.get(raw, "auto")
+        if norm == "auto":
+            self.btn_style.setText("🎯 AUTO")
+            self.btn_style.setStyleSheet(
+                "QPushButton { background: rgba(255,255,255,0.08); color: #7DD3FC; border: 1px solid rgba(255,255,255,0.16);"
+                " border-top: 1px solid rgba(255,255,255,0.28); border-radius: 10px; font-weight: 700; font-size: 10px; padding: 1px 8px; }"
+                "QPushButton:hover { background: rgba(56,189,248,0.28); color: #FFFFFF; border-color: rgba(56,189,248,0.72); }"
+            )
+            return
+
+        style_specs: Dict[str, Tuple[str, str, str, str]] = {
+            "lvl 5": ("🎯 SLOW LV5", "rgba(16,185,129,0.28)", "#6EE7B7", "rgba(52,211,153,0.82)"),
+            "lvl 6": ("🎯 SLOW LV6", "rgba(245,158,11,0.32)", "#FDE047", "rgba(250,204,21,0.88)"),
+            "lvl 7": ("🎯 SLOW LV7", "rgba(14,165,233,0.30)", "#BAE6FD", "rgba(56,189,248,0.86)"),
+            "Fast 8": ("🎯 FAST 8", "rgba(168,85,247,0.30)", "#E9D5FF", "rgba(192,132,252,0.86)"),
+            "Fast 9": ("🎯 FAST 9", "rgba(249,115,22,0.32)", "#FED7AA", "rgba(251,146,60,0.88)"),
+        }
+        lbl, bg, fg, bd = style_specs[norm]
+        self.btn_style.setText(lbl)
+        self.btn_style.setStyleSheet(
+            f"QPushButton {{ background: {bg}; color: {fg}; border: 1.3px solid {bd};"
+            " border-radius: 10px; font-weight: 900; font-size: 10px; padding: 1px 8px; }"
+            "QPushButton:hover { background: rgba(56,189,248,0.38); color: #FFFFFF; border-color: #FFFFFF; }"
+        )
+
     def _on_agent_btn_clicked(self) -> None:
         if self.runner.safe_mode:
             self.runner.toggle_shadow_hud()
         else:
             self.runner.toggle_agent_autoplay()
+
+    def refresh_hotkey_labels(self) -> None:
+        """Refresh hotkey text on overlay action buttons from self.cfg while respecting runner.safe_mode."""
+        auto_on = bool(getattr(self.runner, "auto_running", False))
+        xa_on = bool(getattr(self.runner, "xa_running", False))
+        roll_on = bool(getattr(self.runner, "auto_roll", False))
+        safe = bool(getattr(self.runner, "safe_mode", getattr(self.cfg, "safe_copilot_mode", True)))
+
+        self.btn_auto.setText(f"{'BẬT' if auto_on else 'TẮT'} ({self.cfg.hotkey_auto.upper()})")
+        self.btn_xa.setText(f"{'DỪNG XẢ' if xa_on else 'XẢ'} ({self.cfg.hotkey_xa.upper()})")
+        self.btn_roll.setText(f"{'ROLL: BẬT' if roll_on else 'ROLL'} ({self.cfg.hotkey_roll.upper()})")
+        if safe:
+            self.btn_flip.setText("⇄ LẬT HUD")
+        else:
+            self.btn_flip.setText(f"⇄ ĐẢO ({self.cfg.hotkey_dao.upper()})")
+        self.btn_scout.setText(f"🔭 SCOUT ({self.cfg.hotkey_scout.upper()})")
 
     def set_safe_mode_visual(self, safe: bool) -> None:
         if safe:
@@ -685,6 +883,8 @@ class FloatingLiquidOverlay(QWidget):
             self.set_safe_mode_visual(bool(st["safe_mode"]))
         if "dnd_mode" in st:
             self.set_dnd_visual(bool(st["dnd_mode"]))
+        if "play_style_override" in st:
+            self.set_play_style_visual(str(st.get("play_style_override") or "auto"))
         self.btn_auto.setText(f"{'BẬT' if st.get('auto') else 'TẮT'} ({self.cfg.hotkey_auto.upper()})")
         self.btn_xa.setText(f"{'DỪNG XẢ' if st.get('xa') else 'XẢ'} ({self.cfg.hotkey_xa.upper()})")
         self.btn_roll.setText(f"{'ROLL: BẬT' if st.get('roll') else 'ROLL'} ({self.cfg.hotkey_roll.upper()})")
@@ -695,6 +895,7 @@ class FloatingLiquidOverlay(QWidget):
             self.btn_agent.setText("🤖 SHADOW: BẬT" if st.get("shadow_hud", True) else "🤖 SHADOW")
         else:
             self.btn_agent.setText("🤖 AGENT: BẬT" if st.get("agent_auto") else "🤖 AGENT")
+        self._set_click_through(self._should_click_through())
 
     def update_pool_summary(self, summary: dict) -> None:
         if not self.isVisible():

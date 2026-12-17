@@ -5,8 +5,10 @@ from __future__ import annotations
 import math
 import struct
 import threading
+import time
 import wave
 from pathlib import Path
+from typing import Dict
 
 from .config import SOUNDS_DIR, ensure_dirs
 
@@ -39,6 +41,7 @@ class SoundManager:
     def __init__(self, enabled: bool = True, dnd_muted: bool = False) -> None:
         self.enabled = enabled
         self.dnd_muted: bool = bool(dnd_muted)
+        self._last_play_ts: Dict[str, float] = {}
         ensure_dirs()
         self._paths = {
             "hover": SOUNDS_DIR / "hover.wav",
@@ -67,6 +70,12 @@ class SoundManager:
         p = self._paths.get(cue)
         if not p or not p.exists():
             return
+        now = time.monotonic()
+        if cue == "hover":
+            last_ts = self._last_play_ts.get(cue)
+            if last_ts is not None and (now - last_ts) < 0.045:
+                return
+        self._last_play_ts[cue] = now
 
         def _worker() -> None:
             try:
