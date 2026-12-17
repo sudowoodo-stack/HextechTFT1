@@ -130,9 +130,11 @@ class TFTAutoROI:
             return False
 
     def compute_rois(self, left: int, top: int, width: int, height: int) -> Dict[str, Any]:
-        """Compute all Bottom-Center HUD & Hor+ 3D Arena ROIs (1920x1080 ref)."""
+        """Compute all UE 5.7 TFT Standalone HUD & Hor+ 3D Arena ROIs (verified on 1920x1200 & 1440x900)."""
         board_scale = height / 1080.0
-        hud_scale = min(width / 1920.0, height / 1080.0)
+        # UE 5.7 TFT Standalone scales HUD vertically by height/1080 on 16:10, 16:9, and 21:9
+        # (only clamp horizontally on ultra-narrow <4:3 windows so shop bar never overflows)
+        hud_scale = min(height / 1080.0, width / 1480.0)
         cx = left + width / 2.0
         bottom = top + height
 
@@ -162,44 +164,46 @@ class TFTAutoROI:
                 max(1, int(round(h_ref * board_scale))),
             ]
 
-        # 5-card Shop Area (WB_Shop_Cards_Area_PC: 1920x1080 ref x=476..1484, y=924..1072)
-        shop_rect = bottom_hud_rect(-484, 924, 1008, 148)
+        # 5-card Shop Area (verified live on TFT Standalone UE 5.7 1920x1200: x=424..1544, y=1030..1194)
+        shop_rect = bottom_hud_rect(-482, 927, 1008, 148)
         slot_w = shop_rect[2] / 5.0
+        pad_x = max(2, int(round(6.0 * hud_scale)))
         shop_slots = [
             [
-                int(round(shop_rect[0] + i * slot_w)),
+                int(round(shop_rect[0] + i * slot_w)) + pad_x,
                 shop_rect[1],
-                max(1, int(round(slot_w))),
+                max(1, int(round(slot_w)) - 2 * pad_x),
                 shop_rect[3],
             ]
             for i in range(5)
         ]
 
-        # Gold badge (T_GoldTab above center shop: 1920x1080 ref) + wide coin-anchor band
-        gold_rect = bottom_hud_rect(-52, 878, 68, 34)
-        gold_wide_rect = bottom_hud_rect(-112, 872, 196, 44)
+        # Gold badge (coin + digits above center shop) + wide coin-anchor band
+        gold_rect = bottom_hud_rect(-24, 880, 68, 34)
+        gold_wide_rect = bottom_hud_rect(-68, 876, 120, 40)
 
-        # Level & XP panel (left of shop) & Streak
-        level_rect = bottom_hud_rect(-690, 882, 108, 32)
-        xp_rect = bottom_hud_rect(-582, 882, 88, 32)
-        streak_rect = bottom_hud_rect(42, 878, 62, 34)
+        # Level & XP panel (left of shop header) & Streak
+        level_rect = bottom_hud_rect(-684, 878, 104, 36)
+        xp_rect = bottom_hud_rect(-578, 878, 72, 36)
+        streak_rect = bottom_hud_rect(54, 877, 76, 38)
 
-        # Computer-Use HUD button centers (UE5 Bottom-Center scaled)
-        xp_btn_rect = bottom_hud_rect(-692, 924, 198, 66)
-        roll_btn_rect = bottom_hud_rect(-692, 1002, 198, 66)
-        shop_lock_rect = bottom_hud_rect(468, 880, 44, 34)
+        # Computer-Use HUD button centers (UE 5.7 live-verified)
+        xp_btn_rect = bottom_hud_rect(-684, 927, 193, 70)
+        roll_btn_rect = bottom_hud_rect(-684, 1003, 193, 70)
+        shop_lock_rect = bottom_hud_rect(463, 878, 63, 38)
         xp_btn_pt = (xp_btn_rect[0] + xp_btn_rect[2] // 2, xp_btn_rect[1] + xp_btn_rect[3] // 2)
         roll_btn_pt = (roll_btn_rect[0] + roll_btn_rect[2] // 2, roll_btn_rect[1] + roll_btn_rect[3] // 2)
         shop_lock_pt = (shop_lock_rect[0] + shop_lock_rect[2] // 2, shop_lock_rect[1] + shop_lock_rect[3] // 2)
         arena_center_pt = (int(round(cx)), int(round(top + 560.0 * board_scale)))
         inspect_close_pt = (int(round(left + 28.0 * hud_scale)), int(round(top + 28.0 * hud_scale)))
 
-        # Stage header top-center
-        stage_rect = top_hud_rect(-200, 8, 92, 36)
+        # Stage header top-center (live-verified: '2-2' spans dx_ref=-205..-133, y_ref=4..42)
+        stage_rect = top_hud_rect(-205, 4, 76, 38)
 
-        # Board + Bench + Combat unified scan boxes (3D Hor+ camera)
-        board_scan_rect = arena_rect(-540, 340, 1080, 480)
-        combat_scan_rect = arena_rect(-540, 355, 1080, 350)
+        # Board + Bench + Combat unified scan boxes (separate board y=150..665 from bench y=665..830!)
+        board_scan_rect = arena_rect(-620, 150, 1240, 515)
+        bench_scan_rect = arena_rect(-620, 665, 1240, 165)
+        combat_scan_rect = arena_rect(-620, 160, 1240, 460)
 
         board_hexes = self.compute_board_hexes(left, top, width, height)
         bench_slots = self.compute_bench_slots(left, top, width, height)
@@ -228,6 +232,7 @@ class TFTAutoROI:
             "inspect_close_pt": inspect_close_pt,
             "stage_rect": stage_rect,
             "board_scan_rect": board_scan_rect,
+            "bench_scan_rect": bench_scan_rect,
             "combat_scan_rect": combat_scan_rect,
             "board_hexes": board_hexes,
             "bench_slots": bench_slots,
@@ -259,9 +264,9 @@ class TFTAutoROI:
 
         s = height / 1080.0
         cx = left + width / 2.0
-        row_y_ref = [438.0, 514.0, 596.0, 684.0]
-        row_dx_step = [115.0, 122.0, 129.5, 137.5]
-        row_x_offset = [-28.0, 32.0, -32.0, 34.0]
+        row_y_ref = [438.0, 514.0, 594.0, 684.0]
+        row_dx_step = [114.0, 120.5, 130.0, 137.0]
+        row_x_offset = [-42.0, 22.0, -48.0, 26.0]
 
         hexes: Dict[Tuple[int, int], Tuple[int, int]] = {}
         for r in range(4):
@@ -274,28 +279,26 @@ class TFTAutoROI:
         return hexes
 
     def compute_bench_slots(self, left: int, top: int, width: int, height: int) -> List[Tuple[int, int]]:
-        """Compute 9 bench slot centers [(sx, sy), ...] (Hor+ 1080p ref)."""
+        """Compute 9 bench slot centers [(sx, sy), ...] (live-verified UE 5.7 Hor+ 1080p ref)."""
         s = height / 1080.0
         cx = left + width / 2.0
-        y = top + (782.0 + self.nudge_y) * s
-        step = 117.0 * s
+        y = top + (788.0 + self.nudge_y) * s
+        step = 116.0 * s
         return [
-            (int(round(cx + (i - 4.0) * step - 14.0 * s + self.nudge_x * s)), int(round(y)))
+            (int(round(cx + (i - 4.0) * step - 68.0 * s + self.nudge_x * s)), int(round(y)))
             for i in range(9)
         ]
 
     def compute_item_slots(self, left: int, top: int, width: int, height: int) -> List[List[int]]:
-        """Compute 10 item bench rectangles along left edge of TFT window."""
-        s = min(width / 1920.0, height / 1080.0)
+        """Compute 10 item bench rectangles in TFT Standalone UE 5.7's 1x10 vertical left column."""
+        s = min(height / 1080.0, width / 1480.0)
         slots: List[List[int]] = []
-        base_x = left + int(round(36.0 * s))
-        base_y = top + int(round(272.0 * s))
-        slot_sz = max(20, int(round(44.0 * s)))
-        gap = int(round(52.0 * s))
+        base_x = left + int(round(11.0 * s))
+        base_y = top + int(round(254.0 * s))
+        slot_sz = max(20, int(round(45.0 * s)))
+        step_y = int(round(54.0 * s))
         for i in range(10):
-            col = i % 2
-            row = i // 2
-            slots.append([base_x + col * gap, base_y + row * gap, slot_sz, slot_sz])
+            slots.append([base_x, base_y + i * step_y, slot_sz, slot_sz])
         return slots
 
     def compute_augment_cards(self, left: int, top: int, width: int, height: int) -> List[Dict[str, Any]]:

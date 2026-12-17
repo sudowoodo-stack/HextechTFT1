@@ -116,16 +116,19 @@ class PoolWinOverlay(_ClickThroughLayer):
             )
 
         # 2) Right opponent HP column pills: [AFK] [TRANH] [WIN XX%] [⚔ 33%]
+        # Aligned to live-verified TFT Standalone UE 5.7 right player cards (y0=284*sc, step=82.8*sc)
         players = self._data.get("players") or []
         if players:
             p.setFont(QFont("Segoe UI", max(7, int(8 * sc)), QFont.Weight.Bold))
-            base_y = 205 * sc
-            row_step = 74 * sc
-            x_edge = self.width() - 88 * sc
-            for idx, pl in enumerate(players[:8]):
+            base_y = 284 * sc
+            row_step = 82.8 * sc
+            x_edge = self.width() - 220 * sc
+            opp_row = 0
+            for pl in players[:8]:
                 if getattr(pl, "is_me", False) or not getattr(pl, "alive", False):
                     continue
-                ry = base_y + idx * row_step
+                ry = base_y + opp_row * row_step
+                opp_row += 1
                 xr = x_edge
                 if getattr(pl, "next_opp_prob", 0) > 0:
                     xr = self._draw_pill_right(

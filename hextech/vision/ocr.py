@@ -148,20 +148,22 @@ class TFTOcrEngine:
         return best_val
 
     def read_gold(self, bgr: np.ndarray) -> Optional[int]:
-        """Read player gold (0..999) via HSV white-digit filtering + template matching + ddddocr fallback."""
+        """Read player gold (0..999) via HSV white-digit filtering + ddddocr (Beaufort font) + multiscale fallback."""
         if bgr is None or bgr.size == 0:
             return None
         mask = self.filter_white_hud_text(bgr)
         if mask.shape[0] < 24:
             mask = cv2.resize(mask, None, fx=1.6, fy=1.6, interpolation=cv2.INTER_CUBIC)
+        # Prefer ddddocr first on real TFT Beaufort font (fixes '52' -> '5' template misses)
+        if self._ocr_inst is not None:
+            raw = self._classify_mask_ocr(mask)
+            trans = str.maketrans({"o": "0", "O": "0", "D": "0", "l": "1", "I": "1", "|": "1", "s": "5", "S": "5", "b": "8", "B": "8", "z": "2", "Z": "2"})
+            digits = re.sub(r"[^0-9]", "", raw.translate(trans))
+            if digits and len(digits) <= 3:
+                return int(digits)
         val = self._match_digits_multiscale(mask, min_score=0.60)
         if val is not None:
             return val
-        if self._ocr_inst is not None:
-            raw = self._classify_mask_ocr(mask)
-            digits = re.sub(r"[^0-9]", "", raw)
-            if digits and len(digits) <= 3:
-                return int(digits)
         return None
 
     def read_gold_with_coin_anchor(self, wide_bgr: np.ndarray) -> Optional[int]:
@@ -237,22 +239,40 @@ class TFTOcrEngine:
         return None
 
     def read_xp(self, bgr: np.ndarray) -> Tuple[Optional[int], Optional[int]]:
-        """Read XP progress ('2/6', '44/68', etc.) next to Level label."""
+        """Read XP progress ('2/6', '10/18', '44/68', etc.) next to Level label."""
         if bgr is None or bgr.size == 0 or self._ocr_inst is None:
             return None, None
-        mask = self.filter_white_hud_text(bgr)
+        mask = self.filter_white_hud_text(bgr, val_min=140, sat_max=95)
         raw = self._classify_mask_ocr(mask)
-        m = re.search(r"(\d{1,2})\s*/\s*(\d{1,3})", raw)
+        trans = str.maketrans({"o": "0", "O": "0", "l": "1", "I": "1", "|": "1", "s": "5", "S": "5", "b": "8", "B": "8", "z": "2", "Z": "2"})
+        norm = raw.translate(trans)
+        m = re.search(r"(\d{1,2})\s*/\s*(\d{1,3})", norm)
         if m:
             return int(m.group(1)), int(m.group(2))
-        digits = re.sub(r"[^0-9]", "", raw)
-        for valid_max in (2, 6, 10, 20, 36, 48, 68, 76, 84, 100):
+        digits = re.sub(r"[^0-9]", "", norm)
+        for valid_max in (2, 4, 6, 10, 18, 20, 32, 34, 36, 48, 60, 68, 76, 80, 84, 100):
             ms = str(valid_max)
             if digits.endswith(ms) and len(digits) > len(ms):
                 cur = int(digits[: -len(ms)])
                 if 0 <= cur <= valid_max:
                     return cur, valid_max
         return None, None
+
+    def read_stage(self, bgr: np.ndarray) -> Optional[str]:
+        """Read current stage ('1-2', '2-2', '4-2', etc.) from top-center warm-cream stage text."""
+        if bgr is None or bgr.size == 0 or self._ocr_inst is None:
+            return None
+        mask = self.filter_white_hud_text(bgr, val_min=145, sat_max=100)
+        if mask.shape[0] < 28:
+            mask = cv2.resize(mask, None, fx=1.6, fy=1.6, interpolation=cv2.INTER_CUBIC)
+        raw = self._classify_mask_ocr(mask)
+        m = re.search(r"([1-8])\s*[-–_:.]\s*([1-7])", raw)
+        if m:
+            return f"{m.group(1)}-{m.group(2)}"
+        digits = re.sub(r"[^1-8]", "", raw)
+        if len(digits) == 2 and int(digits[1]) <= 7:
+            return f"{digits[0]}-{digits[1]}"
+        return None
 
     def read_text_line_word_split(self, bgr: np.ndarray) -> str:
         """Split a white text line into horizontal words before running ddddocr (ideal for Vietnamese augments)."""
@@ -304,11 +324,11 @@ class TFTOcrEngine:
         if self._ocr_inst is None or slot_bgr is None or slot_bgr.size == 0 or not champ_name_index:
             return None
         sh, sw = slot_bgr.shape[:2]
-        # Bottom-left 74% width x bottom 24% height contains crisp white champion name (excludes bottom-right coin/cost)
-        strip = slot_bgr[int(sh * 0.76) : int(sh * 0.98), int(sw * 0.04) : int(sw * 0.78)]
+        # Tight bottom-left strip (y=80%..96%) avoids bright top divider line that previously blurred 'Annie'->'amie'
+        strip = slot_bgr[int(sh * 0.80) : int(sh * 0.96), int(sw * 0.03) : int(sw * 0.76)]
         if strip.size == 0:
             return None
-        mask = self.filter_white_hud_text(strip, val_min=155, sat_max=85)
+        mask = self.filter_white_hud_text(strip, val_min=160, sat_max=85)
         if float(mask.mean()) < 2.5:
             return None
         if mask.shape[0] < 26:

@@ -81,11 +81,17 @@ def test_auto_roi_and_ocr() -> None:
     assert len(g1080["augment_cards"]) == 3
     assert abs(g1080["hud_scale"] - 1.0) < 1e-4
 
-    # Verify 16:10 (1440x900) UE5 ScaleToFit hud_scale = 0.75 & shop fits cleanly inside client rect
+    # Verify 16:10 (1440x900) & 1920x1200 UE 5.7 Vertical-Curve hud_scale & shop fit inside client rect
     g900 = roi.compute_rois(240, 150, 1440, 900)
-    assert abs(g900["hud_scale"] - 0.75) < 1e-4
+    assert abs(g900["hud_scale"] - (900.0 / 1080.0)) < 1e-4
     assert g900["shop_rect"][0] >= 240 and g900["shop_rect"][0] + g900["shop_rect"][2] <= 240 + 1440
     assert g900["shop_rect"][1] + g900["shop_rect"][3] <= 150 + 900
+    g1200 = roi.compute_rois(0, 0, 1920, 1200)
+    assert abs(g1200["hud_scale"] - (1200.0 / 1080.0)) < 1e-4
+    assert len(g1200["item_slots"]) == 10
+    # Verify 1x10 vertical left item column (all slots share same x, increasing y)
+    assert len({s[0] for s in g1200["item_slots"]}) == 1
+    assert all(g1200["item_slots"][i + 1][1] > g1200["item_slots"][i][1] for i in range(9))
 
     # Verify synthetic gold OCR + coin-anchor + ddddocr availability
     ocr = TFTOcrEngine()
@@ -273,8 +279,48 @@ def test_live_metatft_and_planners() -> MetaTFTDatabase:
     arts = ArtifactAdvisor(db).recommend(sample_comp.champs)
     assert len(arts) >= 3
 
-    # Live pool & scout simulation
+    # Live pool & scout simulation + real TFT Standalone UE 5.7 statsBlock.players schema check
     pool = TFTLivePoolTracker(db)
+    pool._parse_eog_stats(
+        {
+            "gameId": 1675181647,
+            "statsBlock": {
+                "gameLengthSeconds": 314,
+                "players": [
+                    {
+                        "PUUID": "c1a9be8b-20cc-5e1b-901d-aa1cf7c14f71",
+                        "isInteractable": True,
+                        "health": 95,
+                        "riotIdGameName": "Sudozz",
+                        "riotIdTagLine": "991",
+                        "augments": ["TFT19_Augment_HedgeFund"],
+                        "boardPieces": [
+                            {"championName": "DA_Varus19", "starLevel": 1, "itemNames": []},
+                            {"championName": "DA_Annie19", "starLevel": 2, "itemNames": ["DA_SpearOfShojin"]},
+                        ],
+                    },
+                    {
+                        "PUUID": "00000000-0000-0000-0000-000000000000",
+                        "isInteractable": False,
+                        "health": 100,
+                        "riotIdGameName": "Enemy1",
+                        "riotIdTagLine": "VN2",
+                        "augments": [],
+                        "boardPieces": [
+                            {"championName": "DA_Varus19", "starLevel": 2, "itemNames": ["DA_InfinityEdge"]},
+                        ],
+                    },
+                ],
+            },
+        },
+        target_champs=["varus", "annie"],
+    )
+    assert len(pool.players) == 2
+    assert any(p.is_me and p.name == "Sudozz" and p.hp == 95 for p in pool.players)
+    assert pool.live_own_board_copies["annie"] == 3
+    assert pool.live_enemy_copies["varus"] == 3
+    assert pool.local_augments == ["TFT19_Augment_HedgeFund"]
+
     pool.players = [
         LobbyPlayer(name="Me", hp=82, level=8, alive=True, is_me=True, power=145.0, units=[{"key": c, "tier": 2, "items": []} for c in sample_comp.champs[:5]]),
         LobbyPlayer(name="Enemy1", hp=74, level=8, alive=True, is_me=False, power=120.0, win_chance=68.0, next_opp_prob=33, units=[{"key": c, "tier": 2, "items": []} for c in sample_comp.champs[:3]]),

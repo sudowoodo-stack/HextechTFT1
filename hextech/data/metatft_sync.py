@@ -596,6 +596,18 @@ class MetaTFTDatabase:
             if asset:
                 tasks.append((CDN_ITEM_URL.format(asset=asset), dst))
 
+        # Official MetaTFT consumable icons (Remover, 3x Duplicators, Masterwork Upgrade)
+        for ck_item, cdn_asset in (
+            ("magneticremover", "tft_consumable_itemremover"),
+            ("championduplicator", "tft_consumable_neekoshelp"),
+            ("lesserchampionduplicator", "tft_consumable_championduplicator_iii"),
+            ("smallchampionduplicator", "tft_consumable_championduplicator_i"),
+            ("masterworkupgrade", "tft_consumable_masterworkupgrade"),
+        ):
+            dst = ICONS_ITEM_DIR / f"{ck_item}.png"
+            if not (dst.exists() and dst.stat().st_size > 200):
+                tasks.append((CDN_ITEM_URL.format(asset=cdn_asset), dst))
+
         if not tasks:
             return 0
 

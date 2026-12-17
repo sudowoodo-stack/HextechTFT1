@@ -144,7 +144,16 @@ class ShopTemplateScanner:
 
             cost_hint = self.classify_slot_cost_border(slot_bgr)
 
-            # Signal 1: Multi-scale portrait template matching
+            # Signal 1 (highest real-world accuracy on UE 5.7 horizontal shop cards): Nameplate OCR + Cost Border
+            if use_nameplate_ocr and self.ocr is not None and self.ocr.has_ddddocr and self._name_index:
+                ocr_hit = self.ocr.read_shop_card_name(slot_bgr, self._name_index, cost_hint=cost_hint)
+                if ocr_hit is not None:
+                    ock, oscore = ocr_hit
+                    if oscore >= 0.78 and (target_set is None or ock in target_set):
+                        results.append((ock, oscore))
+                        continue
+
+            # Signal 2: Multi-scale portrait template matching (custom F6 cards + MetaTFT CDN portraits)
             slot_gray = cv2.cvtColor(slot_bgr, cv2.COLOR_BGR2GRAY)
             portrait_gray = slot_gray[: int(sh * 0.78), :]
             ph, pw = portrait_gray.shape[:2]
@@ -157,7 +166,6 @@ class ShopTemplateScanner:
                     if tmpl is None:
                         continue
                     th, tw = tmpl.shape[:2]
-                    # Try 2 scales matching how TFT PC crops horizontal card vs square portrait
                     for frac in (0.72, 0.90):
                         target_h = max(14, int(ph * frac))
                         sc = target_h / max(1, th)
@@ -169,7 +177,6 @@ class ShopTemplateScanner:
                         res = cv2.matchTemplate(portrait_gray, resized, cv2.TM_CCOEFF_NORMED)
                         _, max_val, _, _ = cv2.minMaxLoc(res)
                         val = float(max_val)
-                        # Small boost if detected card cost border matches candidate cost
                         c_cost = self._champ_costs.get(ck)
                         if cost_hint is not None and c_cost is not None:
                             if cost_hint == (5 if c_cost >= 5 else c_cost):
@@ -184,7 +191,7 @@ class ShopTemplateScanner:
                 results.append((best_k, min(0.99, round(best_s, 3))))
                 continue
 
-            # Signal 2: Bottom-left Nameplate OCR verification & identification via ddddocr
+            # Fallback: accept lower-confidence Nameplate OCR (0.66..0.78) if template matching missed
             if use_nameplate_ocr and self.ocr is not None and self.ocr.has_ddddocr and self._name_index:
                 ocr_hit = self.ocr.read_shop_card_name(slot_bgr, self._name_index, cost_hint=cost_hint)
                 if ocr_hit is not None:
@@ -243,16 +250,18 @@ class BoardVisionScanner:
         bars: List[Tuple[int, int, int, int]] = []
         v_chan = hsv[:, :, 2]
         ih, iw = img_bgr.shape[:2]
-        min_w = max(18, int(26 * scale))
-        max_w = int(120 * scale)
+        # UE 5.7 live champion HP bars measure ~63x4.5 @1080p (70x5 @1200p);
+        # reject Tactician bar (~102x12) and small grass noise (<38px wide).
+        min_w = max(34, int(42 * scale))
+        max_w = int(90 * scale)
         min_h = max(2, int(2.5 * scale))
-        max_h = max(10, int(13 * scale))
+        max_h = max(8, int(8.5 * scale))
 
         for cnt in contours:
             x, y, w, h = cv2.boundingRect(cnt)
             if not (min_w <= w <= max_w and min_h <= h <= max_h):
                 continue
-            if w / max(1, h) < 2.6:
+            if w / max(1, h) < 5.5:
                 continue
             top_y = max(0, y - 2)
             bot_y = min(ih - 1, y + h + 1)
@@ -279,14 +288,15 @@ class BoardVisionScanner:
         mask = cv2.bitwise_or(m1, m2)
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         bars: List[Tuple[int, int, int, int]] = []
-        min_w = max(18, int(24 * scale))
-        max_h = max(9, int(11 * scale))
+        min_w = max(34, int(40 * scale))
+        max_w = int(92 * scale)
+        max_h = max(8, int(8.5 * scale))
 
         for cnt in contours:
             x, y, w, h = cv2.boundingRect(cnt)
-            if w < min_w or h < 2 or h > max_h:
+            if not (min_w <= w <= max_w) or h < 2 or h > max_h:
                 continue
-            if w / max(1, h) < 3.0:
+            if w / max(1, h) < 5.5:
                 continue
             fill = cv2.contourArea(cnt) / max(1.0, float(w * h))
             if fill < 0.55:
@@ -329,7 +339,7 @@ class BoardVisionScanner:
     ) -> List[Tuple[int, int]]:
         """Map detected ally HP bars to the nearest occupied (row, col) board hexes."""
         occupied: List[Tuple[int, int]] = []
-        y_foot_offset = 98.0 * scale
+        y_foot_offset = 74.0 * scale
         max_dist = 78.0 * scale
         for bx, by, _bw, _bh in bars:
             foot_y = by + y_foot_offset
@@ -385,12 +395,12 @@ class BoardVisionScanner:
         hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
         orb_specs = [
             ("gold", np.array([18, 165, 185], np.uint8), np.array([34, 255, 255], np.uint8)),
-            ("blue", np.array([96, 155, 175], np.uint8), np.array([118, 255, 255], np.uint8)),
+            ("blue", np.array([86, 130, 160], np.uint8), np.array([120, 255, 255], np.uint8)),
             ("silver", np.array([0, 0, 225], np.uint8), np.array([180, 38, 255], np.uint8)),
         ]
         found: List[Tuple[float, int, int, str]] = []
-        min_area = 160 * (scale ** 2)
-        max_area = 2400 * (scale ** 2)
+        min_area = 180 * (scale ** 2)
+        max_area = 5800 * (scale ** 2)
         for color_name, lo, hi in orb_specs:
             mask = cv2.inRange(hsv, lo, hi)
             cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -453,13 +463,14 @@ class ItemBenchScanner:
                 continue
             h, w = img.shape[:2]
             core = img[int(h * 0.14) : int(h * 0.86), int(w * 0.14) : int(w * 0.86)]
-            if core.size > 0:
-                self._templates[ik] = cv2.resize(core, (28, 28), interpolation=cv2.INTER_AREA)
+            # Skip solid/blank CDN placeholder icons (std=0 causes TM_CCOEFF_NORMED to return 1.0!)
+            if core.size > 0 and float(core.std()) >= 8.0:
+                self._templates[ik] = cv2.resize(core, (24, 24), interpolation=cv2.INTER_AREA)
                 count += 1
         return count
 
     def scan_slots(self, win_bgr: np.ndarray, win_left: int, win_top: int, item_slots: List[List[int]]) -> List[Dict]:
-        """Scan 10 item bench slots and return list of detected items."""
+        """Scan 10 item bench slots via translational 36x36 vs 24x24 matching (+ stacked-consumable badge guard)."""
         if win_bgr is None or win_bgr.size == 0 or not self._templates:
             return []
         ih, iw = win_bgr.shape[:2]
@@ -473,15 +484,20 @@ class ItemBenchScanner:
             crop = win_bgr[ry : ry + rh, rx : rx + rw]
             if float(crop.std()) < 18.0:
                 continue
-            core = crop[int(rh * 0.14) : int(rh * 0.86), int(rw * 0.14) : int(rw * 0.86)]
-            if core.size == 0:
-                continue
-            norm = cv2.resize(core, (28, 28), interpolation=cv2.INTER_AREA)
+            slot_36 = cv2.resize(crop, (36, 36), interpolation=cv2.INTER_AREA)
+            # Detect stacked-consumable yellow number badge in top-left quadrant (e.g. Magnetic Remover x5)
+            tl_hsv = cv2.cvtColor(slot_36[:15, :15], cv2.COLOR_BGR2HSV)
+            has_stack_badge = float(((tl_hsv[:, :, 0] >= 16) & (tl_hsv[:, :, 0] <= 36) & (tl_hsv[:, :, 1] >= 130) & (tl_hsv[:, :, 2] >= 160)).mean()) > 0.18
             best_k = ""
-            best_s = 0.64
-            for ik, tmpl in self._templates.items():
-                res = cv2.matchTemplate(norm, tmpl, cv2.TM_CCOEFF_NORMED)
-                score = float(res[0, 0])
+            best_s = 0.68 if has_stack_badge else 0.70
+            for ik, tmpl24 in self._templates.items():
+                if has_stack_badge:
+                    # Search clean lower half unaffected by top-left stack counter badge
+                    res = cv2.matchTemplate(slot_36[14:, :], tmpl24[10:, :], cv2.TM_CCOEFF_NORMED)
+                else:
+                    res = cv2.matchTemplate(slot_36, tmpl24, cv2.TM_CCOEFF_NORMED)
+                _, max_val, _, _ = cv2.minMaxLoc(res)
+                score = float(max_val)
                 if score > best_s:
                     best_s = score
                     best_k = ik

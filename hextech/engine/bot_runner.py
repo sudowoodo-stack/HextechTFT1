@@ -610,8 +610,13 @@ class BotRunner(QObject):
                 updated = self.live_pool.poll(self.target_champs)
                 win = self.roi.find_tft_window()
 
-                # Check 3-star opponent warnings
+                # Check 3-star opponent warnings & sync live local HP/Augments from TFTEoGStats.json
                 if updated:
+                    me_pl = next((pl for pl in self.live_pool.players if pl.is_me), None)
+                    if me_pl is not None:
+                        self.state.update_hud(hp=me_pl.hp)
+                        if self.live_pool.local_augments:
+                            self.state.augments_picked = list(self.live_pool.local_augments)
                     for w_msg in self.live_pool.get_three_star_warnings():
                         if w_msg not in warned_3star:
                             warned_3star.add(w_msg)
@@ -683,6 +688,30 @@ class BotRunner(QObject):
                                 self._latest_aug_titles = []
                                 last_aug_sig = ""
                                 self.augment_hud_signal.emit([])
+
+                        # Passive HUD OCR (Stage, Gold, Level, XP) so Safe Co-Pilot & Shadow HUD stay live
+                        def _crop(r):
+                            cx0 = max(0, r[0] - win["left"])
+                            cy0 = max(0, r[1] - win["top"])
+                            return win_bgr[cy0 : cy0 + r[3], cx0 : cx0 + r[2]]
+
+                        st_val = self.ocr.read_stage(_crop(win["stage_rect"]))
+                        g_val = self.ocr.read_gold_with_coin_anchor(_crop(win["gold_wide_rect"]))
+                        l_val = self.ocr.read_level(_crop(win["level_rect"]))
+                        cxp, mxp = self.ocr.read_xp(_crop(win["xp_rect"]))
+                        if g_val is not None:
+                            self.current_gold = g_val
+                        if l_val is not None:
+                            self.current_level = l_val
+                        self.state.update_hud(
+                            stage=st_val,
+                            gold=g_val,
+                            level=l_val,
+                            cur_xp=cxp,
+                            max_xp=mxp,
+                        )
+                        if g_val is not None or l_val is not None:
+                            self._emit_status()
 
                         # Detect enemy red HP bars (combat phase) & loot orbs for Computer-Use FSM Planner
                         cs_rect = win["combat_scan_rect"]
@@ -766,6 +795,11 @@ class BotRunner(QObject):
             try:
                 riot_id, client_name = self.riot.get_player_identity()
                 phase = self.riot.get_gameflow_phase()
+                # TFT Standalone UE 5.7 keeps Riot Client REST at 'Lobby' even during live matches;
+                # infer live 'InProgress' when TFTEoGStats.json was recently updated + TFT window is open!
+                if phase in ("Lobby", "None", None) and self.live_pool.game_length_s > 0 and self.live_pool._eog_mtime > 0:
+                    if (time.time() - self.live_pool._eog_mtime) < 95.0 and self.roi.last_window.get("found"):
+                        phase = "InProgress"
 
                 phase_labels = {
                     None: "⚪ Client TFT/LMHT: Chưa chạy",

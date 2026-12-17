@@ -52,6 +52,8 @@ class TFTLivePoolTracker:
         self.local_puuid: str = ""
         self.phase: str = "unknown"  # planning | combat | carousel | unknown
         self.match_id: str = ""
+        self.game_length_s: int = 0
+        self.local_augments: List[str] = []
         self.afk_players: Set[str] = set()
 
         self._log_offset: int = 0
@@ -178,9 +180,20 @@ class TFTLivePoolTracker:
         return round(power, 1)
 
     def _parse_eog_stats(self, raw: Dict[str, Any], target_champs: List[str]) -> None:
-        participants = raw.get("participants") or raw.get("players") or []
+        stats_block = raw.get("statsBlock") if isinstance(raw.get("statsBlock"), dict) else raw
+        participants = (
+            stats_block.get("players")
+            or raw.get("participants")
+            or raw.get("players")
+            or []
+        )
         if not isinstance(participants, list) or not participants:
             return
+
+        self.game_length_s = int(stats_block.get("gameLengthSeconds") or 0)
+        gid = str(raw.get("gameId") or "")
+        if gid and gid != self.match_id:
+            self.match_id = gid
 
         # Reset mid-round deltas on fresh round snapshot
         self.midround_delta.clear()
@@ -191,20 +204,31 @@ class TFTLivePoolTracker:
         target_set = set(target_champs)
         parsed_players: List[LobbyPlayer] = []
         newly_dead = False
+        zero_puuid = "00000000-0000-0000-0000-000000000000"
 
         for p in participants:
             name = str(p.get("riotIdGameName") or p.get("summonerName") or p.get("name") or "Player")
-            tag = str(p.get("riotIdTagline") or "")
+            tag = str(p.get("riotIdTagLine") or p.get("riotIdTagline") or "")
             full_name = f"{name}#{tag}" if tag else name
-            puuid = str(p.get("puuid") or "")
+            puuid = str(p.get("PUUID") or p.get("puuid") or "")
             hp = int(p.get("health") if p.get("health") is not None else p.get("hp", 100))
-            level = int(p.get("level") or 1)
+            raw_units = p.get("boardPieces") or p.get("units") or []
+            level = max(int(p.get("level") or 0), len(raw_units), 1)
             alive = hp > 0 and not bool(p.get("eliminated", False))
             is_me = (
                 bool(p.get("isLocalPlayer"))
-                or (self.local_puuid and puuid == self.local_puuid)
-                or (self.local_riot_id and full_name.lower() == self.local_riot_id.lower())
+                or bool(p.get("isInteractable"))
+                or (bool(puuid) and puuid != zero_puuid and (not self.local_puuid or puuid == self.local_puuid))
+                or (bool(self.local_riot_id) and full_name.lower() == self.local_riot_id.lower())
             )
+            if is_me:
+                if full_name:
+                    self.local_riot_id = full_name
+                if puuid and puuid != zero_puuid:
+                    self.local_puuid = puuid
+                augs = p.get("augments") or []
+                if isinstance(augs, list):
+                    self.local_augments = [str(a) for a in augs if a]
 
             prev_hp = self._last_hp_map.get(full_name)
             if prev_hp is not None and prev_hp > 0 and hp <= 0:
@@ -212,11 +236,17 @@ class TFTLivePoolTracker:
             self._last_hp_map[full_name] = hp
 
             units_clean: List[Dict[str, Any]] = []
-            for u in p.get("units") or []:
-                ck = normalize_champ_key(u.get("character_id") or u.get("characterId") or u.get("name") or "")
+            for u in raw_units:
+                ck = normalize_champ_key(
+                    u.get("championName")
+                    or u.get("character_id")
+                    or u.get("characterId")
+                    or u.get("name")
+                    or ""
+                )
                 if not ck:
                     continue
-                tier = int(u.get("tier") or 1)
+                tier = int(u.get("starLevel") or u.get("tier") or 1)
                 copies = {1: 1, 2: 3, 3: 9}.get(tier, 1)
                 items = list(u.get("itemNames") or u.get("items") or [])
                 units_clean.append({"key": ck, "tier": tier, "items": items})
