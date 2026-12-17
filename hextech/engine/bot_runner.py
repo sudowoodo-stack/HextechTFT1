@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import keyboard
 from PySide6.QtCore import QObject, Signal
 
-from ..agent import AgentAction, ClosedLoopExecutor, SetOfMarksGrounder, TacticalFSMPlanner
+from ..agent import ActionType, AgentAction, ClosedLoopExecutor, SetOfMarksGrounder, TacticalFSMPlanner
 from ..config import BotConfig
 from ..data.game_constants import normalize_champ_key
 from ..data.metatft_sync import MetaComp, MetaTFTDatabase
@@ -200,23 +200,44 @@ class BotRunner(QObject):
                 pass
         self._registered_hotkeys.clear()
 
+    def _ensure_autoplay_targets(self) -> None:
+        """Auto-pick the closest MetaTFT comp matching current board (or top S-Tier) if user hasn't picked a comp yet."""
+        if self.target_champs or not self.db.comps:
+            return
+        own_keys = list(self.live_pool.live_own_board_copies.keys())
+        matched = self.db.match_closest_meta_comp(own_keys) if own_keys else None
+        if matched is None:
+            top3 = self.comp_selector.suggest_top_s_tier([], own_keys)
+            matched = top3[0][0] if top3 else self.db.comps[0]
+        if matched is not None:
+            self.set_targets(list(matched.champs), matched)
+            self.emit_log(f"🎯 Tự chọn đội hình khớp sân: {matched.title} ({len(matched.champs)} tướng • {matched.play_style})")
+
     # ---- Toggle Actions ----
     def toggle_auto(self) -> None:
         if self.safe_mode:
             self.auto_running = False
             self.xa_running = False
+            self.agent_autoplay_enabled = False
+            self.agent_executor.shadow_only = True
             self.emit_log("🛡️ Safe Co-Pilot đang BẬT — đã khóa Auto mua (F2). Tắt Safe Co-Pilot nếu muốn mở khóa.")
             self._emit_status()
             return
         self.auto_running = not self.auto_running
         if not self.auto_running:
             self.xa_running = False
-            self.emit_log("⏹️ Auto đã dừng.")
+            self.agent_autoplay_enabled = False
+            self.agent_executor.shadow_only = True
+            self.emit_log("⏹️ Autoplay đã dừng.")
         else:
-            if not self.target_champs:
-                self.emit_log("⚠️ Chưa chọn tướng mục tiêu — hãy chọn đội hình hoặc đánh dấu tướng trước.")
-            else:
-                self.emit_log(f"▶️ Auto đã bật ({len(self.target_champs)} tướng mục tiêu).")
+            self._ensure_autoplay_targets()
+            self.agent_autoplay_enabled = True
+            self.cfg.agent_autoplay_enabled = True
+            self.agent_executor.shadow_only = False
+            self.emit_log(
+                f"▶️ Đã BẬT Autoplay Computer-Use (26 thao tác • {len(self.target_champs)} tướng mục tiêu). "
+                "Click vào cửa sổ TFT để Agent bắt đầu!"
+            )
         self._emit_status()
 
     def toggle_xa(self) -> None:
@@ -304,11 +325,14 @@ class BotRunner(QObject):
         self.agent_autoplay_enabled = not self.agent_autoplay_enabled
         self.cfg.agent_autoplay_enabled = self.agent_autoplay_enabled
         self.agent_executor.shadow_only = not self.agent_autoplay_enabled
-        self.cfg.save()
         if self.agent_autoplay_enabled:
-            self.emit_log("🤖 Đã BẬT Computer-Use Auto Agent (22+ thao tác, xác minh sau hành động & Anti-Loop 5s).")
+            self.auto_running = True
+            self._ensure_autoplay_targets()
+            self.emit_log("🤖 Đã BẬT Computer-Use Auto Agent (26 thao tác, xác minh sau hành động & Anti-Loop 5s).")
         else:
+            self.auto_running = False
             self.emit_log("⏹️ Đã TẮT Computer-Use Auto Agent (chuyển về Shadow Dry-Run).")
+        self.cfg.save()
         self._emit_status()
 
     def scan_board_now(self) -> List[Tuple[int, int]]:
@@ -469,8 +493,11 @@ class BotRunner(QObject):
         last_agent_step_ts = 0.0
 
         while not self._stop_event.is_set():
+            # Keep user cursor velocity tracker continuously updated so stationary cursor never false-blocks
+            self.controller.poll_user_mouse_activity()
+
             if self.safe_mode or (not self.auto_running and not self.orb_pickup_enabled and not self.agent_autoplay_enabled):
-                time.sleep(0.15)
+                time.sleep(0.12)
                 continue
 
             if is_left_mouse_held():
@@ -481,7 +508,7 @@ class BotRunner(QObject):
             try:
                 win = self.roi.find_tft_window()
                 if not win.get("found") or not self.roi.is_tft_foreground():
-                    time.sleep(0.25)
+                    time.sleep(0.22)
                     continue
 
                 shop_rect, shop_slots, gold_rect = self._get_active_shop_and_gold_rects(win)
@@ -503,8 +530,69 @@ class BotRunner(QObject):
                     self.current_level = lvl
                     self.state.update_hud(level=lvl)
 
-                # Auto Buy & Roll
-                if self.auto_running and self.target_champs:
+                # Mode A: Unified 26-Op Computer-Use Closed-Loop Autoplay (when Agent Autoplay ON and not Xả Vàng rush)
+                if self.agent_autoplay_enabled and not self.xa_running:
+                    now = time.time()
+                    if (now - last_agent_step_ts) >= max(0.28, self.cfg.roll_delay_ms / 1000.0):
+                        # Fresh live Shop scan before planning so BUY_SHOP & ROLL_SHOP are never stale
+                        shop_bgr = grab_region_bgr(shop_rect)
+                        if shop_bgr is not None:
+                            hits = self.shop_scanner.scan_shop(
+                                shop_bgr,
+                                target_keys=None,
+                                threshold=self.cfg.match_threshold,
+                                use_nameplate_ocr=True,
+                            )
+                            curr_keys = [h[0] if h else None for h in hits]
+                            self._last_shop_keys = curr_keys
+                            self.state.update_hud(shop=curr_keys)
+
+                        phase = "combat" if self.state.in_combat else "planning"
+                        planned = self.fsm_planner.plan(
+                            self.state,
+                            win,
+                            target_comp=self.active_comp,
+                            target_champs=self.target_champs,
+                            phase=phase,
+                            augment_choices=self._latest_aug_titles or None,
+                            loot_orbs_xy=self._latest_orbs_xy or None,
+                            llm_plan=self.llm_advisor.last_plan,
+                            enemy_side=self.enemy_carry_side,
+                            mirror_side=self.mirror_flipped,
+                            max_board_override=self.agent_executor.max_board_override,
+                        )
+                        self._latest_agent_plan = planned
+                        if self.shadow_hud_enabled:
+                            self.shadow_plan_signal.emit({
+                                "window": win,
+                                "actions": planned,
+                                "phase": phase,
+                                "safe_mode": self.safe_mode,
+                            })
+
+                        chosen = next(
+                            (a for a in planned if not self.agent_executor.is_in_cooldown(a.signature)),
+                            None,
+                        )
+                        if chosen is not None:
+                            res = self.agent_executor.step(chosen, win, phase=phase, log_trajectory=True)
+                            last_agent_step_ts = time.time()
+                            if res.status == "executed":
+                                if chosen.action_type == ActionType.BUY_SHOP:
+                                    ck = str(chosen.params.get("champ_key") or "")
+                                    if ck:
+                                        info = self.live_pool.record_midround_buy(ck)
+                                        if info["reached_3star"] and ck in self.target_champs:
+                                            self.target_champs.remove(ck)
+                                            self.emit_log(f"⭐⭐⭐ [{info['display_name']}] đã đủ 9/9 bản sao — tự bỏ chọn!")
+                                self.emit_log(f"🤖 [Agent {res.latency_ms}ms] {chosen.label} — {res.detail}")
+                            elif res.status in ("failed_verify", "cooldown", "blocked_invariant"):
+                                self.emit_log(f"⚠️ [Agent] {chosen.label}: {res.detail}")
+                            elif res.status == "blocked_user_busy":
+                                last_agent_step_ts = time.time() - 0.15
+
+                # Mode B: Classic Fast Shop Buy & Xả Vàng Roll-Down (when Xả Vàng ON or Agent Autoplay OFF)
+                elif self.auto_running and self.target_champs:
                     shop_bgr = grab_region_bgr(shop_rect)
                     if shop_bgr is not None:
                         hits = self.shop_scanner.scan_shop(
@@ -551,8 +639,8 @@ class BotRunner(QObject):
                                     self.controller.press_roll()
                                     last_roll_ts = now
 
-                # Optional Orb Pickup during planning
-                if self.orb_pickup_enabled and (time.time() - last_orb_ts) >= 0.45:
+                # Optional Orb Pickup during planning (when Agent Autoplay OFF)
+                if self.orb_pickup_enabled and not self.agent_autoplay_enabled and (time.time() - last_orb_ts) >= 0.45:
                     if not self.state.in_combat and self.controller.can_act():
                         board_bgr = grab_region_bgr(win["board_scan_rect"])
                         if board_bgr is not None:
@@ -566,17 +654,6 @@ class BotRunner(QObject):
                                 ox, oy, col = orbs[0]
                                 self.controller.pickup_orb((ox, oy))
                                 last_orb_ts = time.time()
-
-                # Full Computer-Use Closed-Loop Executor (max 1 atomic verified macro per cycle)
-                if self.agent_autoplay_enabled and self._latest_agent_plan and (time.time() - last_agent_step_ts) >= 0.45:
-                    top_act = self._latest_agent_plan[0]
-                    phase = "combat" if self.state.in_combat else "planning"
-                    res = self.agent_executor.step(top_act, win, phase=phase, log_trajectory=True)
-                    last_agent_step_ts = time.time()
-                    if res.status == "executed":
-                        self.emit_log(f"🤖 [Agent {res.latency_ms}ms] {top_act.label} — {res.detail}")
-                    elif res.status in ("failed_verify", "cooldown"):
-                        self.emit_log(f"⚠️ [Agent] {top_act.label}: {res.detail}")
 
                 # Async Qwen3 Strategic Advisor (rate limited 6s)
                 if self.llm_advisor.enabled and not self.state.in_combat:
@@ -713,7 +790,7 @@ class BotRunner(QObject):
                         if g_val is not None or l_val is not None:
                             self._emit_status()
 
-                        # Detect enemy red HP bars (combat phase) & loot orbs for Computer-Use FSM Planner
+                        # Detect enemy red HP bars (combat phase), ally board/bench units & loot orbs
                         cs_rect = win["combat_scan_rect"]
                         cx0 = max(0, cs_rect[0] - win["left"])
                         cy0 = max(0, cs_rect[1] - win["top"])
@@ -725,9 +802,30 @@ class BotRunner(QObject):
                         bx0 = max(0, bs_rect[0] - win["left"])
                         by0 = max(0, bs_rect[1] - win["top"])
                         bs_crop = win_bgr[by0 : by0 + bs_rect[3], bx0 : bx0 + bs_rect[2]]
+                        occ_hexes: List[Tuple[int, int]] = []
                         if bs_crop.size > 0:
                             orbs = BoardVisionScanner.detect_loot_orbs(bs_crop, bs_rect[0], bs_rect[1], win["scale"])
                             self._latest_orbs_xy = [(ox, oy) for ox, oy, _c in orbs]
+                            g_bars = BoardVisionScanner.detect_green_hp_bars(bs_crop, bs_rect[0], bs_rect[1], win["scale"])
+                            occ_hexes = BoardVisionScanner.map_bars_to_hexes(g_bars, self._get_active_board_hexes(win), win["scale"])
+                            if occ_hexes:
+                                self.detected_board_hexes = occ_hexes
+                                self.board_scan_signal.emit(occ_hexes)
+                        bcs_rect = win.get("bench_scan_rect")
+                        occ_bench: List[int] = []
+                        if bcs_rect:
+                            bcx0 = max(0, bcs_rect[0] - win["left"])
+                            bcy0 = max(0, bcs_rect[1] - win["top"])
+                            bcs_crop = win_bgr[bcy0 : bcy0 + bcs_rect[3], bcx0 : bcx0 + bcs_rect[2]]
+                            if bcs_crop.size > 0:
+                                b_bars = BoardVisionScanner.detect_green_hp_bars(bcs_crop, bcs_rect[0], bcs_rect[1], win["scale"])
+                                occ_bench = BoardVisionScanner.map_bars_to_bench(b_bars, win["bench_slots"], win["scale"])
+
+                        # Sync live board & bench into TFTGameStateTracker so FSM Planner sees real units mid-match!
+                        me_pl = next((pl for pl in self.live_pool.players if pl.is_me), None)
+                        eog_units = list(me_pl.units) if me_pl is not None else []
+                        champ_roles = {k: ch.role for k, ch in self.db.champions.items()}
+                        self.state.sync_live_board_and_bench(occ_hexes, eog_units, occ_bench, champ_roles)
 
                 # Computer-Use Tactical FSM Planning & Shadow Dry-Run HUD emit (works 100% read-only in Safe Mode!)
                 if win.get("found") and (self.shadow_hud_enabled or self.agent_autoplay_enabled) and (now - last_plan_ts) >= 0.85:

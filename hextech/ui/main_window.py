@@ -516,12 +516,20 @@ class HextechMainWindow(QMainWindow):
         tl.addWidget(self.row_auto_roi)
 
         self.row_shadow_hud = ToggleRow(
-            "Mũi tên Agent (22 thao tác)",
+            "Mũi tên Agent (Shadow HUD)",
             self.cfg.agent_shadow_hud,
-            tooltip="Shadow Dry-Run HUD: vẽ mũi tên kế hoạch 22+ thao tác Computer-Use lên sân TFT (0 click trong Safe Mode).",
+            tooltip="Shadow Dry-Run HUD: vẽ mũi tên kế hoạch 26 thao tác Computer-Use lên sân TFT (0 click trong Safe Mode).",
         )
         self.row_shadow_hud.switch.toggled.connect(self._on_shadow_hud_chk)
         tl.addWidget(self.row_shadow_hud)
+
+        self.row_agent_auto = ToggleRow(
+            "🤖 Autoplay Agent (26 thao tác)",
+            self.cfg.agent_autoplay_enabled and not self.cfg.safe_copilot_mode,
+            tooltip="Bật tác tử tự chơi vòng kín 26 thao tác (Mua/Xếp bài/Ghép đồ/Lên cấp/Roll/Lõi/Nhặt đồ — chỉ hoạt động khi tắt Safe Mode).",
+        )
+        self.row_agent_auto.switch.toggled.connect(self._on_agent_auto_chk)
+        tl.addWidget(self.row_agent_auto)
         lay.addWidget(tog_card)
 
         lay.addStretch()
@@ -1083,6 +1091,8 @@ class HextechMainWindow(QMainWindow):
                 " border: 1px solid rgba(255,255,255,0.08); border-radius: 13px; font-weight: 700; font-size: 11px; }"
             )
             self.row_auto_roll.setEnabled(False)
+            self.row_agent_auto.setEnabled(False)
+            self.row_agent_auto.switch.setChecked(False)
             self.row_auto_accept.setEnabled(False)
             self.row_auto_match.setEnabled(False)
             self.status_lbl.setText(f"🛡️ SAFE CO-PILOT  •  ECO {self.cfg.eco_threshold}")
@@ -1103,6 +1113,7 @@ class HextechMainWindow(QMainWindow):
                 "QPushButton:hover { background: rgba(56,189,248,0.20); border-color: rgba(56,189,248,0.65); }"
             )
             self.row_auto_roll.setEnabled(True)
+            self.row_agent_auto.setEnabled(True)
             self.row_auto_accept.setEnabled(True)
             self.row_auto_match.setEnabled(True)
             self.status_lbl.setText(f"VÀNG --  •  ECO {self.cfg.eco_threshold}")
@@ -1163,6 +1174,10 @@ class HextechMainWindow(QMainWindow):
             self.runner.toggle_shadow_hud()
         if self.hud_manager:
             self.hud_manager.set_shadow_hud_enabled(checked)
+
+    def _on_agent_auto_chk(self, checked: bool) -> None:
+        if self.runner.agent_autoplay_enabled != checked:
+            self.runner.toggle_agent_autoplay()
 
     def _switch_lang(self) -> None:
         self.cfg.language = "en" if self.cfg.language == "vi" else "vi"
@@ -1319,6 +1334,7 @@ class HextechMainWindow(QMainWindow):
 
         self.row_auto_roll.switch.setChecked(bool(st.get("roll", False)))
         self.row_shadow_hud.switch.setChecked(bool(st.get("shadow_hud", True)))
+        self.row_agent_auto.switch.setChecked(bool(st.get("agent_auto", False)))
         if self.floating_overlay:
             self.floating_overlay.update_status(st)
 

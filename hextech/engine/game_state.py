@@ -207,6 +207,81 @@ class TFTGameStateTracker:
             if to_remove:
                 self._recount_equipped()
 
+    def sync_live_board_and_bench(
+        self,
+        occupied_hexes: List[Tuple[int, int]],
+        eog_units: List[Dict[str, Any]],
+        occupied_bench_slots: List[int],
+        champ_roles: Optional[Dict[str, str]] = None,
+    ) -> None:
+        """Reconcile live vision HP-bar hexes/bench slots with TFTEoGStats.json boardPieces so FSM Planner sees real units."""
+        with self._lock:
+            if self.in_combat:
+                return
+            roles = champ_roles or {}
+
+            # 1) Sync Bench slots from bench_scan_rect green HP bars
+            vis_bench = set(occupied_bench_slots)
+            for idx in list(self.bench.keys()):
+                if idx in vis_bench:
+                    self.bench[idx].missing_ticks = 0
+                else:
+                    self.bench[idx].missing_ticks += 1
+                    if self.bench[idx].missing_ticks >= 2:
+                        del self.bench[idx]
+            for idx in occupied_bench_slots:
+                if idx not in self.bench:
+                    self.bench[idx] = TrackedUnit(key="unknown", star=1, items=[])
+
+            # 2) Sync Board hexes from board_scan_rect green HP bars + TFTEoGStats.json units
+            if occupied_hexes:
+                self.reconcile_vision_board(occupied_hexes)
+                unmapped_hexes = [rc for rc in occupied_hexes if rc not in self.board]
+                # Match remaining eog_units not already tracked on board
+                tracked_keys = [u.key for u in self.board.values() if u.key != "unknown"]
+                rem_eog: List[Dict[str, Any]] = []
+                used_counts: Dict[str, int] = {}
+                for tk in tracked_keys:
+                    used_counts[tk] = used_counts.get(tk, 0) + 1
+                for eu in eog_units:
+                    ek = normalize_champ_key(eu.get("key", ""))
+                    if not ek:
+                        continue
+                    if used_counts.get(ek, 0) > 0:
+                        used_counts[ek] -= 1
+                        continue
+                    rem_eog.append({
+                        "key": ek,
+                        "star": int(eu.get("tier") or eu.get("star") or 1),
+                        "items": list(eu.get("items") or []),
+                    })
+
+                # Also refresh any 'unknown' hexes if we have real EoG units
+                for rc, u in list(self.board.items()):
+                    if u.key == "unknown" and rem_eog:
+                        pick_i = 0
+                        for idx_e, eu in enumerate(rem_eog):
+                            is_front = roles.get(eu["key"], "ad") in ("tank", "bruiser")
+                            if (rc[0] <= 1 and is_front) or (rc[0] >= 2 and not is_front):
+                                pick_i = idx_e
+                                break
+                        eu = rem_eog.pop(pick_i)
+                        self.board[rc] = TrackedUnit(key=eu["key"], star=eu["star"], items=eu["items"])
+
+                for rc in unmapped_hexes:
+                    if rem_eog:
+                        pick_i = 0
+                        for idx_e, eu in enumerate(rem_eog):
+                            is_front = roles.get(eu["key"], "ad") in ("tank", "bruiser")
+                            if (rc[0] <= 1 and is_front) or (rc[0] >= 2 and not is_front):
+                                pick_i = idx_e
+                                break
+                        eu = rem_eog.pop(pick_i)
+                        self.board[rc] = TrackedUnit(key=eu["key"], star=eu["star"], items=eu["items"])
+                    else:
+                        self.board[rc] = TrackedUnit(key="unknown", star=1, items=[])
+                self._recount_equipped()
+
     def _recount_equipped(self) -> None:
         counts: Dict[str, int] = {}
         for u in list(self.board.values()) + list(self.bench.values()):

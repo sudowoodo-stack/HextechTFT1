@@ -321,6 +321,11 @@ class ClosedLoopExecutor:
                     self.bench_full_detected = True
                     return False, "Ô shop vẫn còn tướng sau khi click (có thể đầy hàng chờ hoặc thiếu vàng)"
             self.bench_full_detected = False
+            if 0 <= slot_idx < len(self.state.shop):
+                self.state.shop[slot_idx] = None
+            cost = int(p.get("cost") or 0)
+            if cost > 0:
+                self.state.update_hud(gold=max(0, self.state.gold - cost))
             if ck:
                 self.state.record_buy(ck)
             return True, f"Đã xác minh mua {ck or f'ô {slot_idx + 1}'}"
@@ -350,7 +355,13 @@ class ClosedLoopExecutor:
                     diff = float(np.abs(post_shop.astype(np.float32) - pre_shop.astype(np.float32)).mean())
                     if diff < 3.5:
                         return False, "Shop không đổi sau khi nhấn D (hết vàng hoặc đang bị khóa)"
+            self.state.update_hud(gold=max(0, self.state.gold - 2), shop=[None] * 5)
             return True, "Đã xác minh đổi Shop"
+
+        # Optimistic economy update for BUY_XP
+        if at == ActionType.BUY_XP:
+            self.state.update_hud(gold=max(0, self.state.gold - 4))
+            return True, f"Đã mua XP (còn ~{self.state.gold}g)"
 
         # Local state updates for remaining deterministic moves
         if at == ActionType.BENCH_FROM_BOARD:

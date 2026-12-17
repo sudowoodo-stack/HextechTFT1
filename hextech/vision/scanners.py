@@ -355,6 +355,27 @@ class BoardVisionScanner:
         return occupied
 
     @staticmethod
+    def map_bars_to_bench(
+        bars: List[Tuple[int, int, int, int]],
+        bench_slots: List[Tuple[int, int]],
+        scale: float = 1.0,
+    ) -> List[int]:
+        """Map detected ally green HP bars in bench_scan_rect to occupied bench slot indices (0..8)."""
+        occupied: List[int] = []
+        max_dx = 62.0 * scale
+        for bx, _by, _bw, _bh in bars:
+            best_idx: Optional[int] = None
+            best_d = max_dx
+            for idx, (sx, _sy) in enumerate(bench_slots):
+                d = abs(bx - sx)
+                if d < best_d:
+                    best_d = d
+                    best_idx = idx
+            if best_idx is not None and best_idx not in occupied:
+                occupied.append(best_idx)
+        return sorted(occupied)
+
+    @staticmethod
     def compute_carry_side(hex_item_counts: Dict[Tuple[int, int], int]) -> Tuple[str, Optional[Tuple[int, int]], int]:
         """Determine dominant carry side ('left' | 'right' | 'center') prioritizing 2-3 item carries."""
         if not hex_item_counts:

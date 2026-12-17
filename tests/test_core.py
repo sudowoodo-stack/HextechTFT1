@@ -485,7 +485,27 @@ def test_computer_use_agent_26_ops(db: MetaTFTDatabase) -> None:
     res_cd = exec_safe.step(buy_act, win, phase="planning")
     assert res_cd.status == "cooldown"
 
-    print(f"[PASS] Computer-Use 26-Op Agent (SoM={len(elems)}, Invariants, FSM={len(plan_p)} ops, Safe Dry-Run, Watchdog)")
+    # 5) Live Board/Bench reconciliation (mid-match launch) + stationary cursor non-false-positive check
+    st_live = TFTGameStateTracker()
+    st_live.sync_live_board_and_bench(
+        occupied_hexes=[(0, 2), (0, 4), (3, 0)],
+        eog_units=[
+            {"key": "annie", "tier": 2, "items": ["warmogsarmor"]},
+            {"key": "garen", "tier": 1, "items": []},
+            {"key": "ahri", "tier": 2, "items": ["hextechgunblade", "jeweledgauntlet"]},
+        ],
+        occupied_bench_slots=[0, 2, 5],
+        champ_roles={k: ch.role for k, ch in db.champions.items()},
+    )
+    assert len(st_live.board) == 3 and len(st_live.bench) == 3
+    assert any(u.key == "ahri" and u.star == 2 for u in st_live.board.values())
+
+    # Stationary mouse polling must NOT report user busy on 2nd poll
+    ctrl_idle = TFTActionController(roi, safe_mode=False, user_idle_grace_s=0.35)
+    ctrl_idle.poll_user_mouse_activity()
+    assert ctrl_idle.poll_user_mouse_activity() is False
+
+    print(f"[PASS] Computer-Use 26-Op Agent (SoM={len(elems)}, Invariants, FSM={len(plan_p)} ops, Safe Dry-Run, Watchdog, LiveSync)")
 
 
 def render_ui_snapshots(db: MetaTFTDatabase) -> None:
