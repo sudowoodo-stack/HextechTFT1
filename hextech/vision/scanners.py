@@ -152,6 +152,21 @@ class ShopTemplateScanner:
         return False
 
     @staticmethod
+    def is_shop_hud_visible(xp_btn_bgr: Optional[np.ndarray], roll_btn_bgr: Optional[np.ndarray]) -> bool:
+        """Verify bottom-left UE 5.7 Buy XP / Reroll dark-navy HUD buttons are rendered (False on Carousel/Loading!)."""
+        for btn in (xp_btn_bgr, roll_btn_bgr):
+            if btn is None or btn.size == 0:
+                continue
+            hsv = cv2.cvtColor(btn, cv2.COLOR_BGR2HSV)
+            # UE 5.7 Buy XP / Reroll buttons have dark navy-teal fill (H=90..125, V=20..120) + bright white text (>165)
+            h_ch, s_ch, v_ch = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+            dark_hud = float(((v_ch >= 14) & (v_ch <= 115) & (s_ch <= 155)).mean())
+            bright_txt = float(((v_ch >= 155) & (s_ch <= 120)).mean())
+            if dark_hud >= 0.42 and bright_txt >= 0.015:
+                return True
+        return False
+
+    @staticmethod
     def is_shop_locked(lock_bgr: np.ndarray) -> bool:
         """Detect active golden/bright shop lock icon vs dim muted unlocked icon on shop_lock_rect."""
         if lock_bgr is None or lock_bgr.size == 0:
@@ -814,7 +829,7 @@ class ItemBenchScanner:
             })
 
         templates = self._templates
-        min_score = 0.66 if anvil_pending else 0.70
+        min_score = 0.66 if anvil_pending else 0.78
         min_matches = 2 if anvil_pending else 3
 
         def _eval_layout(slots: List[Dict[str, Any]], layout_name: str) -> Tuple[int, int, float, List[Dict[str, Any]]]:

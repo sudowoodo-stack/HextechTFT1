@@ -626,21 +626,24 @@ class MetaTFTDatabase:
             if asset:
                 tasks.append((CDN_ITEM_URL.format(asset=asset), dst))
 
-        # Official MetaTFT consumable icons (Remover, Reforger, Anvils, Tome, 3x Duplicators, Masterwork Upgrade)
-        for ck_item, cdn_asset in (
-            ("magneticremover", "tft_consumable_itemremover"),
-            ("reforger", "tft_consumable_itemreforger"),
-            ("itemanvil", "tft_consumable_itemanvil"),
-            ("componentanvil", "tft_consumable_componentanvil"),
-            ("tomeoftraits", "tft_consumable_tomeoftraits"),
-            ("championduplicator", "tft_consumable_neekoshelp"),
-            ("lesserchampionduplicator", "tft_consumable_championduplicator_iii"),
-            ("smallchampionduplicator", "tft_consumable_championduplicator_i"),
-            ("masterworkupgrade", "tft_consumable_masterworkupgrade"),
-        ):
+        # Official MetaTFT + CommunityDragon consumable icons (Remover, Reforger, 3x Anvils, 3x Duplicators, Masterwork)
+        cdragon = "https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default"
+        consumable_urls: Tuple[Tuple[str, str], ...] = (
+            ("magneticremover", CDN_ITEM_URL.format(asset="tft_consumable_itemremover")),
+            ("reforger", f"{cdragon}/assets/maps/tft/icons/items/hexcore/tft_consumable_itemreroller.png"),
+            ("componentanvil", f"{cdragon}/assets/characters/tft_armorykeycomponent/hud/icons2d/tft_armorykeycomponent_square.png"),
+            ("itemanvil", f"{cdragon}/assets/characters/tft_armorykeycompleted/hud/icons2d/tft_armorykeycompleted_square.png"),
+            ("artifactanvil", f"{cdragon}/assets/characters/tft_armorykeyornn/hud/icons2d/tft_armorykeyornn_square.png"),
+            ("goldenitemremover", f"{cdragon}/assets/maps/tft/icons/items/hexcore/tft9_consumable_goldenitemremover.png"),
+            ("championduplicator", CDN_ITEM_URL.format(asset="tft_consumable_neekoshelp")),
+            ("lesserchampionduplicator", CDN_ITEM_URL.format(asset="tft_consumable_championduplicator_iii")),
+            ("smallchampionduplicator", CDN_ITEM_URL.format(asset="tft_consumable_championduplicator_i")),
+            ("masterworkupgrade", CDN_ITEM_URL.format(asset="tft_consumable_masterworkupgrade")),
+        )
+        for ck_item, icon_url in consumable_urls:
             dst = ICONS_ITEM_DIR / f"{ck_item}.png"
             if not (dst.exists() and dst.stat().st_size > 200):
-                tasks.append((CDN_ITEM_URL.format(asset=cdn_asset), dst))
+                tasks.append((icon_url, dst))
 
         if not tasks:
             return 0

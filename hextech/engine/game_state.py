@@ -68,6 +68,9 @@ class TFTGameStateTracker:
         # Pending 2-frame confirmation for multi-level / multi-stage passive OCR jumps [H3]
         self._pending_level: Optional[Tuple[int, int]] = None
         self._pending_stage: Optional[Tuple[str, int]] = None
+        # Stale TFTEoGStats.json item-overwrite guard (prevents same-round EoG from restoring removed items!)
+        self._last_eog_version: float = -1.0
+        self._item_mutated_units: set[Tuple[int, int]] = set()
 
     def _touch_domain(self, *domains: str, ts: Optional[float] = None) -> None:
         stamp = time.time() if ts is None else float(ts)
@@ -105,6 +108,8 @@ class TFTGameStateTracker:
                 self._domain_ts[k] = 0.0
             self._pending_level = None
             self._pending_stage = None
+            self._last_eog_version = -1.0
+            self._item_mutated_units.clear()
 
     def update_hud(
         self,
@@ -288,6 +293,8 @@ class TFTGameStateTracker:
             if len(target.items) >= 3:
                 return False
             target.items.append(ik)
+            if zone == "board" and isinstance(loc, (list, tuple)) and len(loc) == 2:
+                self._item_mutated_units.add((int(loc[0]), int(loc[1])))
             self._recount_equipped()
             self._touch_domain("board" if zone == "board" else "bench")
             return True
@@ -427,6 +434,8 @@ class TFTGameStateTracker:
                 return []
             removed_items = [normalize_item_key(x) for x in target.items if normalize_item_key(x)]
             target.items.clear()
+            if zone == "board" and isinstance(loc, (list, tuple)) and len(loc) == 2:
+                self._item_mutated_units.add((int(loc[0]), int(loc[1])))
             self._recount_equipped()
             self._touch_domain("board" if zone == "board" else "bench")
             return removed_items
@@ -435,13 +444,15 @@ class TFTGameStateTracker:
         """Append stripped/sold item keys into free physical item_bench slots (0..9) and decrement equipped_counts cleanly."""
         if not item_keys:
             return
+        norm_keys = [normalize_item_key(x) for x in item_keys if normalize_item_key(x)]
+        # Thief's Gloves generates 2 temporary bonus items each round — ONLY return the Gloves itself!
+        tg = next((k for k in norm_keys if k in ("thiefsgloves", "thiefsglovesradiant")), None)
+        if tg is not None:
+            norm_keys = [tg]
         with self._lock:
             used_slots = {int(it.get("slot", i)) for i, it in enumerate(self.item_bench)}
             added_any = False
-            for raw_ik in item_keys:
-                ik = normalize_item_key(raw_ik)
-                if not ik:
-                    continue
+            for ik in norm_keys:
                 free_s = next((s for s in range(10) if s not in used_slots), None)
                 if free_s is not None:
                     used_slots.add(free_s)
@@ -469,18 +480,20 @@ class TFTGameStateTracker:
                 self._touch_domain("item_bench")
 
     def reconcile_vision_board(self, visible_hexes: List[Tuple[int, int]], capture_ts: Optional[float] = None) -> None:
-        """During planning phase, clear tracked board units absent for 2 consecutive vision ticks."""
+        """During planning phase, clear tracked board units absent for consecutive vision ticks (3 ticks if empty)."""
         with self._lock:
             if self.in_combat or self._is_stale("board", capture_ts):
                 return
             vis = set(visible_hexes)
+            # Require 3 missing ticks when vision suddenly reports 0 units (guards post-combat return animation!)
+            req_ticks = 3 if (not vis and len(self.board) >= 2) else 2
             to_remove = []
             for rc, unit in self.board.items():
                 if rc in vis:
                     unit.missing_ticks = 0
                 else:
                     unit.missing_ticks += 1
-                    if unit.missing_ticks >= 2:
+                    if unit.missing_ticks >= req_ticks:
                         to_remove.append(rc)
             for rc in to_remove:
                 del self.board[rc]
@@ -494,12 +507,17 @@ class TFTGameStateTracker:
         occupied_bench_slots: List[int],
         champ_roles: Optional[Dict[str, str]] = None,
         capture_ts: Optional[float] = None,
+        eog_version: Optional[float] = None,
     ) -> None:
         """Reconcile live vision HP-bar hexes/bench slots with TFTEoGStats.json boardPieces so FSM Planner sees real units."""
         with self._lock:
             if self.in_combat:
                 return
             roles = champ_roles or {}
+            eog_advanced = (eog_version is None) or (float(eog_version) != self._last_eog_version)
+            if eog_version is not None and float(eog_version) != self._last_eog_version:
+                self._last_eog_version = float(eog_version)
+                self._item_mutated_units.clear()
 
             # 1) Sync Bench slots from bench_scan_rect green HP bars (guarded by bench freshness)
             if not self._is_stale("bench", capture_ts):
@@ -552,7 +570,9 @@ class TFTGameStateTracker:
                                     break
                                 matched_eu = eog_list.pop(0)
                                 self.board[rc].star = matched_eu["star"]
-                                self.board[rc].items = list(matched_eu["items"])
+                                # Never clobber mid-round removed/equipped items with stale same-round TFTEoGStats.json!
+                                if eog_advanced or rc not in self._item_mutated_units:
+                                    self.board[rc].items = list(matched_eu["items"])
 
                     rem_eog: List[Dict[str, Any]] = []
                     for ek_list in eog_by_key.values():
@@ -588,7 +608,13 @@ class TFTGameStateTracker:
     def _recount_equipped(self) -> None:
         counts: Dict[str, int] = {}
         for u in list(self.board.values()) + list(self.bench.values()):
-            for it in u.items:
+            norm_u = [normalize_item_key(x) for x in u.items if normalize_item_key(x)]
+            # Thief's Gloves rolls 2 temporary items each round — only count the Gloves itself in permanent equipped_counts!
+            tg = next((k for k in norm_u if k in ("thiefsgloves", "thiefsglovesradiant")), None)
+            if tg is not None:
+                counts[tg] = counts.get(tg, 0) + 1
+                continue
+            for it in norm_u:
                 counts[it] = counts.get(it, 0) + 1
         self.equipped_counts = counts
 

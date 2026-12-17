@@ -297,13 +297,15 @@ class TFTAutoROI:
         arena_center_pt = (int(round(cx)), int(round(top + 560.0 * board_scale)))
         inspect_close_pt = (int(round(left + 28.0 * hud_scale)), int(round(top + 28.0 * hud_scale)))
 
-        # Stage header top-center (live-verified: '2-2' spans dx_ref=-205..-133, y_ref=4..42)
+        # Stage header top-center (live-verified: '2-2'/'3-2' spans dx_ref=-205..-133, timer digits '17'/'5'/'28' span +165..+224 excl. '^')
         stage_rect = top_hud_rect(-205, 4, 76, 38)
+        timer_rect = top_hud_rect(165, 4, 60, 38)
 
-        # Board + Bench + Combat unified scan boxes (separate board y=150..675 from bench y=675..835!)
+        # Board + Bench + Combat unified scan boxes
+        # Combat scan starts at y_ref=68 (~76px @1920x1200) to catch 100% of enemy backline red HP bars (y=90..117)!
         board_scan_rect = arena_rect(-620, 150, 1240, 525)
         bench_scan_rect = arena_rect(-620, 675, 1240, 160)
-        combat_scan_rect = arena_rect(-620, 150, 1240, 540)
+        combat_scan_rect = arena_rect(-620, 68, 1240, 622)
 
         board_hexes = self.compute_board_hexes(left, top, width, height)
         bench_slots = self.compute_bench_slots(left, top, width, height)
@@ -331,6 +333,7 @@ class TFTAutoROI:
             "arena_center_pt": arena_center_pt,
             "inspect_close_pt": inspect_close_pt,
             "stage_rect": stage_rect,
+            "timer_rect": timer_rect,
             "board_scan_rect": board_scan_rect,
             "bench_scan_rect": bench_scan_rect,
             "combat_scan_rect": combat_scan_rect,

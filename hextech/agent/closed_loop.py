@@ -60,6 +60,7 @@ class ClosedLoopExecutor:
         self.last_scout_ts: float = 0.0
         self.rerolled_aug_slots: set[int] = set()
         self._swap_cooldowns: Dict[Tuple[Tuple[int, int], Tuple[int, int]], float] = {}
+        self._remover_cooldowns: Dict[Tuple[str, Any], float] = {}
         self.history: List[ActionResult] = []
         self._fail_counts: Dict[str, int] = {}
         self._cooldowns: Dict[str, float] = {}
@@ -108,6 +109,7 @@ class ClosedLoopExecutor:
         self.last_scout_ts = 0.0
         self.rerolled_aug_slots.clear()
         self._swap_cooldowns.clear()
+        self._remover_cooldowns.clear()
         self._fail_counts.clear()
         self._cooldowns.clear()
         self.history.clear()
@@ -135,6 +137,13 @@ class ClosedLoopExecutor:
     def record_success(self, signature: str) -> None:
         self._fail_counts.pop(signature, None)
         self._cooldowns.pop(signature, None)
+
+    def get_remover_cooldown_locs(self, now: Optional[float] = None) -> set[Tuple[str, Any]]:
+        t = time.time() if now is None else now
+        expired = [k for k, exp in self._remover_cooldowns.items() if t >= exp]
+        for k in expired:
+            del self._remover_cooldowns[k]
+        return set(self._remover_cooldowns.keys())
 
     def _record_history(self, result: ActionResult) -> ActionResult:
         self.history.append(result)
@@ -378,6 +387,8 @@ class ClosedLoopExecutor:
                     "label": action.label,
                     "status": result.status,
                     "verified": result.verified,
+                    "detail": result.detail,
+                    "latency_ms": result.latency_ms,
                 })
             except Exception:
                 pass
@@ -728,15 +739,24 @@ class ClosedLoopExecutor:
             # H1: Do NOT delete/shift stacked consumable slot!
             if slot_idx >= 0 and not self._is_item_slot_stacked(slot_idx):
                 self.state.consume_item_slots([slot_idx])
-            removed_items = self.state.clear_unit_items(str(p.get("zone", "board")), p.get("loc"))
-            if removed_items:
+            r_zone = str(p.get("zone", "board"))
+            r_loc = p.get("loc")
+            r_loc_norm = (int(r_loc[0]), int(r_loc[1])) if (r_zone == "board" and isinstance(r_loc, (list, tuple)) and len(r_loc) == 2) else r_loc
+            self._remover_cooldowns[(r_zone, r_loc_norm)] = time.time() + 35.0
+            removed_items = self.state.clear_unit_items(r_zone, r_loc)
+            # In headless sim (_grab_fn is None), return items immediately; in live vision, let ItemBenchScanner sync true slots!
+            if removed_items and self._grab_fn is None:
                 self.state.return_items_to_bench(removed_items)
         elif at == ActionType.USE_REFORGER:
             slot_idx = int(p.get("slot_idx", -1))
             # H1: Do NOT delete/shift stacked consumable slot!
             if slot_idx >= 0 and not self._is_item_slot_stacked(slot_idx):
                 self.state.consume_item_slots([slot_idx])
-            self.state.clear_unit_items(str(p.get("zone", "board")), p.get("loc"))
+            r_zone = str(p.get("zone", "board"))
+            r_loc = p.get("loc")
+            r_loc_norm = (int(r_loc[0]), int(r_loc[1])) if (r_zone == "board" and isinstance(r_loc, (list, tuple)) and len(r_loc) == 2) else r_loc
+            self._remover_cooldowns[(r_zone, r_loc_norm)] = time.time() + 35.0
+            self.state.clear_unit_items(r_zone, r_loc)
         elif at == ActionType.OPEN_ANVIL:
             slot_idx = int(p.get("slot_idx", -1))
             if slot_idx >= 0:

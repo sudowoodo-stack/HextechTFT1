@@ -155,12 +155,16 @@ class TacticalFSMPlanner:
         item_key: str = "",
     ) -> Optional[Tuple[int, int]]:
         """Find the best board unit (rc) eligible to receive an item or 2-component craft."""
-        item_role = ITEM_ROLE_MAP.get(normalize_item_key(item_key), "") if item_key else ""
+        norm_ik = normalize_item_key(item_key) if item_key else ""
+        requires_empty_slots = norm_ik in ("thiefsgloves", "thiefsglovesradiant")
+        item_role = ITEM_ROLE_MAP.get(norm_ik, "") if norm_ik else ""
         exact: List[Tuple[Tuple[int, int, int], Tuple[int, int]]] = []
         fallback: List[Tuple[Tuple[int, int, int, int, int], Tuple[int, int]]] = []
         for rc_str, u in board.items():
             raw_items = u.get("items") or []
             norm_items = [normalize_item_key(x) for x in raw_items if normalize_item_key(x)]
+            if requires_empty_slots and len(norm_items) > 0:
+                continue
             loose_items = [x for x in norm_items if x in BASE_COMPONENTS_VI]
             has_matching_loose = 1 if (allowed_loose and any(x in allowed_loose for x in loose_items)) else 0
 
@@ -229,6 +233,8 @@ class TacticalFSMPlanner:
         allow_carousel_fallback: bool = True,
         anvil_opening_wait: bool = False,
         overall_win_chance: float = 50.0,
+        remover_cooldown_locs: Optional[Set[Tuple[str, Any]]] = None,
+        round_timer_s: Optional[int] = None,
     ) -> List[AgentAction]:
         state_dict = state.to_dict()
         stage = str(state_dict.get("stage") or "2-1")
@@ -774,18 +780,20 @@ class TacticalFSMPlanner:
                     )
                     break
 
-            # D6) Consumables: Magnetic Remover & Reforger (C2: physical slot index!)
+            # D6) Consumables: Magnetic Remover & Reforger (C2: physical slot index + per-unit cooldown + TG 0-item rule!)
             emitted_remover = False
             emitted_reforger = False
+            rem_cd = remover_cooldown_locs or set()
             for i_idx, it in enumerate(item_bench):
                 phys_slot = int(it.get("slot", i_idx))
                 ik = normalize_item_key(it.get("key", ""))
                 if ik == "magneticremover" and not emitted_remover:
-                    # Collect on-board target units with free item slots + their exact BIS items & roles
-                    board_targets_open: List[Tuple[str, str, Set[str]]] = []
+                    # Collect on-board target units with free item slots + item count + exact BIS & role
+                    board_targets_open: List[Tuple[str, str, Set[str], int]] = []
                     for bu in board.values():
                         bk = normalize_champ_key(bu.get("key", ""))
-                        if bk and bk in target_set and len(bu.get("items") or []) < 3:
+                        b_nitems = len(bu.get("items") or [])
+                        if bk and bk in target_set and b_nitems < 3:
                             ch_b = self.db.champions.get(bk)
                             b_role = ch_b.role if ch_b else ""
                             bis_for_b = {
@@ -793,39 +801,49 @@ class TacticalFSMPlanner:
                                 for x in ((target_comp.items or {}).get(bk) or [])
                                 if normalize_item_key(x)
                             } if target_comp else set()
-                            board_targets_open.append((bk, b_role, bis_for_b))
+                            board_targets_open.append((bk, b_role, bis_for_b, b_nitems))
 
                     if board_targets_open:
                         remover_target: Optional[Tuple[str, Any, Dict[str, Any]]] = None
                         # Prefer stripping benched non-target holders first (zero risk of re-equip ping-pong)
                         for b_str, u in bench.items():
+                            loc_b = int(b_str)
+                            if ("bench", loc_b) in rem_cd:
+                                continue
                             held = u.get("items") or []
                             uk = normalize_champ_key(u.get("key", ""))
                             if uk not in target_set and len(held) >= 1:
-                                remover_target = ("bench", int(b_str), u)
+                                remover_target = ("bench", loc_b, u)
                                 break
-                        # On-board non-target holders: strip ONLY if an on-board target unit wants >=1 held item
-                        # (prevents Remover <-> Equip ping-pong when no target unit on board matches the item!)
+                        # On-board non-target holders: strip ONLY if an on-board target unit wants >=1 REAL held item
+                        # (Thief's Gloves only stripped if a target unit has 0 items; never count TG temp bonus items!)
                         if remover_target is None:
                             for rc_str, u in board.items():
+                                r0, c0 = map(int, rc_str.split(","))
+                                if ("board", (r0, c0)) in rem_cd:
+                                    continue
                                 held_raw = u.get("items") or []
                                 uk = normalize_champ_key(u.get("key", ""))
                                 if uk in target_set or not held_raw:
                                     continue
                                 held_norm = [normalize_item_key(x) for x in held_raw if normalize_item_key(x)]
+                                tg_key = next((x for x in held_norm if x in ("thiefsgloves", "thiefsglovesradiant")), None)
+                                real_held = [tg_key] if tg_key is not None else held_norm
                                 wanted_by_target = False
-                                for h_ik in held_norm:
+                                for h_ik in real_held:
                                     if h_ik in BASE_COMPONENTS_VI:
                                         continue
+                                    is_tg = h_ik in ("thiefsgloves", "thiefsglovesradiant")
                                     h_role = ITEM_ROLE_MAP.get(h_ik, "")
-                                    for _bk, b_role, bis_for_b in board_targets_open:
+                                    for _bk, b_role, bis_for_b, b_nitems in board_targets_open:
+                                        if is_tg and b_nitems > 0:
+                                            continue
                                         if h_ik in bis_for_b or (h_role and (h_role == b_role or h_role == "flex")):
                                             wanted_by_target = True
                                             break
                                     if wanted_by_target:
                                         break
                                 if wanted_by_target:
-                                    r0, c0 = map(int, rc_str.split(","))
                                     remover_target = ("board", (r0, c0), u)
                                     break
                         if remover_target is not None:
@@ -847,9 +865,11 @@ class TacticalFSMPlanner:
                         for lst in target_comp.items.values():
                             bis_all.update(normalize_item_key(x) for x in lst)
                     for rc_str, u in board.items():
+                        r0, c0 = map(int, rc_str.split(","))
+                        if ("board", (r0, c0)) in rem_cd:
+                            continue
                         held = [normalize_item_key(x) for x in (u.get("items") or [])]
                         if held and bis_all and all(x not in bis_all and x not in BASE_COMPONENTS_VI for x in held):
-                            r0, c0 = map(int, rc_str.split(","))
                             raw_actions.append(
                                 AgentAction(
                                     action_type=ActionType.USE_REFORGER,
@@ -1217,7 +1237,8 @@ class TacticalFSMPlanner:
                     )
 
             is_bench_full = (len(bench) >= 9) or (bench_full_hint and len(bench) >= 7)
-            do_roll, roll_reason = RollPlanner.should_roll(
+            timer_too_low_to_roll = (active_phase == "planning" and round_timer_s is not None and round_timer_s <= 3)
+            do_roll, roll_reason = (False, "Sắp hết giờ chuẩn bị (<=3s)") if timer_too_low_to_roll else RollPlanner.should_roll(
                 stage,
                 level,
                 gold,

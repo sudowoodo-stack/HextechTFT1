@@ -770,7 +770,68 @@ def test_round1_round2_regressions(db: MetaTFTDatabase) -> None:
     piv = DynamicCompSelector(db).find_auto_pivot(sample_comp, fake_lobby, {"board": {}, "bench": {}, "item_bench": [], "augments": []}, "2-6", pivots_used=0)
     assert piv is None or piv[0].title != sample_comp.title
 
-    print("[PASS] Round 1 & Round 2 Regression Suite (39 sorted recipes, DND cold-start/F3, Armory, Carousel, OCR spike, BUY_XP diff, Reforger)")
+    # 9) Live-Match Round 3 Regressions: Thief's Gloves rule, stale-EoG item protection, Stage X-4 Carousel, 3-tick empty board guard, remover cooldown & timer guard
+    # Thief's Gloves MUST be blocked on an itemized unit (0-item rule!)
+    tg_state = {
+        "gold": 20,
+        "level": 6,
+        "board": {
+            "0,2": {"key": "kennen", "star": 2, "items": ["sunfirecape"]},
+            "0,4": {"key": "jax", "star": 2, "items": []},
+        },
+        "bench": {},
+        "item_bench": [{"slot": 0, "key": "thiefsgloves"}],
+    }
+    assert ActionInvariantValidator.validate(
+        AgentAction(ActionType.EQUIP_ITEM, {"slot_idx": 0, "item_key": "thiefsgloves", "zone": "board", "loc": (0, 2)}),
+        "planning", tg_state, 6
+    )[0] is False
+    assert ActionInvariantValidator.validate(
+        AgentAction(ActionType.EQUIP_ITEM, {"slot_idx": 0, "item_key": "thiefsgloves", "zone": "board", "loc": (0, 4)}),
+        "planning", tg_state, 6
+    )[0] is True
+
+    # Thief's Gloves temp bonus items filtered from equipped_counts & return_items_to_bench + stale-EoG item protection!
+    st_tg = TFTGameStateTracker()
+    st_tg.update_hud(stage="4-1", level=6, gold=50, in_combat=False)
+    st_tg.set_board_unit(0, 2, "taric", star=2, items=["thiefsgloves", "needlesslylargerod", "titansresolve"])
+    assert st_tg.equipped_counts == {"thiefsgloves": 1}, f"TG bonus items leaked into equipped_counts: {st_tg.equipped_counts}"
+    eog_snap = [{"key": "taric", "tier": 2, "items": ["thiefsgloves", "needlesslylargerod", "titansresolve"]}]
+    st_tg.sync_live_board_and_bench([(0, 2)], eog_snap, [], eog_version=972.0)
+    stripped = st_tg.clear_unit_items("board", (0, 2))
+    st_tg.return_items_to_bench(stripped)
+    assert [it["key"] for it in st_tg.item_bench] == ["thiefsgloves"], f"TG bonus items leaked onto bench: {st_tg.item_bench}"
+    # Same-round stale EoG (eog_version=972.0) MUST NOT restore removed items back onto Taric!
+    st_tg.sync_live_board_and_bench([(0, 2)], eog_snap, [], eog_version=972.0)
+    assert st_tg.board[(0, 2)].items == [], "Stale same-round EoG restored removed items onto Taric!"
+    # New round EoG (eog_version=1030.0) refreshes cleanly
+    st_tg.sync_live_board_and_bench([(0, 2)], eog_snap, [], eog_version=1030.0)
+    assert len(st_tg.board[(0, 2)].items) == 3
+
+    # Empty-board 3-tick post-combat return guard (2 empty ticks must NOT wipe 2+ board units!)
+    st_tg.set_board_unit(0, 4, "jax", star=2)
+    st_tg.reconcile_vision_board([])
+    st_tg.reconcile_vision_board([])
+    assert len(st_tg.board) == 2, "2 empty vision ticks prematurely wiped board during post-combat return!"
+    st_tg.reconcile_vision_board([])
+    assert len(st_tg.board) == 0
+
+    # Stage 3-4 / 2-4 / 1-1 Carousel phase detection even when TFT.log says planning
+    runner.state.reset()
+    runner.live_pool.phase = "planning"
+    runner.state.update_hud(stage="3-4", in_combat=False)
+    assert runner._compute_active_phase() == "carousel", "Stage 3-4 must be detected as carousel!"
+    runner.state.update_hud(stage="3-5", in_combat=False)
+    assert runner._compute_active_phase() == "planning"
+    assert ShopTemplateScanner.is_shop_hud_visible(np.full((70, 190, 3), (40, 140, 60), dtype=np.uint8), None) is False
+
+    # Round timer <= 3s skips low-priority ROLL_SHOP
+    st_tm = TFTGameStateTracker()
+    st_tm.update_hud(stage="4-2", level=8, gold=56, hp=75, shop=[None] * 5)
+    p_low_t = runner.fsm_planner.plan(st_tm, win, target_comp=sample_comp, phase="planning", round_timer_s=2)
+    assert not any(a.action_type == ActionType.ROLL_SHOP for a in p_low_t), "Should not roll with <=3s left on planning timer!"
+
+    print("[PASS] Round 1, Round 2 & Live-Match Round 3 Regression Suite (39 sorted recipes, DND, Armory, Carousel, TG rule, stale-EoG, timer)")
 
 
 def render_ui_snapshots(db: MetaTFTDatabase) -> None:

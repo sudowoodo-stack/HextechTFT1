@@ -182,11 +182,23 @@ class ActionInvariantValidator:
                 if (u.get("items") or []) and not allow_item_holder:
                     return False, f"Bảo vệ tướng đang cầm đồ ({u.get('key')}) — cấm bán!"
 
-        # 5) Item slot bounds & Magnetic Remover item-bench overflow guard (max 10 slots!)
+        # 5) Item slot bounds, Thief's Gloves empty-unit rule & Magnetic Remover item-bench overflow guard (max 10 slots!)
         elif at in (ActionType.EQUIP_ITEM, ActionType.OPEN_ANVIL):
             slot_idx = int(p.get("slot_idx", -1))
             if not (0 <= slot_idx <= 9):
                 return False, f"Ô kho đồ không hợp lệ: {slot_idx}"
+            if at == ActionType.EQUIP_ITEM:
+                ik_eq = str(p.get("item_key") or "").lower().replace("_", "").replace(" ", "")
+                if ik_eq in ("thiefsgloves", "thiefsglovesradiant"):
+                    zone = p.get("zone", "board")
+                    loc = p.get("loc")
+                    u = (
+                        board.get(f"{loc[0]},{loc[1]}")
+                        if (zone == "board" and isinstance(loc, (list, tuple)) and len(loc) == 2)
+                        else bench.get(str(loc))
+                    )
+                    if u and (u.get("items") or []):
+                        return False, "Găng Đạo Tặc chỉ lắp được lên tướng chưa có trang bị nào (0/3 đồ)!"
         elif at == ActionType.CRAFT_BIS_PAIR:
             sa = int(p.get("slot_a", -1))
             sb = int(p.get("slot_b", -1))

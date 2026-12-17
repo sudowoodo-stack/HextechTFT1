@@ -122,6 +122,7 @@ class BotRunner(QObject):
         self._carousel_clicked_since_tac: bool = False
         self._auto_started_by_xa: bool = False
         self._lobby_exit_streak: int = 0
+        self._round_timer_s: Optional[int] = None
         self._overall_win_chance: float = 50.0
         self._pivots_used: int = 0
         self._last_fg_pair: Optional[Tuple[bool, bool]] = None
@@ -165,6 +166,7 @@ class BotRunner(QObject):
         self._carousel_barrier_until = 0.0
         self._carousel_clicked_since_tac = False
         self._lobby_exit_streak = 0
+        self._round_timer_s = None
         self._overall_win_chance = 50.0
         self._pivots_used = 0
         self._latest_orbs_xy = []
@@ -605,7 +607,9 @@ class BotRunner(QObject):
 
     def _compute_active_phase(self) -> str:
         lp_phase = self.live_pool.phase
-        if lp_phase == "carousel":
+        st_pair = parse_stage(self.state.stage)
+        # UE 5.7 TFT.log logs DraftDeparture (carousel end) but not DraftArrival; Stage 1-1 & X-4 are Carousel rounds!
+        if lp_phase == "carousel" or (st_pair is not None and (st_pair == (1, 1) or (st_pair[0] >= 2 and st_pair[1] == 4))):
             return "carousel"
         if self.state.in_combat or lp_phase == "combat":
             return "combat"
@@ -742,6 +746,8 @@ class BotRunner(QObject):
             anvil_opening_wait=anvil_wait,
             overall_win_chance=self._overall_win_chance,
             allow_scout_in_combat=False,
+            remover_cooldown_locs=self.agent_executor.get_remover_cooldown_locs(),
+            round_timer_s=self._round_timer_s,
         )
         return planned, eff_max_board
     def _get_active_shop_and_gold_rects(self, win: Dict[str, Any]) -> Tuple[List[int], List[List[int]], List[int]]:
@@ -805,6 +811,7 @@ class BotRunner(QObject):
         last_roll_ts = 0.0
         last_orb_ts = 0.0
         last_agent_step_ts = 0.0
+        last_hud_ocr_ts = 0.0
         was_tft_fg = False
 
         while not self._stop_event.is_set():
@@ -845,24 +852,27 @@ class BotRunner(QObject):
                 eff_win = self._make_effective_window(win)
                 shop_rect, shop_slots, gold_rect = self._get_active_shop_and_gold_rects(win)
 
-                # Read Gold & Level cleanly (reject all-black frames; route Level through 2-frame spike guard!)
+                # Throttle Gold & Level ONNX OCR (~2Hz planning, ~0.5Hz combat, 0Hz while user busy) -> 15x lower CPU!
                 cap_now = time.time()
-                if self.cfg.auto_roi_standalone:
-                    gold_wide_img = grab_region_bgr(win["gold_wide_rect"], reject_black=True)
-                    gold = self.ocr.read_gold_with_coin_anchor(gold_wide_img) if gold_wide_img is not None else None
-                else:
-                    gold_img = grab_region_bgr(gold_rect, reject_black=True)
-                    gold = self.ocr.read_gold(gold_img) if gold_img is not None else None
-                if gold is not None:
-                    self.current_gold = gold
-                    self._last_gold_ok_ts = cap_now
-                    self.state.update_hud(gold=gold, capture_ts=cap_now)
+                ocr_interval = 1.8 if self.state.in_combat else 0.45
+                if (cap_now - last_hud_ocr_ts) >= ocr_interval and not self.controller.is_user_busy():
+                    last_hud_ocr_ts = cap_now
+                    if self.cfg.auto_roi_standalone:
+                        gold_wide_img = grab_region_bgr(win["gold_wide_rect"], reject_black=True)
+                        gold = self.ocr.read_gold_with_coin_anchor(gold_wide_img) if gold_wide_img is not None else None
+                    else:
+                        gold_img = grab_region_bgr(gold_rect, reject_black=True)
+                        gold = self.ocr.read_gold(gold_img) if gold_img is not None else None
+                    if gold is not None:
+                        self.current_gold = gold
+                        self._last_gold_ok_ts = cap_now
+                        self.state.update_hud(gold=gold, capture_ts=cap_now)
 
-                lvl_img = grab_region_bgr(win["level_rect"], reject_black=True)
-                lvl = self.ocr.read_level(lvl_img) if lvl_img is not None else None
-                if lvl is not None:
-                    self.state.update_hud(level=lvl, capture_ts=cap_now)
-                    self.current_level = self.state.level
+                    lvl_img = grab_region_bgr(win["level_rect"], reject_black=True)
+                    lvl = self.ocr.read_level(lvl_img) if lvl_img is not None else None
+                    if lvl is not None:
+                        self.state.update_hud(level=lvl, capture_ts=cap_now)
+                        self.current_level = self.state.level
 
                 # Mode A: Unified 26-Op Computer-Use Closed-Loop Autoplay (requires BOTH auto_running & agent_autoplay_enabled!)
                 if self.auto_running and self.agent_autoplay_enabled and not self.xa_running:
@@ -870,29 +880,39 @@ class BotRunner(QObject):
                     if (now - last_agent_step_ts) >= max(0.28, self.cfg.roll_delay_ms / 1000.0):
                         # Advance tick timestamp immediately to prevent busy-spin when nothing to do!
                         last_agent_step_ts = now
-
-                        # Fresh live Shop + Sell-Banner + Shop-Lock scan before planning
-                        shop_bgr = grab_region_bgr(shop_rect, reject_black=True)
-                        sell_banner_active = bool(shop_bgr is not None and ShopTemplateScanner.is_sell_banner(shop_bgr))
-                        if shop_bgr is not None and not sell_banner_active:
-                            hits = self.shop_scanner.scan_shop(
-                                shop_bgr,
-                                target_keys=None,
-                                threshold=self.cfg.match_threshold,
-                                use_nameplate_ocr=True,
-                            )
-                            curr_keys = [h[0] if h else None for h in hits]
-                            self._last_shop_keys = curr_keys
-                            self.state.update_hud(shop=curr_keys)
-
-                        lock_rect = win.get("shop_lock_rect")
-                        if lock_rect:
-                            lock_bgr = grab_region_bgr(lock_rect, reject_black=True)
-                            if lock_bgr is not None:
-                                self.agent_executor.shop_locked = ShopTemplateScanner.is_shop_locked(lock_bgr)
-
                         phase = self._compute_active_phase()
                         _targets_s, comp_snap = self._get_targets_snapshot()
+
+                        # Verify Shop HUD is actually visible (hides during Carousel / Loading screens -> 0 false buys!)
+                        shop_hud_visible = True
+                        if phase == "carousel":
+                            shop_hud_visible = False
+                        elif win.get("xp_btn_rect") and win.get("roll_btn_rect"):
+                            xp_b = grab_region_bgr(win["xp_btn_rect"], reject_black=True)
+                            rl_b = grab_region_bgr(win["roll_btn_rect"], reject_black=True)
+                            shop_hud_visible = ShopTemplateScanner.is_shop_hud_visible(xp_b, rl_b)
+
+                        # Fresh live Shop + Sell-Banner + Shop-Lock scan before planning (only when Shop HUD visible!)
+                        sell_banner_active = not shop_hud_visible
+                        if shop_hud_visible:
+                            shop_bgr = grab_region_bgr(shop_rect, reject_black=True)
+                            sell_banner_active = bool(shop_bgr is not None and ShopTemplateScanner.is_sell_banner(shop_bgr))
+                            if shop_bgr is not None and not sell_banner_active:
+                                hits = self.shop_scanner.scan_shop(
+                                    shop_bgr,
+                                    target_keys=None,
+                                    threshold=self.cfg.match_threshold,
+                                    use_nameplate_ocr=True,
+                                )
+                                curr_keys = [h[0] if h else None for h in hits]
+                                self._last_shop_keys = curr_keys
+                                self.state.update_hud(shop=curr_keys)
+
+                            lock_rect = win.get("shop_lock_rect")
+                            if lock_rect:
+                                lock_bgr = grab_region_bgr(lock_rect, reject_black=True)
+                                if lock_bgr is not None:
+                                    self.agent_executor.shop_locked = ShopTemplateScanner.is_shop_locked(lock_bgr)
 
                         # Fast post-Anvil Armory scan (0.45s after OPEN_ANVIL) so PICK_ARMORY fires without delay
                         if now < self._anvil_opened_until and (now - self._anvil_opened_ts) >= 0.45 and not self._latest_armory_items:
@@ -1212,8 +1232,12 @@ class BotRunner(QObject):
                             cy0 = max(0, r[1] - win["top"])
                             return win_bgr[cy0 : cy0 + r[3], cx0 : cx0 + r[2]]
 
-                        # Passive HUD OCR (Stage, Gold, Level, XP) with capture_ts freshness & 2-frame spike guard!
+                        # Passive HUD OCR (Stage, Timer, Gold, Level, XP) with capture_ts freshness & 2-frame spike guard!
                         st_val = self.ocr.read_stage(_crop(win["stage_rect"]))
+                        if win.get("timer_rect"):
+                            t_val = self.ocr.read_round_timer(_crop(win["timer_rect"]))
+                            if t_val is not None:
+                                self._round_timer_s = t_val
                         cxp, mxp = self.ocr.read_xp(_crop(win["xp_rect"]))
                         g_val = None
                         l_val = None
@@ -1236,10 +1260,16 @@ class BotRunner(QObject):
                         if g_val is not None or l_val is not None:
                             self._emit_status()
 
-                        # Passive Armory / Anvil Modal Scan (4-slot & 5-slot, planning only)
+                        # Passive Armory / Anvil Modal Scan (4-slot & 5-slot, planning only, NEVER on Stage 1-1 / Carousel!)
+                        cur_phase_arm = self._compute_active_phase()
                         armory_hint = self.riot.read_armory_modal_hint(max_age_s=20.0)
                         anvil_pending = bool(now < self._anvil_opened_until or armory_hint is True)
-                        if not self.state.in_combat and now >= self._armory_suppress_until and (anvil_pending or (now - last_armory_scan) >= 1.2):
+                        if (
+                            cur_phase_arm == "planning"
+                            and self.state.stage != "1-1"
+                            and now >= self._armory_suppress_until
+                            and (anvil_pending or (now - last_armory_scan) >= 1.2)
+                        ):
                             last_armory_scan = now
                             armory_found = self.item_scanner.scan_armory_modal(win_bgr, eff_win, anvil_pending=anvil_pending)
                             if armory_found:
@@ -1318,7 +1348,12 @@ class BotRunner(QObject):
                                     eog_units = list(me_pl.units)
                             champ_roles = {k: ch.role for k, ch in self.db.champions.items()}
                             self.state.sync_live_board_and_bench(
-                                occ_hexes, eog_units, occ_bench, champ_roles, capture_ts=cap_ts
+                                occ_hexes,
+                                eog_units,
+                                occ_bench,
+                                champ_roles,
+                                capture_ts=cap_ts,
+                                eog_version=self.live_pool.game_length_s if eog_units else None,
                             )
 
                         # Live 3-Augment OCR (planning only, requires >=2 DB matches >=0.55 to reject combat noise!)

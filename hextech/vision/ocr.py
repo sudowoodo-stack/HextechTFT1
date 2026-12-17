@@ -368,6 +368,13 @@ class TFTOcrEngine:
                 tokens.append(t)
         return " ".join(tokens)
 
+    def read_round_timer(self, bgr: np.ndarray) -> Optional[int]:
+        """Read UE 5.7 top-center round countdown seconds (0..60) from timer_rect."""
+        val = self.read_gold(bgr)
+        if val is not None and 0 <= val <= 60:
+            return val
+        return None
+
     def read_shop_card_name(
         self,
         slot_bgr: np.ndarray,
