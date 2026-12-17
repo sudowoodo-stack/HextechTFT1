@@ -340,10 +340,13 @@ class HextechMainWindow(QMainWindow):
 
         self._build_ui()
         self._connect_signals()
+        self._apply_safe_mode_ui(self.cfg.safe_copilot_mode)
 
     def attach_overlays(self, floating_overlay, hud_manager) -> None:
         self.floating_overlay = floating_overlay
         self.hud_manager = hud_manager
+        if self.floating_overlay:
+            self.floating_overlay.set_safe_mode_visual(self.cfg.safe_copilot_mode)
 
     # ---- Layout ----
     def _build_ui(self) -> None:
@@ -364,23 +367,31 @@ class HextechMainWindow(QMainWindow):
         lay.setContentsMargins(14, 14, 14, 14)
         lay.setSpacing(10)
 
-        # Card 1: Edition / Status Card (open clean-room edition — replaces key timer card cleanly)
+        # Card 1: Edition / Safe Co-Pilot Mode Card
         ed_card = QFrame()
         ed_card.setObjectName("glass_card")
         el = QVBoxLayout(ed_card)
-        el.setContentsMargins(14, 12, 14, 12)
-        el.setSpacing(3)
-        ed_tag = QLabel("HEXTECH TFT  •  OPEN EDITION")
-        ed_tag.setStyleSheet("font-size: 10px; font-weight: 800; color: #38BDF8; letter-spacing: 0.8px;")
-        ed_main = QLabel(f"MÙA {self.cfg.season}  •  ĐẦY ĐỦ TÍNH NĂNG")
+        el.setContentsMargins(14, 11, 14, 11)
+        el.setSpacing(5)
+        self.ed_tag = QLabel("🛡️ SAFE CO-PILOT  •  CHỈ ĐỌC (0 INPUT)")
+        self.ed_tag.setStyleSheet("font-size: 10px; font-weight: 900; color: #34D399; letter-spacing: 0.6px;")
+        ed_main = QLabel(f"HEXTECH TFT  •  MÙA {self.cfg.season}")
         ed_main.setStyleSheet("font-size: 15px; font-weight: 900; color: #F8FAFC;")
         ocr_tag = "ddddocr VI/EN ✓" if self.runner.ocr.has_ddddocr else "Template OCR"
         adm_tag = " • Admin" if is_current_process_admin() else ""
         ed_sub = QLabel(f"Auto-ROI UE5 • {ocr_tag}{adm_tag}")
         ed_sub.setStyleSheet("font-size: 10px; color: #64748B;")
-        el.addWidget(ed_tag)
+        el.addWidget(self.ed_tag)
         el.addWidget(ed_main)
         el.addWidget(ed_sub)
+
+        self.row_safe_mode = ToggleRow(
+            "🛡️ Safe Co-Pilot (Khóa Auto)",
+            self.cfg.safe_copilot_mode,
+            tooltip="Khóa cứng 100% thao tác chuột/phím tự động — chỉ chạy Overlay, HUD, Bể 8 nhà & Gợi ý (an toàn cho tài khoản chính).",
+        )
+        self.row_safe_mode.switch.toggled.connect(self._on_safe_mode_toggled)
+        el.addWidget(self.row_safe_mode)
         lay.addWidget(ed_card)
 
         # Card 2: Riot Client Status + Auto Accept / Auto Match Toggle Switches
@@ -1028,6 +1039,69 @@ class HextechMainWindow(QMainWindow):
         self._on_sync_done(True, f"Đã cập nhật đội hình trong game (Mùa {self.cfg.season}).")
 
     # ---- Sidebar Callbacks ----
+    def _on_safe_mode_toggled(self, checked: bool) -> None:
+        if not checked:
+            reply = QMessageBox.warning(
+                self,
+                "⚠️ Mở khóa chế độ Auto (Có thao tác chuột/phím)",
+                "Tắt Safe Co-Pilot sẽ mở khóa các tính năng tự bấm chuột & bàn phím (F2 Auto mua, F3 Xả vàng, F4 Tự roll, F10 Đảo bài).\n\n"
+                "Riot Games cấm phần mềm tự động hóa và Vanguard có thể phát hiện input tổng hợp dẫn đến khóa tài khoản.\n\n"
+                "Bạn có chắc chắn muốn tắt Safe Co-Pilot không?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                self.row_safe_mode.switch.blockSignals(True)
+                self.row_safe_mode.switch.setChecked(True)
+                self.row_safe_mode.switch.blockSignals(False)
+                return
+        self.runner.set_safe_copilot_mode(checked)
+        self._apply_safe_mode_ui(checked)
+
+    def _apply_safe_mode_ui(self, safe: bool) -> None:
+        if safe:
+            self.ed_tag.setText("🛡️ SAFE CO-PILOT  •  CHỈ ĐỌC (0 INPUT)")
+            self.ed_tag.setStyleSheet("font-size: 10px; font-weight: 900; color: #34D399; letter-spacing: 0.6px;")
+            self.btn_auto.setEnabled(False)
+            self.btn_auto.setText("🛡️ ĐÃ KHÓA AUTO (SAFE MODE)")
+            self.btn_auto.setStyleSheet(
+                "QPushButton { background: rgba(16,185,129,0.14); color: #6EE7B7;"
+                " border: 1px solid rgba(52,211,153,0.45); border-radius: 13px; font-weight: 800; font-size: 11px; }"
+            )
+            self.btn_xa.setEnabled(False)
+            self.btn_xa.setText("🛡️ ĐÃ KHÓA XẢ VÀNG (SAFE MODE)")
+            self.btn_xa.setStyleSheet(
+                "QPushButton { background: rgba(255,255,255,0.03); color: #64748B;"
+                " border: 1px solid rgba(255,255,255,0.08); border-radius: 13px; font-weight: 700; font-size: 11px; }"
+            )
+            self.row_auto_roll.setEnabled(False)
+            self.row_auto_accept.setEnabled(False)
+            self.row_auto_match.setEnabled(False)
+            self.status_lbl.setText(f"🛡️ SAFE CO-PILOT  •  ECO {self.cfg.eco_threshold}")
+        else:
+            self.ed_tag.setText("⚠️ AUTO MODE  •  ĐÃ MỞ KHÓA INPUT")
+            self.ed_tag.setStyleSheet("font-size: 10px; font-weight: 900; color: #FBBF24; letter-spacing: 0.6px;")
+            self.btn_auto.setEnabled(True)
+            self.btn_auto.setStyleSheet("")
+            self.btn_auto.setObjectName("primary_btn")
+            self.btn_auto.setText(f"  BẮT ĐẦU AUTO  [{self.cfg.hotkey_auto.upper()}]")
+            self.btn_auto.style().unpolish(self.btn_auto)
+            self.btn_auto.style().polish(self.btn_auto)
+            self.btn_xa.setEnabled(True)
+            self.btn_xa.setText(f"  XẢ VÀNG  [{self.cfg.hotkey_xa.upper()}]")
+            self.btn_xa.setStyleSheet(
+                "QPushButton { background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.16);"
+                " border-top: 1px solid rgba(255,255,255,0.28); border-radius: 13px; color: #F8FAFC; font-weight: 800; font-size: 12px; }"
+                "QPushButton:hover { background: rgba(56,189,248,0.20); border-color: rgba(56,189,248,0.65); }"
+            )
+            self.row_auto_roll.setEnabled(True)
+            self.row_auto_accept.setEnabled(True)
+            self.row_auto_match.setEnabled(True)
+            self.status_lbl.setText(f"VÀNG --  •  ECO {self.cfg.eco_threshold}")
+
+        if self.floating_overlay:
+            self.floating_overlay.set_safe_mode_visual(safe)
+
     def _on_auto_accept_toggle(self, checked: bool) -> None:
         self.cfg.auto_accept = checked
         self.cfg.save()
@@ -1190,6 +1264,11 @@ class HextechMainWindow(QMainWindow):
     # ---- Runtime Signal Slots ----
     def _on_status_update(self, st: dict) -> None:
         g_str = str(st["gold"]) if st["gold"] is not None else "--"
+        if st.get("safe_mode"):
+            self.status_lbl.setText(f"🛡️ SAFE CO-PILOT  •  VÀNG {g_str}  •  ECO {st['eco']}")
+            if self.floating_overlay:
+                self.floating_overlay.update_status(st)
+            return
         if st.get("lmb_held"):
             self.status_lbl.setText(f"✋ NHƯỜNG CHUỘT • VÀNG {g_str}")
         elif st.get("xa"):

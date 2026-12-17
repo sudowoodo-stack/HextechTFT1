@@ -162,6 +162,35 @@ def test_riot_bridge_and_hybrid_shop(db: MetaTFTDatabase) -> None:
         ["jax", "lillia", "nasus", None, "seraphine"],
     )
     assert roll_not_buy == []
+    from hextech.engine.bot_runner import BotRunner
+    from hextech.engine.controller import TFTActionController
+
+    # Verify Safe Co-Pilot Mode hard-locks ALL Win32 mouse/keyboard primitives
+    safe_cfg = BotConfig(safe_copilot_mode=True)
+    safe_ctrl = TFTActionController(TFTAutoROI(), safe_mode=True)
+    assert safe_ctrl.can_act(require_foreground=False) is False
+    assert safe_ctrl.move_to(500, 500) is False
+    assert safe_ctrl.left_click(500, 500) is False
+    assert safe_ctrl.right_click(500, 500) is False
+    assert safe_ctrl.drag_ue5((500, 500), (600, 500)) is False
+    assert safe_ctrl.press_key("d") is False
+    assert safe_ctrl.buy_shop_slot(0, [[500, 900, 180, 140]]) is False
+    assert safe_ctrl.mirror_board_units([(0, 0)], {(0, 0): (500, 500), (0, 6): (900, 500)}) == 0
+
+    safe_runner = BotRunner(safe_cfg, db)
+    safe_runner.set_targets(["ahri", "draven"])
+    safe_runner.toggle_auto()
+    safe_runner.toggle_xa()
+    safe_runner.toggle_roll()
+    safe_runner.toggle_orb_pickup()
+    assert safe_runner.auto_running is False
+    assert safe_runner.xa_running is False
+    assert safe_runner.auto_roll is False
+    assert safe_runner.orb_pickup_enabled is False
+    prev_flip = safe_runner.mirror_flipped
+    safe_runner.trigger_mirror_board()
+    assert safe_runner.mirror_flipped != prev_flip  # flips HUD ghost only!
+    print("[PASS] Safe Co-Pilot Mode hard lock verified (0 Win32 input calls possible)")
     print(f"[PASS] Hybrid 3-Signal Shop Scanner (Cost Border + ddddocr Nameplate + Buy Diff) -> {detected}")
 
 

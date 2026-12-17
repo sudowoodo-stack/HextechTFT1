@@ -39,22 +39,28 @@ def is_left_mouse_held() -> bool:
 class TFTActionController:
     """Executes safe, clamped UE5-tuned inputs while yielding whenever user holds LMB or leaves TFT."""
 
-    def __init__(self, roi: TFTAutoROI) -> None:
+    def __init__(self, roi: TFTAutoROI, safe_mode: bool = True) -> None:
         self.roi = roi
+        self.safe_mode = bool(safe_mode)
 
     def can_act(self, require_foreground: bool = True) -> bool:
+        if self.safe_mode:
+            return False
         if is_left_mouse_held():
             return False
         if require_foreground and not self.roi.is_tft_foreground():
             return False
         return True
 
-    def move_to(self, x: int, y: int) -> None:
+    def move_to(self, x: int, y: int) -> bool:
+        if self.safe_mode:
+            return False
         cx, cy = self.roi.clamp_point(x, y)
         user32.SetCursorPos(cx, cy)
+        return True
 
     def left_click(self, x: int, y: int, hold_s: float = 0.018, restore_cursor: bool = False) -> bool:
-        if is_left_mouse_held():
+        if self.safe_mode or is_left_mouse_held():
             return False
         prev = get_cursor_pos() if restore_cursor else None
         cx, cy = self.roi.clamp_point(x, y)
@@ -69,7 +75,7 @@ class TFTActionController:
         return True
 
     def right_click(self, x: int, y: int, hold_s: float = 0.024) -> bool:
-        if is_left_mouse_held():
+        if self.safe_mode or is_left_mouse_held():
             return False
         cx, cy = self.roi.clamp_point(x, y)
         user32.SetCursorPos(cx, cy)
@@ -88,7 +94,7 @@ class TFTActionController:
         arrival_hold_s: float = 0.032,
     ) -> bool:
         """Smooth fast UE5-tuned drag-and-drop (~95ms + arrival hold for hex snap highlight)."""
-        if is_left_mouse_held():
+        if self.safe_mode or is_left_mouse_held():
             return False
         sx, sy = self.roi.clamp_point(*src_xy)
         dx, dy = self.roi.clamp_point(*dst_xy)
@@ -108,7 +114,7 @@ class TFTActionController:
         return True
 
     def press_key(self, key: str) -> bool:
-        if is_left_mouse_held():
+        if self.safe_mode or is_left_mouse_held():
             return False
         try:
             keyboard.press_and_release(key)

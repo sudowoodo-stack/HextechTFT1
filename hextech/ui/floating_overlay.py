@@ -102,6 +102,14 @@ class FloatingLiquidOverlay(QWidget):
         r1 = QHBoxLayout()
         r1.setSpacing(5)
 
+        self.safe_badge = QLabel("🛡️ SAFE")
+        self.safe_badge.setToolTip("Safe Co-Pilot Mode: 100% chỉ đọc, khóa cứng mọi thao tác chuột/phím tự động")
+        self.safe_badge.setStyleSheet(
+            "color: #6EE7B7; font-weight: 900; background: rgba(16,185,129,0.22);"
+            " border: 1px solid rgba(52,211,153,0.65); border-radius: 10px; padding: 2px 8px; font-size: 10px;"
+        )
+        r1.addWidget(self.safe_badge)
+
         self.btn_auto = self._pill_btn(f"TẮT ({self.cfg.hotkey_auto.upper()})", "#38BDF8")
         self.btn_auto.clicked.connect(self.runner.toggle_auto)
         r1.addWidget(self.btn_auto)
@@ -121,10 +129,10 @@ class FloatingLiquidOverlay(QWidget):
         )
         r1.addWidget(self.gold_lbl)
 
-        btn_flip = self._pill_btn(f"⇄ ĐẢO ({self.cfg.hotkey_dao.upper()})", "#E2E8F0")
-        btn_flip.setToolTip("Đảo vị trí đội hình bàn cờ trái ⇄ phải (F10)")
-        btn_flip.clicked.connect(self.runner.trigger_mirror_board)
-        r1.addWidget(btn_flip)
+        self.btn_flip = self._pill_btn(f"⇄ ĐẢO ({self.cfg.hotkey_dao.upper()})", "#E2E8F0")
+        self.btn_flip.setToolTip("Đảo vị trí đội hình bàn cờ trái ⇄ phải (trong Safe Mode chỉ lật Bóng Ma HUD)")
+        self.btn_flip.clicked.connect(self.runner.trigger_mirror_board)
+        r1.addWidget(self.btn_flip)
 
         btn_board = self._pill_btn("⬡ SA BÀN", "#7DD3FC")
         btn_board.clicked.connect(self.on_open_board)
@@ -478,9 +486,31 @@ class FloatingLiquidOverlay(QWidget):
             self.manual_owned.add(ck)
         self.refresh_target_strip()
 
+    def set_safe_mode_visual(self, safe: bool) -> None:
+        if safe:
+            self.safe_badge.setText("🛡️ SAFE")
+            self.safe_badge.setStyleSheet(
+                "color: #6EE7B7; font-weight: 900; background: rgba(16,185,129,0.22);"
+                " border: 1px solid rgba(52,211,153,0.65); border-radius: 10px; padding: 2px 8px; font-size: 10px;"
+            )
+            for b in (self.btn_auto, self.btn_xa, self.btn_roll, self.btn_orb):
+                b.setVisible(False)
+            self.btn_flip.setText("⇄ LẬT HUD")
+        else:
+            self.safe_badge.setText("⚠️ AUTO")
+            self.safe_badge.setStyleSheet(
+                "color: #FDE68A; font-weight: 900; background: rgba(245,158,11,0.22);"
+                " border: 1px solid rgba(251,191,36,0.65); border-radius: 10px; padding: 2px 8px; font-size: 10px;"
+            )
+            for b in (self.btn_auto, self.btn_xa, self.btn_roll, self.btn_orb):
+                b.setVisible(True)
+            self.btn_flip.setText(f"⇄ ĐẢO ({self.cfg.hotkey_dao.upper()})")
+
     def update_status(self, st: dict) -> None:
         g = st.get("gold")
         self.gold_lbl.setText(f"Vàng: {g if g is not None else '--'}")
+        if "safe_mode" in st:
+            self.set_safe_mode_visual(bool(st["safe_mode"]))
         self.btn_auto.setText(f"{'BẬT' if st.get('auto') else 'TẮT'} ({self.cfg.hotkey_auto.upper()})")
         self.btn_xa.setText(f"{'DỪNG XẢ' if st.get('xa') else 'XẢ'} ({self.cfg.hotkey_xa.upper()})")
         self.btn_roll.setText(f"{'ROLL: BẬT' if st.get('roll') else 'ROLL'} ({self.cfg.hotkey_roll.upper()})")

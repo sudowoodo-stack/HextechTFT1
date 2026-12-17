@@ -61,7 +61,7 @@ class BotRunner(QObject):
         self.riot = RiotClientBridge()
         self.live_pool = TFTLivePoolTracker(db)
         self.state = TFTGameStateTracker()
-        self.controller = TFTActionController(self.roi)
+        self.controller = TFTActionController(self.roi, safe_mode=cfg.safe_copilot_mode)
 
         # Strategic planners
         self.augment_advisor = AugmentAdvisor(db)
@@ -73,10 +73,11 @@ class BotRunner(QObject):
 
         # Runtime state flags
         self._stop_event = threading.Event()
+        self.safe_mode = bool(cfg.safe_copilot_mode)
         self.auto_running = False
         self.xa_running = False
-        self.auto_roll = cfg.auto_roll_eco
-        self.orb_pickup_enabled = cfg.auto_orb_pickup
+        self.auto_roll = False if self.safe_mode else cfg.auto_roll_eco
+        self.orb_pickup_enabled = False if self.safe_mode else cfg.auto_orb_pickup
         self.flex_enabled = cfg.auto_flex_comp
         self.mirror_flipped = False
         self.enemy_carry_side = "center"
@@ -121,15 +122,28 @@ class BotRunner(QObject):
         }
         self.ghost_board_signal.emit(display_map)
 
+    # ---- Safe Co-Pilot Mode Hard Lock ----
+    def set_safe_copilot_mode(self, enabled: bool) -> None:
+        self.safe_mode = bool(enabled)
+        self.cfg.safe_copilot_mode = self.safe_mode
+        self.controller.safe_mode = self.safe_mode
+        if self.safe_mode:
+            self.auto_running = False
+            self.xa_running = False
+            self.auto_roll = False
+            self.orb_pickup_enabled = False
+            self.emit_log("🛡️ Đã BẬT Safe Co-Pilot Mode: khóa cứng 100% chuột/phím tự động (chỉ chạy Overlay/HUD đọc dữ liệu).")
+        else:
+            self.emit_log("⚠️ Đã TẮT Safe Co-Pilot Mode: mở khóa các phím Auto (F2/F3/F4/F10). Lưu ý rủi ro điều khoản Riot.")
+        self.cfg.save()
+        self.register_hotkeys()
+        self._emit_status()
+
     # ---- Global Hotkeys ----
     def register_hotkeys(self) -> None:
         self.unregister_hotkeys()
         mapping = [
-            (self.cfg.hotkey_auto, self.toggle_auto),
-            (self.cfg.hotkey_xa, self.toggle_xa),
-            (self.cfg.hotkey_roll, self.toggle_roll),
             (self.cfg.hotkey_scout, self.trigger_scout_7),
-            (self.cfg.hotkey_dao, self.trigger_mirror_board),
             (self.cfg.hotkey_overlay, lambda: self.hotkey_action_signal.emit("toggle_overlay")),
             (self.cfg.hotkey_dinh_vi, lambda: self.hotkey_action_signal.emit("roi_shop")),
             (self.cfg.hotkey_dinh_vi_vang, lambda: self.hotkey_action_signal.emit("roi_gold")),
@@ -138,6 +152,14 @@ class BotRunner(QObject):
             (self.cfg.hotkey_prev_team, lambda: self.hotkey_action_signal.emit("prev_team")),
             (self.cfg.hotkey_next_team, lambda: self.hotkey_action_signal.emit("next_team")),
         ]
+        # Only bind input-automation hotkeys when Safe Co-Pilot Mode is explicitly disabled
+        if not self.safe_mode:
+            mapping.extend([
+                (self.cfg.hotkey_auto, self.toggle_auto),
+                (self.cfg.hotkey_xa, self.toggle_xa),
+                (self.cfg.hotkey_roll, self.toggle_roll),
+                (self.cfg.hotkey_dao, self.trigger_mirror_board),
+            ])
         for hk, fn in mapping:
             hk_clean = (hk or "").strip().lower()
             if not hk_clean:
@@ -158,6 +180,12 @@ class BotRunner(QObject):
 
     # ---- Toggle Actions ----
     def toggle_auto(self) -> None:
+        if self.safe_mode:
+            self.auto_running = False
+            self.xa_running = False
+            self.emit_log("🛡️ Safe Co-Pilot đang BẬT — đã khóa Auto mua (F2). Tắt Safe Co-Pilot nếu muốn mở khóa.")
+            self._emit_status()
+            return
         self.auto_running = not self.auto_running
         if not self.auto_running:
             self.xa_running = False
@@ -170,6 +198,11 @@ class BotRunner(QObject):
         self._emit_status()
 
     def toggle_xa(self) -> None:
+        if self.safe_mode:
+            self.xa_running = False
+            self.emit_log("🛡️ Safe Co-Pilot đang BẬT — đã khóa Xả Vàng (F3).")
+            self._emit_status()
+            return
         self.xa_running = not self.xa_running
         if self.xa_running:
             self.auto_running = True
@@ -183,12 +216,22 @@ class BotRunner(QObject):
         self._emit_status()
 
     def toggle_roll(self) -> None:
+        if self.safe_mode:
+            self.auto_roll = False
+            self.emit_log("🛡️ Safe Co-Pilot đang BẬT — đã khóa Tự động Roll (F4).")
+            self._emit_status()
+            return
         self.auto_roll = not self.auto_roll
         self.cfg.auto_roll_eco = self.auto_roll
         self.emit_log(f"🎲 Tự động Roll ECO (>{self.cfg.eco_threshold}v): {'BẬT' if self.auto_roll else 'TẮT'}.")
         self._emit_status()
 
     def toggle_orb_pickup(self) -> None:
+        if self.safe_mode:
+            self.orb_pickup_enabled = False
+            self.emit_log("🛡️ Safe Co-Pilot đang BẬT — đã khóa Tự nhặt bóng vật phẩm.")
+            self._emit_status()
+            return
         self.orb_pickup_enabled = not self.orb_pickup_enabled
         self.cfg.auto_orb_pickup = self.orb_pickup_enabled
         if self.orb_pickup_enabled:
@@ -238,6 +281,12 @@ class BotRunner(QObject):
 
     def trigger_mirror_board(self) -> None:
         """Flip team formation horizontally (col <-> 6 - col) to counter enemy carry side."""
+        if self.safe_mode:
+            # In Safe Co-Pilot mode, flip ONLY the MetaTFT Ghost visual preview (ZERO mouse drags!)
+            self.mirror_flipped = not self.mirror_flipped
+            self.refresh_ghost_board()
+            self.emit_log("🛡️ [Safe Co-Pilot] Đã lật cánh sơ đồ Bóng Ma MetaTFT trên HUD (không chạm chuột).")
+            return
         def _worker() -> None:
             win = self.roi.find_tft_window()
             if not self.roi.is_tft_foreground():
@@ -262,8 +311,8 @@ class BotRunner(QObject):
             self.live_pool.poll(self.target_champs)
             win = self.roi.find_tft_window()
             side = "center"
-            # If TFT window is active & planning phase, do a quick enemy carry side estimate
-            if win.get("found") and self.roi.is_tft_foreground():
+            # If TFT window is active & NOT in Safe Co-Pilot mode, optionally quick-scout enemy carry side via key '3'
+            if not self.safe_mode and win.get("found") and self.roi.is_tft_foreground():
                 scan_rect = win["board_scan_rect"]
                 side_votes = {"left": 0, "right": 0}
                 for _ in range(3):
@@ -335,6 +384,7 @@ class BotRunner(QObject):
             "gold": self.current_gold,
             "level": self.current_level,
             "eco": self.cfg.eco_threshold,
+            "safe_mode": self.safe_mode,
             "auto": self.auto_running,
             "xa": self.xa_running,
             "roll": self.auto_roll,
@@ -366,8 +416,8 @@ class BotRunner(QObject):
         last_orb_ts = 0.0
 
         while not self._stop_event.is_set():
-            if not self.auto_running and not self.orb_pickup_enabled:
-                time.sleep(0.12)
+            if self.safe_mode or (not self.auto_running and not self.orb_pickup_enabled):
+                time.sleep(0.15)
                 continue
 
             if is_left_mouse_held():
@@ -632,8 +682,8 @@ class BotRunner(QObject):
                     "uipi_msg": uipi_msg,
                 })
 
-                # Auto Accept Ready Check
-                if self.cfg.auto_accept and phase == "ReadyCheck" and (time.time() - last_accept_ts) > 2.5:
+                # Auto Accept Ready Check (strictly disabled in Safe Co-Pilot mode)
+                if not self.safe_mode and self.cfg.auto_accept and phase == "ReadyCheck" and (time.time() - last_accept_ts) > 2.5:
                     if self.riot.accept_ready_check_lcu():
                         last_accept_ts = time.time()
                         self.emit_log("🎯 Tự động chấp nhận trận đấu thành công (LCU)!")
@@ -649,8 +699,8 @@ class BotRunner(QObject):
                                 last_accept_ts = time.time()
                                 self.emit_log("🎯 Phát hiện có trận (TFT Standalone) — Đã bấm Tự động chấp nhận!")
 
-                # Auto Toggle Bot on Match Start / End
-                if self.cfg.auto_match_toggle and phase != last_phase:
+                # Auto Toggle Bot on Match Start / End (strictly disabled in Safe Co-Pilot mode)
+                if not self.safe_mode and self.cfg.auto_match_toggle and phase != last_phase:
                     if phase == "InProgress" and not self.auto_running:
                         self.live_pool.reset_match()
                         self.state.reset()

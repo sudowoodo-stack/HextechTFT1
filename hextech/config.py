@@ -70,6 +70,7 @@ class BotConfig:
     board_nudge_y: int = 0
 
     # Automation tuning
+    safe_copilot_mode: bool = True  # Hard-locks ALL synthetic mouse/keyboard input (100% read-only HUD mode)
     eco_threshold: int = 50
     roll_delay_ms: int = 280
     auto_accept: bool = False
