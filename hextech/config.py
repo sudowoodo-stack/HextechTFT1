@@ -15,6 +15,7 @@ DATA_DIR = PROJECT_ROOT / "data"
 CACHE_DIR = DATA_DIR / "cache"
 ICONS_CHAMP_DIR = CACHE_DIR / "champions"
 ICONS_ITEM_DIR = CACHE_DIR / "items"
+ICONS_AUGMENT_DIR = CACHE_DIR / "augments"
 DIGIT_TEMPLATES_DIR = DATA_DIR / "digit_templates"
 SOUNDS_DIR = DATA_DIR / "sounds"
 MODELS_DIR = PROJECT_ROOT / "models"
@@ -31,6 +32,7 @@ def ensure_dirs() -> None:
         CACHE_DIR,
         ICONS_CHAMP_DIR,
         ICONS_ITEM_DIR,
+        ICONS_AUGMENT_DIR,
         DIGIT_TEMPLATES_DIR,
         SOUNDS_DIR,
         MODELS_DIR,

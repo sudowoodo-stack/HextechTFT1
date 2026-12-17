@@ -28,6 +28,7 @@ class FloatingLiquidOverlay(QWidget):
 
     comp_selected_signal = Signal(object)  # MetaComp
     dnd_toggled_signal = Signal(bool)
+    open_augments_signal = Signal()
 
     def __init__(
         self,
@@ -37,6 +38,7 @@ class FloatingLiquidOverlay(QWidget):
         on_open_board: Callable[[], None],
         on_open_artifacts: Callable[[], None],
         on_open_quick_settings: Callable[[], None],
+        on_open_augments: Optional[Callable[[], None]] = None,
     ) -> None:
         super().__init__(None)
         self.cfg = cfg
@@ -45,6 +47,7 @@ class FloatingLiquidOverlay(QWidget):
         self.on_open_board = on_open_board
         self.on_open_artifacts = on_open_artifacts
         self.on_open_quick_settings = on_open_quick_settings
+        self.on_open_augments = on_open_augments
 
         self.pinned: bool = cfg.overlay_pinned
         self.expanded: bool = self.pinned
@@ -201,6 +204,11 @@ class FloatingLiquidOverlay(QWidget):
         btn_board = self._pill_btn("⬡ SA BÀN", "#7DD3FC")
         btn_board.clicked.connect(self.on_open_board)
         r1.addWidget(btn_board)
+
+        self.btn_aug = self._pill_btn("⚡ LÕI", "#FBBF24")
+        self.btn_aug.setToolTip("Mở Cố Vấn Lõi Nâng Cấp (So sánh 3 Lõi & Bảng Xếp Hạng Mùa 19)")
+        self.btn_aug.clicked.connect(self._on_open_augments_clicked)
+        r1.addWidget(self.btn_aug)
 
         btn_art = self._pill_btn("👑 CỔ VẬT", "#FDE68A")
         btn_art.clicked.connect(self.on_open_artifacts)
@@ -583,6 +591,32 @@ class FloatingLiquidOverlay(QWidget):
         else:
             self.manual_owned.add(ck)
         self.refresh_target_strip()
+
+    def _on_open_augments_clicked(self) -> None:
+        self.open_augments_signal.emit()
+        if self.on_open_augments is not None:
+            self.on_open_augments()
+
+    def set_augment_live_indicator(self, active: bool, best_tier: str = "") -> None:
+        """Highlight the ⚡ LÕI pill button with a live golden indicator when TFT Augment selection is active."""
+        if not hasattr(self, "btn_aug"):
+            return
+        tier_s = str(best_tier or "").strip().upper()
+        if active:
+            self.btn_aug.setText(f"⚡ LÕI ({tier_s})" if tier_s else "⚡ LÕI • LIVE")
+            self.btn_aug.setStyleSheet(
+                "QPushButton { background: rgba(245,158,11,0.34); color: #FEF08A;"
+                " border: 1.4px solid #FDE047; border-radius: 10px;"
+                " font-weight: 900; font-size: 10px; padding: 1px 8px; }"
+                "QPushButton:hover { background: rgba(245,158,11,0.52); color: #FFFFFF; }"
+            )
+        else:
+            self.btn_aug.setText("⚡ LÕI")
+            self.btn_aug.setStyleSheet(
+                "QPushButton { background: rgba(255,255,255,0.08); color: #FBBF24; border: 1px solid rgba(255,255,255,0.16);"
+                " border-top: 1px solid rgba(255,255,255,0.28); border-radius: 10px; font-weight: 700; font-size: 10px; padding: 1px 8px; }"
+                "QPushButton:hover { background: rgba(56,189,248,0.28); color: #FFFFFF; border-color: rgba(56,189,248,0.72); }"
+            )
 
     def _on_dnd_btn_clicked(self) -> None:
         if hasattr(self.runner, "toggle_dnd_mode"):

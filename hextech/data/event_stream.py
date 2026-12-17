@@ -8,6 +8,7 @@ Parses official UE 5.7 client log events verified across full live Set 19 matche
   - Round Combat Victories (`Audio.Event.VO.Army.Round.UnitCombatVictory`) -> live Win/Loss Streak
   - Live Cursor Drag State (`ETFTCursorStyle::Drag` / `ETFTCursorStyle::Default`)
   - Set 19 Opening Encounters (`MS_VO_<Champ>_Encounter`), Champion Unlocks (`A_VO_<Champ>_Unlock_Cue`), & Lobby AFK
+  - Exact UE 5.7 Augment Modal Lifecycle (`TFTLoadingSubsystem` Load completed Assets[1..4] -> `augment_open`, Unload -> `augment_close`)
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import os
 import re
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -25,7 +27,7 @@ from .riot_client import find_tft_log_path
 
 @dataclass
 class TFTGameEvent:
-    kind: str  # match_start, match_end, phase_change, unit_purchase, unit_star_up, combat_victory, cursor_drag, encounter, champ_unlock, player_afk
+    kind: str  # match_start, match_end, phase_change, unit_purchase, unit_star_up, combat_victory, cursor_drag, encounter, champ_unlock, player_afk, augment_open, augment_close
     ts_str: str = ""
     data: Dict[str, Any] = field(default_factory=dict)
 
@@ -36,6 +38,20 @@ _RE_ENCOUNTER = re.compile(r"Event\[MS_VO_([A-Za-z0-9_]+?)_Encounter\]", re.I)
 _RE_UNLOCK = re.compile(r"Event\[A_VO_([A-Za-z0-9_]+?)_Unlock_Cue\]", re.I)
 _RE_AFK = re.compile(r"Updated player AFK\s*-\s*PlayerState\[[^\]]+\]\s*PlayerName\[([^\]]+)\]\s*bNewIsAFK\[(\d)\]")
 _RE_CURSOR = re.compile(r"Cursor style changed Style\[ETFTCursorStyle::([A-Za-z0-9_]+)\]")
+_RE_AUG_LOAD_DONE = re.compile(
+    r"TFTLoadingSubsystem_\d+:\s*Load completed RequestId\[(\d+)\]\s+Profile\[ETFTLoadingBundle::Match\]\s+Mode\[ETFTLoadingMode::Asset\]\s+Background\[1\]\s+Assets\[([1-4])\]"
+)
+_RE_AUG_UNLOAD = re.compile(r"TFTLoadingSubsystem_\d+:\s*Unload RequestId\[(\d+)\]")
+
+
+def _parse_ue_ts_seconds(ts_str: str) -> Optional[float]:
+    if not ts_str:
+        return None
+    try:
+        dt = datetime.strptime(ts_str, "%Y.%m.%d-%H.%M.%S:%f")
+        return dt.timestamp()
+    except ValueError:
+        return None
 
 
 class TFTLogEventStream:
@@ -61,6 +77,12 @@ class TFTLogEventStream:
         self._combat_rounds_seen: int = 0
         self.purchased_counts: Dict[str, int] = {}
         self.starred_3_champs: set[str] = set()
+        self.augment_modal_open: bool = False
+        self.augment_request_id: Optional[int] = None
+        self._augment_request_ids: set[int] = set()
+        self.augment_open_ts: float = 0.0
+        self.augment_rounds_seen: int = 0
+        self._augment_open_log_ts: Optional[float] = None
 
     def reset_match_telemetry(self) -> None:
         self.phase = "unknown"
@@ -74,6 +96,12 @@ class TFTLogEventStream:
         self._combat_rounds_seen = 0
         self.purchased_counts.clear()
         self.starred_3_champs.clear()
+        self.augment_modal_open = False
+        self.augment_request_id = None
+        self._augment_request_ids.clear()
+        self.augment_open_ts = 0.0
+        self.augment_rounds_seen = 0
+        self._augment_open_log_ts = None
 
     def _resolve_path(self) -> Optional[Path]:
         if self._explicit_path is not None:
@@ -188,6 +216,9 @@ class TFTLogEventStream:
             was_in_match = self.in_match
             self.in_match = False
             self.cursor_dragging = False
+            self.augment_modal_open = False
+            self.augment_request_id = None
+            self._augment_open_log_ts = None
             if emit_events and was_in_match:
                 return TFTGameEvent("match_end", ts_str, {"victory": is_victory_widget})
             return None
@@ -200,12 +231,16 @@ class TFTLogEventStream:
         ):
             prev = self.phase
             self.phase = "carousel"
+            self.augment_modal_open = False
+            self.augment_request_id = None
+            self._augment_open_log_ts = None
             if emit_events and prev != "carousel":
                 return TFTGameEvent("phase_change", ts_str, {"phase": "carousel", "prev": prev})
             return None
 
         if "Stop music [MS_Music_Set19_Carousel]" in ln or "ETFTPhaseType::DraftDeparture" in ln:
             prev = self.phase
+            self.in_match = True
             self.phase = "planning"
             if emit_events and prev != "planning":
                 return TFTGameEvent("phase_change", ts_str, {"phase": "planning", "prev": prev})
@@ -214,15 +249,30 @@ class TFTLogEventStream:
         # 3) Exact Planning <-> Combat Phase Transitions + Loss Streak detection
         if "ETFTPhaseType::PlanningDeparture" in ln:
             prev = self.phase
+            self.in_match = True
             self.phase = "combat"
             self._won_current_combat = False
             self._combat_rounds_seen += 1
+            if self.augment_modal_open:
+                wall_elapsed = (time.time() - self.augment_open_ts) if self.augment_open_ts > 0.0 else 0.0
+                cur_log_ts = _parse_ue_ts_seconds(ts_str)
+                log_elapsed = (
+                    (cur_log_ts - self._augment_open_log_ts)
+                    if (cur_log_ts is not None and self._augment_open_log_ts is not None)
+                    else 0.0
+                )
+                if max(wall_elapsed, log_elapsed) > 10.0:
+                    self.augment_modal_open = False
+                    self.augment_request_id = None
+                    self._augment_request_ids.clear()
+                    self._augment_open_log_ts = None
             if emit_events and prev != "combat":
                 return TFTGameEvent("phase_change", ts_str, {"phase": "combat", "prev": prev})
             return None
 
         if "ETFTPhaseType::CombatDeparture" in ln:
             prev = self.phase
+            self.in_match = True
             self.phase = "planning"
             # If combat ended without a UnitCombatVictory event (after initial PvE rounds), count as loss!
             if prev == "combat" and not self._won_current_combat and self._combat_rounds_seen >= 4:
@@ -234,6 +284,7 @@ class TFTLogEventStream:
 
         # 4) Exact Local Champion Purchase (Trigger OR InterruptChannel-blocked)
         if "Audio.Event.VO.Unit.Purchase" in ln:
+            self.in_match = True
             m_ac = _RE_ACTOR_CHAMP.search(ln)
             if m_ac:
                 actor_id = m_ac.group(1)
@@ -331,6 +382,45 @@ class TFTLogEventStream:
                     self.afk_players.discard(pname)
                 if emit_events:
                     return TFTGameEvent("player_afk", ts_str, {"player": pname, "is_afk": is_afk})
+            return None
+
+        # 11) UE 5.7 Augment Selection Modal Lifecycle (Load completed Assets[1..4] -> Unload)
+        if "TFTLoadingSubsystem_" in ln:
+            if self.in_match and "Load completed" in ln:
+                m_aug_open = _RE_AUG_LOAD_DONE.search(ln)
+                if m_aug_open:
+                    req_id = int(m_aug_open.group(1))
+                    n_assets = int(m_aug_open.group(2))
+                    if self.augment_modal_open:
+                        # Secondary asset load while modal is already open (e.g., per-slot card reroll):
+                        # track req_id without overwriting primary id or re-emitting augment_open!
+                        self._augment_request_ids.add(req_id)
+                        return None
+                    self.augment_modal_open = True
+                    self.augment_request_id = req_id
+                    self._augment_request_ids = {req_id}
+                    self.augment_open_ts = time.time()
+                    self._augment_open_log_ts = _parse_ue_ts_seconds(ts_str)
+                    self.augment_rounds_seen += 1
+                    if emit_events:
+                        return TFTGameEvent(
+                            "augment_open",
+                            ts_str,
+                            {"request_id": req_id, "asset_count": n_assets, "round_idx": self.augment_rounds_seen},
+                        )
+            elif self.augment_modal_open and "Unload RequestId[" in ln:
+                m_aug_close = _RE_AUG_UNLOAD.search(ln)
+                if m_aug_close:
+                    req_id = int(m_aug_close.group(1))
+                    if req_id == self.augment_request_id:
+                        self.augment_modal_open = False
+                        self.augment_request_id = None
+                        self._augment_request_ids.clear()
+                        self._augment_open_log_ts = None
+                        if emit_events:
+                            return TFTGameEvent("augment_close", ts_str, {"request_id": req_id})
+                    elif req_id in self._augment_request_ids:
+                        self._augment_request_ids.discard(req_id)
             return None
 
         return None

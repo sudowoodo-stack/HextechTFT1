@@ -43,6 +43,7 @@ def main() -> int:
         on_open_board=win.open_board_panel,
         on_open_artifacts=win.open_artifact_advisor,
         on_open_quick_settings=win.open_quick_settings,
+        on_open_augments=win.open_augment_advisor,
     )
     floating_overlay.comp_selected_signal.connect(win.apply_comp)
     win.attach_overlays(floating_overlay, hud_manager)

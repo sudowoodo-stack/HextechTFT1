@@ -2,13 +2,27 @@
 
 from __future__ import annotations
 
-from typing import Callable, Dict, List, Optional, Tuple
+import inspect
+import re
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import cv2
-from PySide6.QtCore import QPoint, QRect, Qt, Signal
-from PySide6.QtGui import QColor, QCursor, QGuiApplication, QPainter, QPen, QPixmap
+from PySide6.QtCore import QModelIndex, QPoint, QRect, QRectF, QSortFilterProxyModel, Qt, QTimer, Signal
+from PySide6.QtGui import (
+    QColor,
+    QCursor,
+    QGuiApplication,
+    QLinearGradient,
+    QPainter,
+    QPen,
+    QPixmap,
+    QStandardItem,
+    QStandardItemModel,
+)
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
+    QCompleter,
     QDialog,
     QFrame,
     QGridLayout,
@@ -19,7 +33,9 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSlider,
+    QSpinBox,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -728,3 +744,1851 @@ class ROISelectorOverlay(QWidget):
     def keyPressEvent(self, ev) -> None:
         if ev.key() == Qt.Key.Key_Escape:
             self.close()
+
+
+# ---------------------------------------------------------------------------
+# 7. Interactive Augment Advisor Dialog (Apple Liquid Glass — Set 19)
+# ---------------------------------------------------------------------------
+_DARK_POPUP_QSS = (
+    "QAbstractItemView {"
+    " background-color: #0B1526; color: #F8FAFC;"
+    " border: 1px solid rgba(56, 189, 248, 0.55); border-radius: 8px;"
+    " selection-background-color: rgba(56, 189, 248, 0.32); selection-color: #FFFFFF;"
+    " padding: 3px; font-size: 11px; outline: none; }"
+    "QAbstractItemView::item { padding: 4px 8px; border-radius: 5px; color: #F8FAFC; }"
+    "QAbstractItemView::item:hover { background: rgba(56, 189, 248, 0.22); }"
+)
+
+_AUG_DLG_RARITY_META: Dict[str, Tuple[str, str, str]] = {
+    "silver": ("Silver", "Bạc", "#CBD5E1"),
+    "bac": ("Silver", "Bạc", "#CBD5E1"),
+    "1": ("Silver", "Bạc", "#CBD5E1"),
+    "gold": ("Gold", "Vàng", "#FBBF24"),
+    "vang": ("Gold", "Vàng", "#FBBF24"),
+    "2": ("Gold", "Vàng", "#FBBF24"),
+    "prismatic": ("Prismatic", "Kim Cương", "#E879F9"),
+    "kim cuong": ("Prismatic", "Kim Cương", "#E879F9"),
+    "3": ("Prismatic", "Kim Cương", "#E879F9"),
+}
+
+_AUG_DLG_CAT_META: Dict[str, Tuple[str, str, str]] = {
+    "econ": ("econ", "Kinh tế", "#FBBF24"),
+    "economy": ("econ", "Kinh tế", "#FBBF24"),
+    "kinh te": ("econ", "Kinh tế", "#FBBF24"),
+    "combat": ("combat", "Giao tranh", "#FB7185"),
+    "giao tranh": ("combat", "Giao tranh", "#FB7185"),
+    "item": ("item", "Trang bị", "#38BDF8"),
+    "items": ("item", "Trang bị", "#38BDF8"),
+    "trang bi": ("item", "Trang bị", "#38BDF8"),
+    "emblem": ("emblem", "Ấn Tộc/Hệ", "#C084FC"),
+    "trait": ("emblem", "Ấn Tộc/Hệ", "#C084FC"),
+    "an": ("emblem", "Ấn Tộc/Hệ", "#C084FC"),
+    "an toc/he": ("emblem", "Ấn Tộc/Hệ", "#C084FC"),
+    "reroll": ("reroll", "Roll", "#34D399"),
+    "roll": ("reroll", "Roll", "#34D399"),
+    "hero": ("hero", "Anh hùng", "#FDE047"),
+    "anh hung": ("hero", "Anh hùng", "#FDE047"),
+}
+
+_TIER_ORDER: Dict[str, int] = {"S+": 6, "S": 5, "A": 4, "B": 3, "C": 2, "D": 1}
+
+
+def _clean_aug_desc(desc: Any) -> str:
+    txt = str(desc or "")
+    txt = re.sub(r"<br\s*/?>", " ", txt, flags=re.IGNORECASE)
+    txt = re.sub(r"<[^>]+>", "", txt)
+    txt = re.sub(r"\s+", " ", txt).strip()
+    return txt
+
+
+def _norm_rarity_info(raw: Any) -> Tuple[str, str, str]:
+    key = strip_accents(str(raw or "")).strip().lower()
+    return _AUG_DLG_RARITY_META.get(key, ("Gold", "Vàng", "#FBBF24"))
+
+
+def _norm_cat_info(raw: Any) -> Tuple[str, str, str]:
+    txt = str(raw or "").strip()
+    key = strip_accents(txt).lower()
+    if key in _AUG_DLG_CAT_META:
+        return _AUG_DLG_CAT_META[key]
+    for k, val in _AUG_DLG_CAT_META.items():
+        if k in key:
+            return val
+    return (key, txt[:12] or "Đa dụng", "#7DD3FC")
+
+
+def _infer_categories_from_text(name: str, en_name: str, desc: str, traits: List[str]) -> List[str]:
+    dl = strip_accents(f"{name} {en_name} {desc}").lower()
+    cats: List[str] = []
+    if traits or any(k in dl for k in ("an ", "emblem", "vuong mien", "crest", "crown")):
+        cats.append("Ấn Tộc/Hệ")
+    if any(k in dl for k in ("vang", "gold", "loi tuc", "interest", "xp", "kinh nghiem")):
+        cats.append("Kinh tế")
+    if any(k in dl for k in ("doi lai", "reroll", "mien phi", "ticket", "luot doi")):
+        cats.append("Roll")
+    if any(k in dl for k in ("trang bi", "manh", "tao tac", "anh sang", "pandora", "gang dao tac", "anvil", "goi trang bi")):
+        cats.append("Trang bị")
+    if any(k in dl for k in ("sat thuong", "giap", "khang phep", "hoi mau", "hut mau", "toc do danh", "la chan", "mau toi da", "chi mang")):
+        cats.append("Giao tranh")
+    return cats[:3] or ["Đa dụng"]
+
+
+def _parse_avg_num(val: Any) -> Optional[float]:
+    if val is None or val == "":
+        return None
+    try:
+        f = float(str(val).strip().lstrip("#"))
+        if 1.0 <= f <= 8.5:
+            return f
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def _breakdown_color_hex(line: str) -> str:
+    s = line.lstrip()
+    if s.startswith(("✓", "+", "★", "✅")):
+        return "#6EE7B7"
+    if s.startswith(("-", "✕", "✖", "↻")):
+        return "#FDA4AF"
+    if s.startswith("⚠"):
+        return "#FBBF24"
+    return "#CBD5E1"
+
+
+class _AccentFilterProxy(QSortFilterProxyModel):
+    """Accent-insensitive Vietnamese/English substring filter over QStandardItemModel."""
+
+    SEARCH_ROLE = Qt.ItemDataRole.UserRole
+    NAME_ROLE = Qt.ItemDataRole.UserRole + 1
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._query = ""
+
+    def set_query(self, text: str) -> None:
+        self._query = strip_accents(str(text or "")).strip().lower()
+        self.invalidateFilter()
+
+    def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex) -> bool:
+        if not self._query:
+            return True
+        idx = self.sourceModel().index(source_row, 0, source_parent)
+        hay = str(idx.data(self.SEARCH_ROLE) or "")
+        return all(tok in hay for tok in self._query.split())
+
+
+class _ScoreGradientBar(QWidget):
+    """Crisp QPainter horizontal gradient score bar (0..100)."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._score: float = 0.0
+        self.setFixedHeight(8)
+
+    def set_score(self, score: float) -> None:
+        self._score = max(0.0, min(100.0, float(score or 0.0)))
+        self.update()
+
+    def paintEvent(self, _ev) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(0.0, 0.0, float(self.width()), float(self.height()))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(15, 23, 42, 210))
+        p.drawRoundedRect(r, 4.0, 4.0)
+
+        fw = max(0.0, r.width() * (self._score / 100.0))
+        if fw >= 3.0:
+            grad = QLinearGradient(0.0, 0.0, r.width(), 0.0)
+            grad.setColorAt(0.0, QColor("#EF4444"))
+            grad.setColorAt(0.45, QColor("#F59E0B"))
+            grad.setColorAt(0.76, QColor("#34D399"))
+            grad.setColorAt(1.0, QColor("#FDE047"))
+            p.setBrush(grad)
+            p.drawRoundedRect(QRectF(0.0, 0.0, fw, r.height()), 4.0, 4.0)
+
+
+class _AugmentCompareCard(QFrame):
+    """Side-by-side Liquid Glass comparison card for Tab 1 (So sánh 3 Lõi)."""
+
+    marked_picked = Signal(str)
+
+    def __init__(self, slot_idx: int, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.slot_idx = slot_idx
+        self._aug_name = ""
+        self.setObjectName("aug_cmp_card")
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 11, 12, 11)
+        lay.setSpacing(7)
+
+        # Top row: Rank + Tier + Score + Meta + Rarity
+        top = QHBoxLayout()
+        top.setSpacing(5)
+        self.rank_lbl = QLabel(f"#{slot_idx + 1}")
+        self.rank_lbl.setStyleSheet(
+            "background: rgba(255,255,255,0.10); color: #CBD5E1; border-radius: 7px;"
+            " padding: 2px 7px; font-size: 11px; font-weight: 900;"
+        )
+        top.addWidget(self.rank_lbl)
+
+        self.tier_lbl = QLabel("--")
+        self.tier_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.tier_lbl.setFixedSize(30, 24)
+        top.addWidget(self.tier_lbl)
+
+        self.score_lbl = QLabel("--đ")
+        self.score_lbl.setStyleSheet("font-size: 14px; font-weight: 900; color: #F8FAFC;")
+        top.addWidget(self.score_lbl)
+
+        self.meta_lbl = QLabel("")
+        self.meta_lbl.setStyleSheet(
+            "background: rgba(30,58,138,0.45); color: #BAE6FD; border: 1px solid rgba(56,189,248,0.38);"
+            " border-radius: 6px; padding: 1px 6px; font-size: 10px; font-weight: 700;"
+        )
+        self.meta_lbl.setVisible(False)
+        top.addWidget(self.meta_lbl)
+
+        top.addStretch()
+
+        self.rarity_lbl = QLabel("")
+        self.rarity_lbl.setVisible(False)
+        top.addWidget(self.rarity_lbl)
+        lay.addLayout(top)
+
+        # VI + EN Name
+        self.name_lbl = QLabel(f"Ô Lõi #{slot_idx + 1} (trống)")
+        self.name_lbl.setWordWrap(True)
+        self.name_lbl.setStyleSheet("font-size: 14px; font-weight: 900; color: #F8FAFC;")
+        lay.addWidget(self.name_lbl)
+
+        self.en_lbl = QLabel("")
+        self.en_lbl.setStyleSheet("font-size: 10px; color: #94A3B8; font-weight: 600;")
+        self.en_lbl.setVisible(False)
+        lay.addWidget(self.en_lbl)
+
+        # Action badge pill
+        self.action_lbl = QLabel("Chọn lõi ở ô trên để phân tích")
+        self.action_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.action_lbl.setFixedHeight(25)
+        lay.addWidget(self.action_lbl)
+
+        # Category chips + trait tags row
+        self.tags_wrap = QHBoxLayout()
+        self.tags_wrap.setSpacing(4)
+        self.tags_wrap.setContentsMargins(0, 0, 0, 0)
+        lay.addLayout(self.tags_wrap)
+
+        # Custom gradient score bar
+        self.score_bar = _ScoreGradientBar()
+        lay.addWidget(self.score_bar)
+
+        # Dark inset breakdown box (2-3 VI reasons)
+        self.bd_box = QFrame()
+        self.bd_box.setObjectName("bd_inset")
+        self.bd_box.setStyleSheet(
+            "QFrame#bd_inset { background: rgba(6, 11, 22, 0.78);"
+            " border: 1px solid rgba(255, 255, 255, 0.09); border-radius: 9px; }"
+        )
+        self.bd_lay = QVBoxLayout(self.bd_box)
+        self.bd_lay.setContentsMargins(9, 7, 9, 7)
+        self.bd_lay.setSpacing(3)
+        lay.addWidget(self.bd_box)
+
+        # Compact resolved description (full in tooltip)
+        self.desc_lbl = QLabel("")
+        self.desc_lbl.setWordWrap(True)
+        self.desc_lbl.setMaximumHeight(64)
+        self.desc_lbl.setStyleSheet("font-size: 10.5px; color: #94A3B8;")
+        lay.addWidget(self.desc_lbl)
+
+        # Reroll EV hint
+        self.ev_lbl = QLabel("")
+        self.ev_lbl.setStyleSheet("font-size: 10.5px; font-weight: 700; color: #94A3B8;")
+        self.ev_lbl.setVisible(False)
+        lay.addWidget(self.ev_lbl)
+
+        lay.addStretch(1)
+
+        # Mark picked button
+        self.btn_pick = QPushButton("✓ Đánh dấu đã lấy")
+        self.btn_pick.setFixedHeight(30)
+        self.btn_pick.setEnabled(False)
+        self.btn_pick.clicked.connect(self._on_mark_picked)
+        lay.addWidget(self.btn_pick)
+
+        self.set_empty()
+
+    def _clear_layout(self, layout: QHBoxLayout | QVBoxLayout) -> None:
+        while layout.count():
+            it = layout.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+
+    def _on_mark_picked(self) -> None:
+        if self._aug_name:
+            self.marked_picked.emit(self._aug_name)
+
+    def set_empty(self) -> None:
+        self._aug_name = ""
+        self.setStyleSheet(
+            "QFrame#aug_cmp_card { background: rgba(15, 23, 42, 0.44);"
+            " border: 1px dashed rgba(148, 163, 184, 0.28); border-radius: 14px; }"
+        )
+        self.rank_lbl.setText(f"Ô #{self.slot_idx + 1}")
+        self.rank_lbl.setStyleSheet(
+            "background: rgba(255,255,255,0.08); color: #94A3B8; border-radius: 7px;"
+            " padding: 2px 7px; font-size: 10px; font-weight: 800;"
+        )
+        self.tier_lbl.setText("--")
+        self.tier_lbl.setStyleSheet(
+            "background: rgba(15,23,42,0.80); color: #64748B; border: 1px solid rgba(148,163,184,0.30);"
+            " border-radius: 7px; font-size: 11px; font-weight: 900;"
+        )
+        self.score_lbl.setText("--đ")
+        self.meta_lbl.setVisible(False)
+        self.rarity_lbl.setVisible(False)
+        self.name_lbl.setText(f"Ô Lõi #{self.slot_idx + 1}")
+        self.name_lbl.setStyleSheet("font-size: 14px; font-weight: 800; color: #64748B;")
+        self.en_lbl.setVisible(False)
+        self.action_lbl.setText("Nhập tên lõi hoặc chờ OCR trong trận")
+        self.action_lbl.setStyleSheet(
+            "background: rgba(255,255,255,0.04); color: #64748B; border: 1px solid rgba(255,255,255,0.08);"
+            " border-radius: 8px; font-size: 10px; font-weight: 700;"
+        )
+        self._clear_layout(self.tags_wrap)
+        self.score_bar.set_score(0.0)
+        self._clear_layout(self.bd_lay)
+        ph = QLabel("• Chọn lõi ở ô tìm kiếm phía trên để xem phân tích chi tiết.")
+        ph.setWordWrap(True)
+        ph.setStyleSheet("font-size: 10.5px; color: #64748B;")
+        self.bd_lay.addWidget(ph)
+        self.desc_lbl.setText("")
+        self.desc_lbl.setToolTip("")
+        self.ev_lbl.setVisible(False)
+        self.btn_pick.setEnabled(False)
+
+    def set_choice(self, ch: Dict[str, Any], rank: int) -> None:
+        name = str(ch.get("name") or ch.get("raw") or "").strip()
+        if not name:
+            self.set_empty()
+            return
+        self._aug_name = name
+        en_name = str(ch.get("en_name") or "").strip()
+        tier = str(ch.get("tier") or "B").upper()
+        tier_hex = TIER_COLORS.get(tier, "#38BDF8")
+        try:
+            score = float(ch.get("score") or 0.0)
+        except (TypeError, ValueError):
+            score = 0.0
+        is_best = bool(ch.get("is_best")) or (rank == 1 and not bool(ch.get("reroll_recommended")))
+        reroll = bool(ch.get("reroll_recommended"))
+        pivot = str(ch.get("pivot_comp_title") or "").strip()
+
+        # Card outer styling
+        if is_best and not reroll:
+            self.setStyleSheet(
+                "QFrame#aug_cmp_card {"
+                " background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 rgba(253,224,71,0.14), stop:0.35 rgba(15,23,42,0.80), stop:1 rgba(7,12,24,0.92));"
+                " border: 1.8px solid rgba(253,224,71,0.85); border-radius: 14px; }"
+            )
+            self.rank_lbl.setText("#1 ★")
+            self.rank_lbl.setStyleSheet(
+                "background: rgba(245,158,11,0.92); color: #061222; border-radius: 7px;"
+                " padding: 2px 8px; font-size: 11px; font-weight: 900;"
+            )
+        elif reroll:
+            self.setStyleSheet(
+                "QFrame#aug_cmp_card {"
+                " background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 rgba(225,29,72,0.12), stop:0.4 rgba(15,23,42,0.78), stop:1 rgba(7,12,24,0.90));"
+                " border: 1.4px solid rgba(251,113,133,0.62); border-radius: 14px; }"
+            )
+            self.rank_lbl.setText(f"#{rank}")
+            self.rank_lbl.setStyleSheet(
+                "background: rgba(251,113,133,0.22); color: #FDA4AF; border-radius: 7px;"
+                " padding: 2px 8px; font-size: 11px; font-weight: 900;"
+            )
+        else:
+            self.setStyleSheet(
+                "QFrame#aug_cmp_card {"
+                " background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 rgba(255,255,255,0.07), stop:1 rgba(10,18,34,0.84));"
+                " border: 1px solid rgba(255,255,255,0.15); border-top: 1px solid rgba(255,255,255,0.28); border-radius: 14px; }"
+            )
+            self.rank_lbl.setText(f"#{rank}")
+            self.rank_lbl.setStyleSheet(
+                "background: rgba(56,189,248,0.20); color: #7DD3FC; border-radius: 7px;"
+                " padding: 2px 8px; font-size: 11px; font-weight: 900;"
+            )
+
+        self.tier_lbl.setText(tier)
+        self.tier_lbl.setStyleSheet(
+            f"background: rgba(10,18,34,0.90); color: {tier_hex}; border: 1.5px solid {tier_hex};"
+            " border-radius: 7px; font-size: 12px; font-weight: 900;"
+        )
+        self.score_lbl.setText(f"{score:.0f}đ")
+
+        avg_num = _parse_avg_num(ch.get("avg_place"))
+        meta_tier = str(ch.get("meta_tier") or "").strip().upper()
+        if avg_num is not None:
+            self.meta_lbl.setText(f"#{avg_num:.2f}")
+            self.meta_lbl.setToolTip(f"Meta {meta_tier} • Avg #{avg_num:.2f}" if meta_tier else f"Avg #{avg_num:.2f}")
+            self.meta_lbl.setVisible(True)
+        elif meta_tier:
+            self.meta_lbl.setText(f"Meta {meta_tier}")
+            self.meta_lbl.setToolTip(f"Meta Tier {meta_tier}")
+            self.meta_lbl.setVisible(True)
+        else:
+            self.meta_lbl.setVisible(False)
+
+        _, rar_vi, rar_hex = _norm_rarity_info(ch.get("rarity"))
+        self.rarity_lbl.setText(rar_vi)
+        self.rarity_lbl.setStyleSheet(
+            f"background: rgba(15,23,42,0.85); color: {rar_hex}; border: 1px solid {rar_hex};"
+            " border-radius: 6px; padding: 1px 7px; font-size: 10px; font-weight: 800;"
+        )
+        self.rarity_lbl.setVisible(True)
+
+        self.name_lbl.setText(name)
+        self.name_lbl.setStyleSheet("font-size: 14px; font-weight: 900; color: #F8FAFC;")
+        if en_name and en_name.lower() != name.lower():
+            self.en_lbl.setText(en_name)
+            self.en_lbl.setVisible(True)
+        else:
+            self.en_lbl.setVisible(False)
+
+        # Action badge
+        badge_txt = str(ch.get("badge") or "").strip()
+        if reroll:
+            b_txt = badge_txt if ("đổi" in badge_txt.lower() or "reroll" in badge_txt.lower()) else "↻ NÊN ĐỔI Ô NÀY"
+            b_col, b_bg = "#FDA4AF", "rgba(225,29,72,0.26)"
+        elif pivot:
+            b_txt = badge_txt or f"🔄 XOAY BÀI: {pivot[:16]}"
+            b_col, b_bg = "#E9D5FF", "rgba(168,85,247,0.26)"
+        elif is_best and tier in ("S+", "S"):
+            b_txt = badge_txt or "★ CHỌN NGAY"
+            b_col, b_bg = "#FEF08A", "rgba(245,158,11,0.28)"
+        elif tier == "S":
+            b_txt = badge_txt or "★ RẤT MẠNH"
+            b_col, b_bg = "#FDE68A", "rgba(245,158,11,0.22)"
+        elif tier == "A":
+            b_txt = badge_txt or "✓ NÊN LẤY"
+            b_col, b_bg = "#6EE7B7", "rgba(16,185,129,0.22)"
+        else:
+            b_txt = badge_txt or "△ TẠM ĐƯỢC"
+            b_col, b_bg = "#7DD3FC", "rgba(56,189,248,0.18)"
+
+        self.action_lbl.setText(b_txt)
+        self.action_lbl.setStyleSheet(
+            f"background: {b_bg}; color: {b_col}; border: 1px solid {b_col};"
+            " border-radius: 8px; font-size: 11px; font-weight: 900; padding: 0px 8px;"
+        )
+
+        # Category chips + Trait tags
+        self._clear_layout(self.tags_wrap)
+        cats = ch.get("categories") or []
+        if isinstance(cats, str):
+            cats = [cats]
+        traits = ch.get("traits") or []
+        shown = 0
+        for c in list(cats)[:3]:
+            _, c_vi, c_hex = _norm_cat_info(c)
+            pill = QLabel(c_vi)
+            pill.setStyleSheet(
+                f"background: rgba(15,23,42,0.82); color: {c_hex}; border: 1px solid {c_hex};"
+                " border-radius: 6px; padding: 1px 6px; font-size: 9.5px; font-weight: 800;"
+            )
+            self.tags_wrap.addWidget(pill)
+            shown += 1
+        for tr_name in list(traits)[:max(0, 4 - shown)]:
+            tp = QLabel(f"⬡ {tr_name}")
+            tp.setStyleSheet(
+                "background: rgba(168,85,247,0.18); color: #E9D5FF; border: 1px solid rgba(192,132,252,0.52);"
+                " border-radius: 6px; padding: 1px 6px; font-size: 9.5px; font-weight: 700;"
+            )
+            self.tags_wrap.addWidget(tp)
+        self.tags_wrap.addStretch()
+
+        self.score_bar.set_score(score)
+
+        # Breakdown box (2-3 VI lines)
+        self._clear_layout(self.bd_lay)
+        bd_lines: List[str] = []
+        raw_bd = ch.get("breakdown")
+        if isinstance(raw_bd, (list, tuple)):
+            for it in raw_bd:
+                txt = str(it.get("text") or it.get("label") or it.get("reason") or "").strip() if isinstance(it, dict) else str(it or "").strip()
+                if txt:
+                    bd_lines.append(txt)
+        elif isinstance(raw_bd, str) and raw_bd.strip():
+            bd_lines.extend([x.strip() for x in raw_bd.splitlines() if x.strip()])
+        reason = str(ch.get("reason") or "").strip()
+        if reason and not any(reason.lower() in b.lower() for b in bd_lines):
+            bd_lines.append(reason)
+        if pivot and not any(pivot.lower() in b.lower() for b in bd_lines):
+            bd_lines.append(f"✓ Gợi ý xoay bài: {pivot}")
+        if not bd_lines:
+            bd_lines.append("• Lõi đa dụng cân bằng")
+
+        for ln in bd_lines[:3]:
+            display_ln = ln if ln[0] in ("✓", "+", "★", "✅", "⚠", "-", "✕", "✖", "↻", "•") else f"• {ln}"
+            lbl = QLabel(display_ln)
+            lbl.setWordWrap(True)
+            lbl.setStyleSheet(f"font-size: 10.5px; font-weight: 600; color: {_breakdown_color_hex(display_ln)};")
+            self.bd_lay.addWidget(lbl)
+
+        # Compact resolved description + full tooltip
+        full_desc = _clean_aug_desc(ch.get("desc"))
+        short_desc = (full_desc[:108] + "…") if len(full_desc) > 110 else full_desc
+        self.desc_lbl.setText(short_desc or "Chưa có mô tả chi tiết cho lõi này.")
+        self.desc_lbl.setToolTip(full_desc or name)
+
+        # Reroll EV hint
+        reroll_ev = ch.get("reroll_ev")
+        reroll_avail = ch.get("reroll_available", True)
+        ev_val: Optional[float] = None
+        if reroll_ev is not None:
+            try:
+                ev_val = float(reroll_ev)
+            except (TypeError, ValueError):
+                ev_val = None
+
+        if reroll and reroll_avail:
+            if ev_val is not None and ev_val > 0.0:
+                ev_str = f"+EV {ev_val:.1f}đ" if ev_val < 25.0 else f"EV ~{ev_val:.0f}đ"
+                self.ev_lbl.setText(f"↻ Nên đổi ô này ({ev_str})")
+            else:
+                self.ev_lbl.setText("↻ Nên đổi ô này nếu còn lượt")
+            self.ev_lbl.setStyleSheet("font-size: 10.5px; font-weight: 800; color: #FDA4AF;")
+            self.ev_lbl.setVisible(True)
+        elif ev_val is not None and ev_val > 0.0:
+            ev_str = f"+EV {ev_val:.1f}đ" if ev_val < 25.0 else f"EV ~{ev_val:.0f}đ"
+            self.ev_lbl.setText(f"• Đổi ô này: {ev_str} • Giữ lượt nếu đã có lõi mạnh")
+            self.ev_lbl.setStyleSheet("font-size: 10px; font-weight: 600; color: #94A3B8;")
+            self.ev_lbl.setVisible(True)
+        else:
+            self.ev_lbl.setVisible(False)
+
+        self.btn_pick.setEnabled(True)
+        self.btn_pick.setObjectName("primary_btn" if (is_best and not reroll) else "")
+        self.btn_pick.style().unpolish(self.btn_pick)
+        self.btn_pick.style().polish(self.btn_pick)
+
+
+class _AugmentTierRow(QFrame):
+    """Single row in Tab 2 (Bảng Xếp Hạng Lõi Mùa 19) with rarity strip, tier badge, breakdown & '+ So sánh'."""
+
+    add_to_compare = Signal(str)
+
+    def __init__(self, row_data: Dict[str, Any], parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._aug_name = str(row_data.get("name") or "").strip()
+        self.setObjectName("aug_tier_row")
+        self.setStyleSheet(
+            "QFrame#aug_tier_row { background: rgba(255, 255, 255, 0.042);"
+            " border: 1px solid rgba(255, 255, 255, 0.10); border-radius: 11px; }"
+            "QFrame#aug_tier_row:hover { background: rgba(56, 189, 248, 0.10);"
+            " border-color: rgba(56, 189, 248, 0.45); }"
+        )
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 7, 10, 7)
+        lay.setSpacing(10)
+
+        # Left rarity accent strip
+        _, rar_vi, rar_hex = _norm_rarity_info(row_data.get("rarity"))
+        strip = QFrame()
+        strip.setFixedWidth(4)
+        strip.setStyleSheet(f"background: {rar_hex}; border-radius: 2px; border: none;")
+        lay.addWidget(strip)
+
+        # Tier badge
+        tier = str(row_data.get("tier") or "B").upper()
+        t_hex = TIER_COLORS.get(tier, "#38BDF8")
+        tier_lbl = QLabel(tier)
+        tier_lbl.setFixedSize(34, 34)
+        tier_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        tier_lbl.setStyleSheet(
+            f"background: rgba(10,18,34,0.88); color: {t_hex}; border: 1.5px solid {t_hex};"
+            " border-radius: 9px; font-size: 13px; font-weight: 900;"
+        )
+        lay.addWidget(tier_lbl)
+
+        # Center text block (wrapped in Ignored-width host so long names/tags NEVER push '+ So sánh' off-edge)
+        mid_host = QWidget()
+        mid_host.setMinimumWidth(0)
+        mid_host.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        mid_host.setStyleSheet("background: transparent;")
+        mid = QVBoxLayout(mid_host)
+        mid.setContentsMargins(0, 0, 0, 0)
+        mid.setSpacing(2)
+
+        top = QHBoxLayout()
+        top.setSpacing(5)
+        nm_disp = (self._aug_name[:24] + "…") if len(self._aug_name) > 26 else self._aug_name
+        nm_lbl = QLabel(nm_disp)
+        nm_lbl.setMinimumWidth(0)
+        nm_lbl.setStyleSheet("font-size: 12.5px; font-weight: 800; color: #F8FAFC;")
+        top.addWidget(nm_lbl)
+
+        en_name = str(row_data.get("en_name") or "").strip()
+        if en_name and en_name.lower() != self._aug_name.lower() and len(self._aug_name) <= 22:
+            en_disp = (en_name[:18] + "…") if len(en_name) > 20 else en_name
+            en_lbl = QLabel(f"({en_disp})")
+            en_lbl.setMinimumWidth(0)
+            en_lbl.setStyleSheet("font-size: 10px; color: #64748B; font-weight: 600;")
+            top.addWidget(en_lbl)
+
+        rar_pill = QLabel(rar_vi)
+        rar_pill.setStyleSheet(
+            f"background: rgba(15,23,42,0.80); color: {rar_hex}; border: 1px solid {rar_hex};"
+            " border-radius: 5px; padding: 0px 6px; font-size: 9.5px; font-weight: 800;"
+        )
+        top.addWidget(rar_pill)
+
+        cats = row_data.get("categories") or []
+        if isinstance(cats, str):
+            cats = [cats]
+        for c in list(cats)[:2]:
+            _, c_vi, c_hex = _norm_cat_info(c)
+            cp = QLabel(c_vi)
+            cp.setStyleSheet(
+                f"background: rgba(15,23,42,0.75); color: {c_hex}; border: 1px solid {c_hex};"
+                " border-radius: 5px; padding: 0px 5px; font-size: 9.5px; font-weight: 700;"
+            )
+            top.addWidget(cp)
+
+        for tr_n in list(row_data.get("traits") or [])[:1]:
+            tp = QLabel(f"⬡ {tr_n}")
+            tp.setStyleSheet(
+                "background: rgba(168,85,247,0.16); color: #E9D5FF; border-radius: 5px;"
+                " padding: 0px 5px; font-size: 9.5px; font-weight: 700;"
+            )
+            top.addWidget(tp)
+        top.addStretch()
+        mid.addLayout(top)
+
+        # 1-line synergy breakdown
+        bd = row_data.get("breakdown")
+        syn_line = ""
+        if isinstance(bd, (list, tuple)) and bd:
+            first = bd[0]
+            syn_line = str(first.get("text") or first.get("label") or "") if isinstance(first, dict) else str(first)
+        if not syn_line:
+            syn_line = str(row_data.get("reason") or "Lõi đa dụng cân bằng")
+        syn_line = syn_line.strip()
+        if syn_line and syn_line[0] not in ("✓", "+", "★", "✅", "⚠", "-", "✕", "✖", "↻", "•"):
+            syn_line = f"• {syn_line}"
+        syn_short = (syn_line[:78] + "…") if len(syn_line) > 80 else syn_line
+        syn_lbl = QLabel(syn_short)
+        syn_lbl.setMinimumWidth(0)
+        syn_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        syn_lbl.setStyleSheet(f"font-size: 10.5px; font-weight: 600; color: {_breakdown_color_hex(syn_line)};")
+        mid.addWidget(syn_lbl)
+
+        # Short description
+        full_desc = _clean_aug_desc(row_data.get("desc"))
+        if full_desc:
+            short_d = (full_desc[:84] + "…") if len(full_desc) > 86 else full_desc
+            d_lbl = QLabel(short_d)
+            d_lbl.setMinimumWidth(0)
+            d_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            d_lbl.setStyleSheet("font-size: 10px; color: #94A3B8;")
+            d_lbl.setToolTip(full_desc)
+            mid.addWidget(d_lbl)
+            self.setToolTip(f"{self._aug_name}\n{full_desc}")
+
+        lay.addWidget(mid_host, 1)
+
+        # Right metrics (Score + Meta Tier/Avg)
+        right = QVBoxLayout()
+        right.setSpacing(2)
+        right.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        try:
+            sc_val = float(row_data.get("score") or 0.0)
+        except (TypeError, ValueError):
+            sc_val = 0.0
+        sc_lbl = QLabel(f"{sc_val:.0f}đ")
+        sc_lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
+        sc_lbl.setStyleSheet(f"font-size: 14px; font-weight: 900; color: {t_hex};")
+        right.addWidget(sc_lbl)
+
+        avg_num = _parse_avg_num(row_data.get("avg_place"))
+        meta_tier = str(row_data.get("meta_tier") or "").strip().upper()
+        meta_parts: List[str] = []
+        if meta_tier:
+            meta_parts.append(f"Meta {meta_tier}")
+        if avg_num is not None:
+            meta_parts.append(f"#{avg_num:.2f}")
+        if meta_parts:
+            ml = QLabel(" • ".join(meta_parts))
+            ml.setAlignment(Qt.AlignmentFlag.AlignRight)
+            ml.setStyleSheet("font-size: 10px; font-weight: 700; color: #94A3B8;")
+            right.addWidget(ml)
+        lay.addLayout(right)
+
+        # + So sánh button
+        btn_cmp = QPushButton("+ So sánh")
+        btn_cmp.setFixedSize(86, 30)
+        btn_cmp.setStyleSheet(
+            "QPushButton { background: rgba(56,189,248,0.18); color: #7DD3FC;"
+            " border: 1px solid rgba(56,189,248,0.52); border-radius: 9px; font-size: 11px; font-weight: 800; padding: 2px 6px; }"
+            "QPushButton:hover { background: rgba(56,189,248,0.36); color: #FFFFFF; }"
+        )
+        btn_cmp.clicked.connect(lambda _c, nm=self._aug_name: self.add_to_compare.emit(nm))
+        lay.addWidget(btn_cmp)
+
+
+class AugmentAdvisorDialog(QDialog):
+    """Modeless Apple Liquid Glass Interactive Augment Advisor Dialog (980x720, Tab 1 Compare + Tab 2 Tier List)."""
+
+    augment_marked_picked = Signal(str)
+
+    def __init__(
+        self,
+        db: MetaTFTDatabase,
+        advisor: Any,
+        runner: Any = None,
+        active_comp: Optional[MetaComp] = None,
+        season: str = "19",
+        stay_on_top: bool = False,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.db = db
+        self.advisor = advisor
+        self.runner = runner
+        self.active_comp = active_comp
+        self.season = str(season or getattr(db, "season", "19") or "19")
+
+        self._stage: str = "2-1"
+        self._live_active: bool = False
+        self._live_payload: Optional[Dict[str, Any]] = None
+        self._rarity_filter: str = ""
+        self._stage_filter: str = ""
+        self._category_filter: str = ""
+        self._cached_rank_key: Optional[Tuple] = None
+        self._cached_rank_rows: List[Dict[str, Any]] = []
+        self._aug_lookup: Dict[str, Any] = {}
+
+        self.setWindowTitle(f"⚡ Cố Vấn Lõi Nâng Cấp — Mùa {self.season}")
+        if stay_on_top:
+            self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
+        self.resize(980, 720)
+        self.setMinimumSize(860, 620)
+        self.setModal(False)
+
+        # Shared autocomplete source model (VI + EN accent-insensitive)
+        self._aug_model = QStandardItemModel(self)
+
+        self._build_ui()
+        self.refresh_augment_index()
+        self.sync_from_runner()
+
+    # ---- UI Construction ----
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        # 1) Header Row
+        hdr = QHBoxLayout()
+        hdr.setSpacing(10)
+
+        title_col = QVBoxLayout()
+        title_col.setSpacing(2)
+        self.title_lbl = QLabel(f"⚡ CỐ VẤN LÕI NÂNG CẤP — MÙA {self.season}")
+        self.title_lbl.setStyleSheet("font-size: 16px; font-weight: 900; color: #FDE047; letter-spacing: 0.4px;")
+        self.subtitle_lbl = QLabel("Đội hình: Linh hoạt • Đã chọn: 0 lõi")
+        self.subtitle_lbl.setStyleSheet("font-size: 11px; color: #94A3B8; font-weight: 600;")
+        title_col.addWidget(self.title_lbl)
+        title_col.addWidget(self.subtitle_lbl)
+        hdr.addLayout(title_col, 1)
+
+        self.live_pill = QLabel("○ CHẾ ĐỘ THỦ CÔNG")
+        self.live_pill.setFixedHeight(28)
+        self.live_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._set_live_pill_visual(False, 0)
+        hdr.addWidget(self.live_pill)
+
+        self.btn_sync = QPushButton("🔄 Đồng bộ từ trận")
+        self.btn_sync.setFixedHeight(30)
+        self.btn_sync.clicked.connect(self.sync_from_runner)
+        hdr.addWidget(self.btn_sync)
+        root.addLayout(hdr)
+
+        # 2) Shared Match Context Bar (QFrame#glass_card)
+        ctx_card = QFrame()
+        ctx_card.setObjectName("glass_card")
+        cl = QHBoxLayout(ctx_card)
+        cl.setContentsMargins(12, 8, 12, 8)
+        cl.setSpacing(8)
+
+        lbl_st = QLabel("Vòng:")
+        lbl_st.setStyleSheet("font-size: 11px; font-weight: 700; color: #94A3B8;")
+        cl.addWidget(lbl_st)
+
+        self._stage_btns: Dict[str, QPushButton] = {}
+        for st in ("2-1", "3-2", "4-2"):
+            b = QPushButton(st)
+            b.setCheckable(True)
+            b.setChecked(st == self._stage)
+            b.setFixedSize(44, 26)
+            b.clicked.connect(lambda _c, s=st: self._set_stage(s))
+            self._stage_btns[st] = b
+            cl.addWidget(b)
+        self._style_stage_pills()
+
+        lbl_hp = QLabel("HP:")
+        lbl_hp.setStyleSheet("font-size: 11px; font-weight: 700; color: #94A3B8;")
+        cl.addWidget(lbl_hp)
+        self.hp_spin = QSpinBox()
+        self.hp_spin.setRange(1, 100)
+        self.hp_spin.setValue(100)
+        self.hp_spin.setFixedSize(56, 28)
+        self.hp_spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.hp_spin.valueChanged.connect(self._on_context_changed)
+        cl.addWidget(self.hp_spin)
+
+        lbl_g = QLabel("Vàng:")
+        lbl_g.setStyleSheet("font-size: 11px; font-weight: 700; color: #94A3B8;")
+        cl.addWidget(lbl_g)
+        self.gold_spin = QSpinBox()
+        self.gold_spin.setRange(0, 200)
+        self.gold_spin.setValue(10)
+        self.gold_spin.setFixedSize(58, 28)
+        self.gold_spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.gold_spin.valueChanged.connect(self._on_context_changed)
+        cl.addWidget(self.gold_spin)
+
+        self._picked_combos: List[QComboBox] = []
+        self._picked_proxies: List[_AccentFilterProxy] = []
+        for idx, lbl_txt in enumerate(("Lõi 1:", "Lõi 2:")):
+            l_p = QLabel(lbl_txt)
+            l_p.setStyleSheet("font-size: 11px; font-weight: 700; color: #94A3B8;")
+            cl.addWidget(l_p)
+            cb = QComboBox()
+            cb.setEditable(True)
+            cb.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+            cb.setFixedHeight(28)
+            cb.setMinimumWidth(145)
+            cb.view().setStyleSheet(_DARK_POPUP_QSS)
+            le = cb.lineEdit()
+            if le is not None:
+                le.setPlaceholderText(f"Lõi {idx + 1} (chưa chọn)...")
+                proxy = self._attach_dark_completer(le, on_chosen=self._on_context_changed)
+                self._picked_proxies.append(proxy)
+            cb.currentTextChanged.connect(self._on_context_changed)
+            self._picked_combos.append(cb)
+            cl.addWidget(cb, 1)
+
+        btn_reset = QPushButton("↺")
+        btn_reset.setToolTip("Đặt lại ngữ cảnh trận đấu về mặc định")
+        btn_reset.setFixedSize(30, 28)
+        btn_reset.clicked.connect(self._reset_context)
+        cl.addWidget(btn_reset)
+        root.addWidget(ctx_card)
+
+        # 3) Main Tabs
+        self.tabs = QTabWidget()
+        self._build_compare_tab()
+        self._build_ranking_tab()
+        root.addWidget(self.tabs, 1)
+
+    def _build_compare_tab(self) -> None:
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
+
+        # 3 searchable slot pickers
+        slots_row = QHBoxLayout()
+        slots_row.setSpacing(10)
+        self._slot_edits: List[QLineEdit] = []
+        self._slot_proxies: List[_AccentFilterProxy] = []
+
+        for idx in range(3):
+            col = QVBoxLayout()
+            col.setSpacing(4)
+            lbl = QLabel(f"Ô LÕI #{idx + 1}")
+            lbl.setStyleSheet("font-size: 10px; font-weight: 900; color: #7DD3FC; letter-spacing: 0.5px;")
+            col.addWidget(lbl)
+
+            inp_row = QHBoxLayout()
+            inp_row.setSpacing(4)
+            ed = QLineEdit()
+            ed.setPlaceholderText(f"🔍 Gõ tên lõi #{idx + 1} (Việt/Anh)...")
+            ed.setFixedHeight(32)
+            proxy = self._attach_dark_completer(ed, on_chosen=self._on_manual_slot_changed)
+            ed.textChanged.connect(self._on_manual_slot_changed)
+            inp_row.addWidget(ed, 1)
+
+            btn_clr = QPushButton("✕")
+            btn_clr.setToolTip(f"Xóa Ô Lõi #{idx + 1}")
+            btn_clr.setFixedSize(28, 32)
+            btn_clr.setStyleSheet(
+                "QPushButton { background: rgba(255,255,255,0.06); color: #94A3B8; border-radius: 8px; padding: 0px; }"
+                "QPushButton:hover { background: rgba(239,68,68,0.28); color: #FFFFFF; border-color: rgba(251,113,133,0.65); }"
+            )
+            btn_clr.clicked.connect(lambda _c, e=ed: e.clear())
+            inp_row.addWidget(btn_clr)
+
+            col.addLayout(inp_row)
+            slots_row.addLayout(col, 1)
+            self._slot_edits.append(ed)
+            self._slot_proxies.append(proxy)
+        lay.addLayout(slots_row)
+
+        # Prominent Verdict Pill
+        self.verdict_frame = QFrame()
+        self.verdict_frame.setObjectName("verdict_pill")
+        self.verdict_frame.setStyleSheet(
+            "QFrame#verdict_pill {"
+            " background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 rgba(245,158,11,0.24), stop:0.55 rgba(14,116,144,0.28), stop:1 rgba(16,185,129,0.22));"
+            " border: 1px solid rgba(253,224,71,0.58); border-radius: 11px; }"
+        )
+        vl = QHBoxLayout(self.verdict_frame)
+        vl.setContentsMargins(14, 7, 14, 7)
+        self.verdict_lbl = QLabel("⚡ Chọn tối đa 3 lõi ở trên hoặc mở chọn Lõi trong TFT để nhận phân tích tức thì.")
+        self.verdict_lbl.setWordWrap(True)
+        self.verdict_lbl.setStyleSheet("font-size: 12.5px; font-weight: 800; color: #FEF9C3;")
+        vl.addWidget(self.verdict_lbl)
+        lay.addWidget(self.verdict_frame)
+
+        # 3 Side-by-Side Comparison Cards
+        cards_row = QHBoxLayout()
+        cards_row.setSpacing(10)
+        self._cmp_cards: List[_AugmentCompareCard] = []
+        for idx in range(3):
+            card = _AugmentCompareCard(idx)
+            card.marked_picked.connect(self._on_card_marked_picked)
+            cards_row.addWidget(card, 1)
+            self._cmp_cards.append(card)
+        lay.addLayout(cards_row, 1)
+
+        self.tabs.addTab(tab, "⚖️ So sánh 3 Lõi")
+
+    def _build_ranking_tab(self) -> None:
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        lay.setContentsMargins(12, 12, 12, 10)
+        lay.setSpacing(8)
+
+        # Search + Sort + Count
+        r1 = QHBoxLayout()
+        r1.setSpacing(8)
+        self.rank_search = QLineEdit()
+        self.rank_search.setPlaceholderText("🔍 Tìm tên lõi Việt/Anh, tộc/hệ, hiệu ứng...")
+        self.rank_search.setFixedHeight(32)
+        self.rank_search.textChanged.connect(self._render_ranking_list)
+        r1.addWidget(self.rank_search, 1)
+
+        self.sort_cb = QComboBox()
+        self.sort_cb.setFixedHeight(32)
+        self.sort_cb.setMinimumWidth(165)
+        self.sort_cb.addItems(["Điểm hợp đội hình ↓", "Meta Tier ↓", "Tên A-Z"])
+        self.sort_cb.view().setStyleSheet(_DARK_POPUP_QSS)
+        self.sort_cb.currentIndexChanged.connect(self._render_ranking_list)
+        r1.addWidget(self.sort_cb)
+
+        self.rank_count_lbl = QLabel("0 lõi")
+        self.rank_count_lbl.setStyleSheet("font-size: 11px; font-weight: 700; color: #94A3B8;")
+        r1.addWidget(self.rank_count_lbl)
+        lay.addLayout(r1)
+
+        # Filter pills row (Rarity | Stage | Category)
+        r2 = QHBoxLayout()
+        r2.setSpacing(6)
+
+        lbl_rar = QLabel("Bậc:")
+        lbl_rar.setStyleSheet("color: #94A3B8; font-size: 11px; font-weight: 700;")
+        r2.addWidget(lbl_rar)
+        self._rar_btns: Dict[str, QPushButton] = {}
+        for key, label in [("", "Tất cả"), ("Silver", "Bạc"), ("Gold", "Vàng"), ("Prismatic", "Kim Cương")]:
+            b = self._make_filter_pill(label, key == "")
+            b.clicked.connect(lambda _c, k=key: self._set_rarity_filter(k))
+            self._rar_btns[key] = b
+            r2.addWidget(b)
+
+        r2.addWidget(self._make_vsep())
+
+        lbl_stg = QLabel("Vòng:")
+        lbl_stg.setStyleSheet("color: #94A3B8; font-size: 11px; font-weight: 700;")
+        r2.addWidget(lbl_stg)
+        self._stg_filter_btns: Dict[str, QPushButton] = {}
+        for key, label in [("", "Mọi vòng"), ("2-1", "2-1"), ("3-2", "3-2"), ("4-2", "4-2")]:
+            b = self._make_filter_pill(label, key == "")
+            b.clicked.connect(lambda _c, k=key: self._set_stage_filter(k))
+            self._stg_filter_btns[key] = b
+            r2.addWidget(b)
+        r2.addStretch()
+        lay.addLayout(r2)
+
+        r3 = QHBoxLayout()
+        r3.setSpacing(6)
+        lbl_cat = QLabel("Loại:")
+        lbl_cat.setStyleSheet("color: #94A3B8; font-size: 11px; font-weight: 700;")
+        r3.addWidget(lbl_cat)
+        self._cat_btns: Dict[str, QPushButton] = {}
+        for key, label in [
+            ("", "Tất cả"),
+            ("econ", "Kinh tế"),
+            ("combat", "Giao tranh"),
+            ("item", "Trang bị"),
+            ("emblem", "Ấn Tộc/Hệ"),
+            ("reroll", "Roll"),
+            ("hero", "Anh hùng"),
+        ]:
+            b = self._make_filter_pill(label, key == "")
+            b.clicked.connect(lambda _c, k=key: self._set_category_filter(k))
+            self._cat_btns[key] = b
+            r3.addWidget(b)
+        r3.addStretch()
+        lay.addLayout(r3)
+
+        # Transparent QScrollArea listing up to 100 matching _AugmentTierRow items
+        self.rank_scroll = QScrollArea()
+        self.rank_scroll.setWidgetResizable(True)
+        self.rank_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.rank_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.rank_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        self.rank_scroll.viewport().setObjectName("aug_rank_vp")
+        self.rank_scroll.viewport().setAutoFillBackground(False)
+        self.rank_scroll.viewport().setStyleSheet("QWidget#aug_rank_vp { background: transparent; }")
+        self.rank_body = QWidget()
+        self.rank_body.setObjectName("aug_rank_body")
+        self.rank_body.setAutoFillBackground(False)
+        self.rank_body.setStyleSheet("QWidget#aug_rank_body { background: transparent; }")
+        self.rank_lay = QVBoxLayout(self.rank_body)
+        self.rank_lay.setContentsMargins(2, 2, 6, 4)
+        self.rank_lay.setSpacing(6)
+        self.rank_scroll.setWidget(self.rank_body)
+        lay.addWidget(self.rank_scroll, 1)
+
+        self.tabs.addTab(tab, f"🏆 Bảng Xếp Hạng Lõi Mùa {self.season}")
+
+    # ---- Helper Styling & Completer ----
+    @staticmethod
+    def _make_vsep() -> QLabel:
+        sep = QLabel("|")
+        sep.setStyleSheet("color: rgba(148,163,184,0.35); font-weight: 700; padding: 0px 2px;")
+        return sep
+
+    @staticmethod
+    def _make_filter_pill(label: str, checked: bool) -> QPushButton:
+        b = QPushButton(label)
+        b.setCheckable(True)
+        b.setChecked(checked)
+        b.setFixedHeight(25)
+        AugmentAdvisorDialog._apply_pill_style(b, checked)
+        return b
+
+    @staticmethod
+    def _apply_pill_style(b: QPushButton, active: bool) -> None:
+        if active:
+            b.setStyleSheet(
+                "QPushButton { background: rgba(56,189,248,0.30); color: #F0F9FF;"
+                " border: 1px solid rgba(56,189,248,0.78); border-radius: 9px;"
+                " font-size: 10.5px; font-weight: 800; padding: 1px 8px; }"
+            )
+        else:
+            b.setStyleSheet(
+                "QPushButton { background: rgba(255,255,255,0.05); color: #94A3B8;"
+                " border: 1px solid rgba(255,255,255,0.12); border-radius: 9px;"
+                " font-size: 10.5px; font-weight: 700; padding: 1px 8px; }"
+                "QPushButton:hover { color: #FFFFFF; border-color: rgba(56,189,248,0.55); }"
+            )
+
+    def _style_stage_pills(self) -> None:
+        for st, b in self._stage_btns.items():
+            active = st == self._stage
+            b.setChecked(active)
+            if active:
+                b.setStyleSheet(
+                    "QPushButton { background: rgba(245,158,11,0.34); color: #FEF08A;"
+                    " border: 1px solid rgba(253,224,71,0.80); border-radius: 9px;"
+                    " font-size: 11px; font-weight: 900; padding: 0px; }"
+                )
+            else:
+                b.setStyleSheet(
+                    "QPushButton { background: rgba(255,255,255,0.05); color: #94A3B8;"
+                    " border: 1px solid rgba(255,255,255,0.12); border-radius: 9px;"
+                    " font-size: 11px; font-weight: 700; padding: 0px; }"
+                    "QPushButton:hover { color: #FFFFFF; border-color: rgba(56,189,248,0.55); }"
+                )
+
+    def _set_live_pill_visual(self, active: bool, count: int = 0) -> None:
+        self._live_active = bool(active)
+        if active:
+            self.live_pill.setText(f"● LIVE OCR: {count} LÕI")
+            self.live_pill.setStyleSheet(
+                "background: rgba(16,185,129,0.24); color: #6EE7B7;"
+                " border: 1px solid rgba(52,211,153,0.72); border-radius: 11px;"
+                " padding: 2px 11px; font-size: 10.5px; font-weight: 900;"
+            )
+        else:
+            self.live_pill.setText("○ CHẾ ĐỘ THỦ CÔNG")
+            self.live_pill.setStyleSheet(
+                "background: rgba(15,23,42,0.72); color: #94A3B8;"
+                " border: 1px solid rgba(148,163,184,0.32); border-radius: 11px;"
+                " padding: 2px 11px; font-size: 10.5px; font-weight: 800;"
+            )
+
+    def _attach_dark_completer(
+        self,
+        line_edit: QLineEdit,
+        on_chosen: Optional[Callable[[], None]] = None,
+    ) -> _AccentFilterProxy:
+        proxy = _AccentFilterProxy(line_edit)
+        proxy.setSourceModel(self._aug_model)
+        comp = QCompleter(proxy, line_edit)
+        comp.setCompletionMode(QCompleter.CompletionMode.UnfilteredPopupCompletion)
+        comp.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        comp.setMaxVisibleItems(10)
+        popup = comp.popup()
+        if popup is not None:
+            popup.setStyleSheet(_DARK_POPUP_QSS)
+        line_edit.setCompleter(comp)
+        line_edit.textEdited.connect(proxy.set_query)
+
+        def _on_activated(idx: QModelIndex) -> None:
+            name = str(idx.data(_AccentFilterProxy.NAME_ROLE) or idx.data() or "").strip()
+            if name:
+                def _apply() -> None:
+                    line_edit.blockSignals(True)
+                    line_edit.setText(name)
+                    line_edit.blockSignals(False)
+                    if on_chosen:
+                        on_chosen()
+                QTimer.singleShot(0, _apply)
+
+        comp.activated[QModelIndex].connect(_on_activated)
+        return proxy
+
+    # ---- Context & Data Helpers ----
+    def _picked_augments_list(self) -> List[str]:
+        out: List[str] = []
+        for cb in self._picked_combos:
+            txt = cb.currentText().strip()
+            if txt:
+                # Strip optional " — English" display suffix if pasted
+                clean = txt.split(" — ")[0].strip()
+                if clean and clean not in out:
+                    out.append(clean)
+        return out
+
+    def _update_subtitle(self) -> None:
+        comp_title = self.active_comp.title if self.active_comp is not None else "Linh hoạt (Chưa chọn bài)"
+        picked = self._picked_augments_list()
+        self.subtitle_lbl.setText(f"Đội hình: {comp_title}  •  Đã chọn: {len(picked)} lõi")
+
+    def _build_context(self) -> Any:
+        """Build an AugmentContext (when available) or context dict merged with UI Match Context Bar overrides."""
+        try:
+            from ..engine.planners import AugmentContext
+        except Exception:
+            AugmentContext = None  # type: ignore[assignment]
+
+        raw_live: Any = None
+        if self.runner is not None:
+            get_ctx = getattr(self.runner, "get_live_augment_context", None)
+            if callable(get_ctx):
+                try:
+                    raw_live = get_ctx()
+                except Exception:
+                    raw_live = None
+            if raw_live is None:
+                st = getattr(self.runner, "state", None)
+                if st is not None and hasattr(st, "to_dict"):
+                    try:
+                        raw_live = st.to_dict()
+                    except Exception:
+                        raw_live = None
+
+        picked = self._picked_augments_list()
+        ui_stage = self._stage
+        ui_hp = int(self.hp_spin.value())
+        ui_gold = int(self.gold_spin.value())
+
+        if AugmentContext is not None:
+            live_ctx = (
+                raw_live.get("ctx")
+                if isinstance(raw_live, dict) and isinstance(raw_live.get("ctx"), AugmentContext)
+                else raw_live
+            )
+            if isinstance(live_ctx, AugmentContext):
+                return AugmentContext(
+                    stage=ui_stage,
+                    hp=ui_hp,
+                    gold=ui_gold,
+                    level=int(getattr(live_ctx, "level", 4) or 4),
+                    streak=int(getattr(live_ctx, "streak", 0) or 0),
+                    picked_augments=list(picked),
+                    board_units=list(getattr(live_ctx, "board_units", []) or []),
+                    bench_units=list(getattr(live_ctx, "bench_units", []) or []),
+                    item_bench=list(getattr(live_ctx, "item_bench", []) or []),
+                    equipped_counts=dict(getattr(live_ctx, "equipped_counts", {}) or {}),
+                    live_players=list(getattr(live_ctx, "live_players", []) or []),
+                    overall_win_chance=float(getattr(live_ctx, "overall_win_chance", 50.0) or 50.0),
+                    contested_count=int(getattr(live_ctx, "contested_count", 0) or 0),
+                    round_timer_s=getattr(live_ctx, "round_timer_s", None),
+                )
+            sd = dict(raw_live) if isinstance(raw_live, dict) else {}
+            sd["stage"] = ui_stage
+            sd["hp"] = ui_hp
+            sd["gold"] = ui_gold
+            sd["augments"] = list(picked)
+            if hasattr(AugmentContext, "from_state_dict"):
+                return AugmentContext.from_state_dict(sd)
+            return AugmentContext(stage=ui_stage, hp=ui_hp, gold=ui_gold, picked_augments=list(picked))
+
+        ctx_dict: Dict[str, Any] = dict(raw_live) if isinstance(raw_live, dict) else {}
+        ctx_dict["stage"] = ui_stage
+        ctx_dict["hp"] = ui_hp
+        ctx_dict["gold"] = ui_gold
+        ctx_dict["picked_augments"] = list(picked)
+        ctx_dict["augments"] = list(picked)
+        if self.active_comp is not None:
+            ctx_dict["comp_title"] = self.active_comp.title
+            ctx_dict["play_style"] = self.active_comp.play_style
+        return ctx_dict
+
+    def _find_aug_meta(self, name: str, en_name: str = "", api_name: str = "") -> Optional[Any]:
+        for key in (
+            str(api_name or "").strip().lower(),
+            strip_accents(str(name or "")).strip().lower(),
+            strip_accents(str(en_name or "")).strip().lower(),
+        ):
+            if key and key in self._aug_lookup:
+                return self._aug_lookup[key]
+        return None
+
+    def _enrich_choice(self, ch: Dict[str, Any]) -> Dict[str, Any]:
+        out = dict(ch)
+        meta = self._find_aug_meta(
+            str(out.get("name") or out.get("raw") or ""),
+            str(out.get("en_name") or ""),
+            str(out.get("api_name") or ""),
+        )
+        if meta is not None:
+            out.setdefault("name", getattr(meta, "name", out.get("raw", "")))
+            if not out.get("en_name"):
+                out["en_name"] = getattr(meta, "en_name", "")
+            if not out.get("api_name"):
+                out["api_name"] = getattr(meta, "api_name", "")
+            if not out.get("desc"):
+                out["desc"] = getattr(meta, "desc", "")
+            if not out.get("rarity"):
+                out["rarity"] = getattr(meta, "rarity", None) or getattr(meta, "tier", "Gold")
+            if not out.get("traits"):
+                out["traits"] = list(getattr(meta, "traits", []) or [])
+            if out.get("avg_place") is None and getattr(meta, "avg_place", None) is not None:
+                out["avg_place"] = getattr(meta, "avg_place")
+            if not out.get("meta_tier") and getattr(meta, "meta_tier", ""):
+                out["meta_tier"] = getattr(meta, "meta_tier")
+            if not out.get("categories") and getattr(meta, "categories", None):
+                out["categories"] = list(getattr(meta, "categories"))
+        if not out.get("rarity"):
+            out["rarity"] = "Gold"
+        if not out.get("categories"):
+            out["categories"] = _infer_categories_from_text(
+                str(out.get("name") or ""),
+                str(out.get("en_name") or ""),
+                str(out.get("desc") or ""),
+                list(out.get("traits") or []),
+            )
+        return out
+
+    def _call_score_choices(self, raw_titles: List[str], ctx: Any) -> Dict[str, Any]:
+        if self.advisor is None or not hasattr(self.advisor, "score_choices"):
+            return {"best_idx": 0, "choices": []}
+        fn = self.advisor.score_choices
+        try:
+            sig = inspect.signature(fn)
+            params = sig.parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            kwargs: Dict[str, Any] = {}
+            if "stage" in params or has_var_kw:
+                kwargs["stage"] = self._stage
+            if "ctx" in params or has_var_kw:
+                kwargs["ctx"] = ctx
+            if ("comp_selector" in params or has_var_kw) and self.runner is not None:
+                kwargs["comp_selector"] = getattr(self.runner, "comp_selector", None)
+            return fn(raw_titles, self.active_comp, **kwargs)
+        except TypeError:
+            return fn(raw_titles, self.active_comp, self._stage)
+
+    def _fallback_rank_all(self, ctx: Any, rarity_filter: str, stage_filter: str, category_filter: str) -> List[Dict[str, Any]]:
+        """Fast O(N) fallback when AugmentAdvisor.rank_all_augments is not yet present."""
+        augs = list(getattr(self.db, "augments", []) or [])
+        comp = self.active_comp
+        comp_traits = {strip_accents(t).lower() for t in (comp.traits if comp else [])}
+        play_style = (comp.play_style if comp else "Fast 8").lower()
+        ctx_stage = ctx.get("stage") if isinstance(ctx, dict) else getattr(ctx, "stage", None)
+        ctx_hp = ctx.get("hp") if isinstance(ctx, dict) else getattr(ctx, "hp", 100)
+        st_use = stage_filter or str(ctx_stage or self._stage or "2-1")
+        is_early = st_use.startswith("2")
+        is_late = st_use.startswith("4")
+        hp = int(ctx_hp if ctx_hp is not None else 100)
+        rar_f_norm = _norm_rarity_info(rarity_filter)[0] if rarity_filter else ""
+        cat_f_norm = _norm_cat_info(category_filter)[0] if category_filter else ""
+
+        rows: List[Dict[str, Any]] = []
+        for aug in augs:
+            rar_en, _, _ = _norm_rarity_info(getattr(aug, "rarity", None) or getattr(aug, "tier", "Gold"))
+            if rar_f_norm and rar_en != rar_f_norm:
+                continue
+            aug_stages = getattr(aug, "rounds", None) or getattr(aug, "stages", None)
+            if stage_filter and isinstance(aug_stages, (list, tuple, set)) and aug_stages:
+                if stage_filter not in {str(s).strip() for s in aug_stages}:
+                    continue
+            traits = list(getattr(aug, "traits", []) or [])
+            desc = str(getattr(aug, "desc", "") or "")
+            name = str(getattr(aug, "name", "") or "")
+            en_name = str(getattr(aug, "en_name", "") or "")
+            vi_cats_fn = getattr(aug, "vi_categories", None)
+            cats = (
+                list(vi_cats_fn())
+                if callable(vi_cats_fn)
+                else (list(getattr(aug, "categories", []) or []) or _infer_categories_from_text(name, en_name, desc, traits))
+            )
+            cat_keys = {_norm_cat_info(c)[0] for c in cats}
+            if cat_f_norm and cat_f_norm not in cat_keys:
+                continue
+
+            score = 64.0
+            bd: List[str] = []
+            aug_traits = {strip_accents(t).lower() for t in traits}
+            dl = strip_accents(f"{name} {en_name} {desc}").lower()
+            if aug_traits:
+                if aug_traits & comp_traits:
+                    score += 24.0
+                    bd.append(f"✓ Đúng tộc/hệ bài ({', '.join(traits)})")
+                elif comp_traits:
+                    score -= 18.0
+                    bd.append(f"⚠ Khác tộc/hệ ({', '.join(traits)})")
+            if "econ" in cat_keys:
+                if is_early:
+                    score += 15.0 if "fast" in play_style else 10.0
+                    bd.append("✓ Kinh tế mạnh đầu trận" + (" (hợp Fast 8/9)" if "fast" in play_style else ""))
+                elif is_late:
+                    score -= 6.0
+                    bd.append("⚠ Kinh tế muộn vòng 4-2")
+            if "reroll" in cat_keys:
+                if "lvl" in play_style:
+                    score += 17.0
+                    bd.append("✓ Rất hợp đội hình Slow Roll")
+                else:
+                    score += 5.0
+                    bd.append("• Tiết kiệm lượt roll")
+            if "combat" in cat_keys:
+                bonus = 14.0 if (is_late or hp <= 45) else 9.0
+                score += bonus
+                bd.append("✓ Tăng sức mạnh giao tranh trực tiếp")
+            if "item" in cat_keys:
+                score += 10.0
+                bd.append("✓ Bổ sung trang bị cho carry/tank")
+
+            avg_p = _parse_avg_num(getattr(aug, "avg_place", None))
+            meta_t = str(getattr(aug, "meta_tier", "") or "").upper()
+            if avg_p is not None:
+                score += max(-10.0, min(12.0, (4.45 - avg_p) * 14.0))
+
+            score = max(25.0, min(99.0, round(score, 1)))
+            if score >= 92:
+                tier = "S+"
+            elif score >= 84:
+                tier = "S"
+            elif score >= 73:
+                tier = "A"
+            elif score >= 61:
+                tier = "B"
+            elif score >= 48:
+                tier = "C"
+            else:
+                tier = "D"
+
+            rows.append({
+                "name": name,
+                "en_name": en_name,
+                "api_name": str(getattr(aug, "api_name", "") or ""),
+                "desc": desc,
+                "rarity": rar_en,
+                "tier": tier,
+                "score": score,
+                "avg_place": avg_p,
+                "meta_tier": meta_t,
+                "categories": cats,
+                "traits": traits,
+                "breakdown": bd[:3] or ["• Lõi đa dụng cân bằng"],
+                "reason": bd[0] if bd else "Lõi đa dụng cân bằng",
+            })
+
+        rows.sort(key=lambda r: (float(r.get("score") or 0.0), r.get("name", "")), reverse=True)
+        return rows
+
+    def _get_ranked_augments(self) -> List[Dict[str, Any]]:
+        ctx = self._build_context()
+        cache_key = (
+            self.active_comp.title if self.active_comp else "",
+            self._stage,
+            int(self.hp_spin.value()),
+            int(self.gold_spin.value()),
+            tuple(self._picked_augments_list()),
+            self._rarity_filter,
+            self._stage_filter,
+            self._category_filter,
+            len(getattr(self.db, "augments", []) or []),
+        )
+        if self._cached_rank_key == cache_key:
+            return self._cached_rank_rows
+
+        rows: List[Dict[str, Any]] = []
+        rank_fn = getattr(self.advisor, "rank_all_augments", None)
+        if callable(rank_fn):
+            try:
+                sig = inspect.signature(rank_fn)
+                params = sig.parameters
+                has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                kwargs: Dict[str, Any] = {}
+                if "ctx" in params or has_var_kw:
+                    kwargs["ctx"] = ctx
+                if "rarity_filter" in params or has_var_kw:
+                    kwargs["rarity_filter"] = self._rarity_filter
+                if "stage_filter" in params or has_var_kw:
+                    kwargs["stage_filter"] = self._stage_filter
+                if "category_filter" in params or has_var_kw:
+                    kwargs["category_filter"] = self._category_filter
+                raw_rows = rank_fn(self.active_comp, **kwargs) or []
+                rows = [self._enrich_choice(r) for r in raw_rows if isinstance(r, dict)]
+            except Exception:
+                rows = self._fallback_rank_all(ctx, self._rarity_filter, self._stage_filter, self._category_filter)
+        else:
+            rows = self._fallback_rank_all(ctx, self._rarity_filter, self._stage_filter, self._category_filter)
+
+        self._cached_rank_key = cache_key
+        self._cached_rank_rows = rows
+        return rows
+
+    # ---- Filter & Context Slots ----
+    def _set_stage(self, st: str) -> None:
+        self._stage = st
+        self._style_stage_pills()
+        self._on_context_changed()
+
+    def _set_rarity_filter(self, key: str) -> None:
+        self._rarity_filter = key
+        for k, b in self._rar_btns.items():
+            b.setChecked(k == key)
+            self._apply_pill_style(b, k == key)
+        self._cached_rank_key = None
+        self._render_ranking_list()
+
+    def _set_stage_filter(self, key: str) -> None:
+        self._stage_filter = key
+        for k, b in self._stg_filter_btns.items():
+            b.setChecked(k == key)
+            self._apply_pill_style(b, k == key)
+        self._cached_rank_key = None
+        self._render_ranking_list()
+
+    def _set_category_filter(self, key: str) -> None:
+        self._category_filter = key
+        for k, b in self._cat_btns.items():
+            b.setChecked(k == key)
+            self._apply_pill_style(b, k == key)
+        self._cached_rank_key = None
+        self._render_ranking_list()
+
+    def _reset_context(self) -> None:
+        self._stage = "2-1"
+        self._style_stage_pills()
+        self.hp_spin.blockSignals(True)
+        self.gold_spin.blockSignals(True)
+        self.hp_spin.setValue(100)
+        self.gold_spin.setValue(10)
+        self.hp_spin.blockSignals(False)
+        self.gold_spin.blockSignals(False)
+        for cb in self._picked_combos:
+            cb.blockSignals(True)
+            cb.setCurrentText("")
+            cb.blockSignals(False)
+        self._on_context_changed()
+
+    def _on_context_changed(self, *_args) -> None:
+        self._live_payload = None
+        self._cached_rank_key = None
+        self._update_subtitle()
+        self._recompute_comparison()
+        self._render_ranking_list()
+
+    def _on_manual_slot_changed(self, *_args) -> None:
+        self._live_payload = None
+        self._recompute_comparison()
+
+    def _on_card_marked_picked(self, aug_name: str) -> None:
+        clean = str(aug_name or "").strip()
+        if not clean:
+            return
+        # Populate first empty Lõi 1 / Lõi 2 context picker if not already recorded
+        existing = self._picked_augments_list()
+        if clean not in existing:
+            for cb in self._picked_combos:
+                if not cb.currentText().strip():
+                    cb.blockSignals(True)
+                    cb.setCurrentText(clean)
+                    cb.blockSignals(False)
+                    break
+        self._live_payload = None
+        self._update_subtitle()
+        self._cached_rank_key = None
+        self.augment_marked_picked.emit(clean)
+        self._recompute_comparison()
+        self._render_ranking_list()
+
+    def _on_add_to_compare(self, aug_name: str) -> None:
+        clean = str(aug_name or "").strip()
+        if not clean:
+            return
+        # Avoid duplicate slot; otherwise pick first empty slot or replace slot #3
+        existing_texts = [e.text().strip() for e in self._slot_edits]
+        if clean not in existing_texts:
+            target_idx = next((i for i, t in enumerate(existing_texts) if not t), 2)
+            ed = self._slot_edits[target_idx]
+            ed.blockSignals(True)
+            ed.setText(clean)
+            ed.blockSignals(False)
+        self._live_payload = None
+        self._recompute_comparison()
+        self.tabs.setCurrentIndex(0)
+
+    # ---- Render Tab 1 Comparison & Tab 2 Ranking ----
+    def _recompute_comparison(self) -> None:
+        raw_inputs = [e.text().strip() for e in self._slot_edits]
+        filled_indices = [i for i, t in enumerate(raw_inputs) if t]
+
+        if not filled_indices:
+            for card in self._cmp_cards:
+                card.set_empty()
+            self.verdict_lbl.setText("⚡ Chọn tối đa 3 lõi ở trên hoặc mở bảng chọn Lõi trong TFT để nhận phân tích tức thì.")
+            return
+
+        # Use rich live payload choices if matching current slots; else rescore via advisor
+        slot_choices: Dict[int, Dict[str, Any]] = {}
+        reroll_plan = ""
+
+        def _extract_rp_text(rp_obj: Any) -> str:
+            if isinstance(rp_obj, dict):
+                return str(rp_obj.get("reason") or "").strip()
+            return str(rp_obj or "").strip()
+
+        if self._live_payload and isinstance(self._live_payload.get("choices"), list):
+            for pos, ch in enumerate(self._live_payload["choices"][:3]):
+                if isinstance(ch, dict):
+                    idx = int(ch.get("index", pos))
+                    if 0 <= idx < 3:
+                        slot_choices[idx] = self._enrich_choice(ch)
+            reroll_plan = _extract_rp_text(self._live_payload.get("reroll_plan"))
+        else:
+            ctx = self._build_context()
+            titles_to_score = [raw_inputs[i] for i in filled_indices]
+            res = self._call_score_choices(titles_to_score, ctx) or {}
+            reroll_plan = _extract_rp_text(res.get("reroll_plan"))
+            scored = list(res.get("choices") or [])
+            for slot_i, ch in zip(filled_indices, scored):
+                if isinstance(ch, dict):
+                    ec = self._enrich_choice(ch)
+                    ec["index"] = slot_i
+                    slot_choices[slot_i] = ec
+
+        # Rank populated slots by score descending
+        ranked_slots = sorted(
+            slot_choices.keys(),
+            key=lambda i: float(slot_choices[i].get("score") or 0.0),
+            reverse=True,
+        )
+        rank_map = {slot_i: r + 1 for r, slot_i in enumerate(ranked_slots)}
+
+        # Ensure #1 non-reroll is marked best if advisor didn't explicitly flag
+        if ranked_slots and not any(bool(slot_choices[i].get("is_best")) for i in ranked_slots):
+            top_i = ranked_slots[0]
+            if not bool(slot_choices[top_i].get("reroll_recommended")):
+                slot_choices[top_i]["is_best"] = True
+
+        for idx in range(3):
+            if idx in slot_choices:
+                self._cmp_cards[idx].set_choice(slot_choices[idx], rank_map.get(idx, idx + 1))
+            else:
+                self._cmp_cards[idx].set_empty()
+
+        # Update prominent Verdict Pill
+        if ranked_slots:
+            best_i = next((i for i in ranked_slots if bool(slot_choices[i].get("is_best"))), ranked_slots[0])
+            best_ch = slot_choices[best_i]
+            best_name = str(best_ch.get("name") or best_ch.get("raw") or "")
+            best_tier = str(best_ch.get("tier") or "A")
+            best_score = float(best_ch.get("score") or 0.0)
+            reroll_slots = [i + 1 for i in sorted(slot_choices.keys()) if bool(slot_choices[i].get("reroll_recommended"))]
+
+            parts = [f"★ CHỌN Ô #{best_i + 1}: {best_name} ({best_tier} • {best_score:.0f}đ)"]
+            if reroll_plan:
+                parts.append(reroll_plan)
+            elif reroll_slots:
+                rs_str = ", ".join(f"Ô #{n}" for n in reroll_slots)
+                parts.append(f"Đổi {rs_str} nếu còn lượt")
+            self.verdict_lbl.setText("  •  ".join(parts))
+
+    def _render_ranking_list(self) -> None:
+        while self.rank_lay.count():
+            it = self.rank_lay.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+
+        all_rows = self._get_ranked_augments()
+        q = strip_accents(self.rank_search.text().strip()).lower()
+        q_tokens = q.split() if q else []
+
+        filtered: List[Dict[str, Any]] = []
+        for r in all_rows:
+            if q_tokens:
+                hay = strip_accents(
+                    f"{r.get('name', '')} {r.get('en_name', '')} {r.get('desc', '')} "
+                    f"{' '.join(r.get('traits') or [])} {' '.join(r.get('categories') or [])}"
+                ).lower()
+                if not all(tok in hay for tok in q_tokens):
+                    continue
+            filtered.append(r)
+
+        sort_idx = self.sort_cb.currentIndex()
+        if sort_idx == 1:  # Meta Tier ↓
+            filtered.sort(
+                key=lambda r: (
+                    _TIER_ORDER.get(str(r.get("meta_tier") or r.get("tier") or "C").upper(), 0),
+                    -(_parse_avg_num(r.get("avg_place")) or 9.0),
+                    float(r.get("score") or 0.0),
+                ),
+                reverse=True,
+            )
+        elif sort_idx == 2:  # Tên A-Z
+            filtered.sort(key=lambda r: strip_accents(str(r.get("name") or "")).lower())
+        else:  # Điểm hợp đội hình ↓
+            filtered.sort(key=lambda r: (float(r.get("score") or 0.0), str(r.get("name") or "")), reverse=True)
+
+        total_augs = len(getattr(self.db, "augments", []) or [])
+        shown = filtered[:100]
+        self.rank_count_lbl.setText(f"Hiển thị {len(shown)} / {len(filtered)} (tổng {total_augs} lõi)")
+
+        if not shown:
+            empty = QLabel("⚠️ Không tìm thấy lõi nào khớp bộ lọc hiện tại.")
+            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            empty.setStyleSheet("padding: 36px; color: #94A3B8; font-size: 13px;")
+            self.rank_lay.addWidget(empty)
+            self.rank_lay.addStretch()
+            return
+
+        for r in shown:
+            row_w = _AugmentTierRow(r)
+            row_w.add_to_compare.connect(self._on_add_to_compare)
+            self.rank_lay.addWidget(row_w)
+        self.rank_lay.addStretch()
+
+    # ---- Public API ----
+    def refresh_augment_index(self) -> None:
+        """Rebuild autocomplete models and lookup maps from MetaTFTDatabase.augments."""
+        self.season = str(getattr(self.db, "season", self.season) or self.season)
+        self.setWindowTitle(f"⚡ Cố Vấn Lõi Nâng Cấp — Mùa {self.season}")
+        self.title_lbl.setText(f"⚡ CỐ VẤN LÕI NÂNG CẤP — MÙA {self.season}")
+        self.tabs.setTabText(1, f"🏆 Bảng Xếp Hạng Lõi Mùa {self.season}")
+
+        augs = sorted(
+            list(getattr(self.db, "augments", []) or []),
+            key=lambda a: strip_accents(str(getattr(a, "name", "") or "")).lower(),
+        )
+        self._aug_model.clear()
+        self._aug_lookup.clear()
+        combo_names: List[str] = [""]
+
+        for aug in augs:
+            vi = str(getattr(aug, "name", "") or "").strip()
+            en = str(getattr(aug, "en_name", "") or "").strip()
+            api = str(getattr(aug, "api_name", "") or "").strip()
+            if not vi:
+                continue
+            disp = f"{vi} — {en}" if (en and en.lower() != vi.lower()) else vi
+            item = QStandardItem(disp)
+            item.setData(strip_accents(f"{vi} {en}").lower(), _AccentFilterProxy.SEARCH_ROLE)
+            item.setData(vi, _AccentFilterProxy.NAME_ROLE)
+            self._aug_model.appendRow(item)
+            combo_names.append(vi)
+
+            if api:
+                self._aug_lookup[api.lower()] = aug
+            self._aug_lookup[strip_accents(vi).lower()] = aug
+            if en:
+                self._aug_lookup[strip_accents(en).lower()] = aug
+
+        for cb in self._picked_combos:
+            cur = cb.currentText()
+            cb.blockSignals(True)
+            cb.clear()
+            cb.addItems(combo_names)
+            cb.setCurrentText(cur)
+            cb.blockSignals(False)
+
+        self._cached_rank_key = None
+        self._update_subtitle()
+        self._recompute_comparison()
+        self._render_ranking_list()
+
+    def set_active_comp(self, comp: Optional[MetaComp]) -> None:
+        """Update target MetaComp and re-score both Compare and Tier List tabs."""
+        self.active_comp = comp
+        self._live_payload = None
+        self._cached_rank_key = None
+        self._update_subtitle()
+        self._recompute_comparison()
+        self._render_ranking_list()
+
+    def update_live_payload(self, payload: Any) -> None:
+        """Accept live BotRunner.augment_hud_signal payload (dict with choices or empty)."""
+        if isinstance(payload, dict) and payload.get("choices"):
+            choices = [c for c in payload.get("choices", []) if isinstance(c, dict)]
+            if not choices:
+                self._set_live_pill_visual(False, 0)
+                return
+            self._live_payload = dict(payload)
+            self._set_live_pill_visual(True, len(choices))
+
+            # Sync stage / HP / gold / picked from live payload if present (normalize any stage like 2-5/3-5/6-1)
+            stg = str(payload.get("stage") or "").strip()
+            if stg:
+                stg_num = int(stg.split("-", 1)[0]) if stg.split("-", 1)[0].isdigit() else 2
+                self._stage = "2-1" if stg_num <= 2 else ("3-2" if stg_num == 3 else "4-2")
+                self._style_stage_pills()
+            if payload.get("hp") is not None:
+                try:
+                    self.hp_spin.blockSignals(True)
+                    self.hp_spin.setValue(max(1, min(100, int(payload["hp"]))))
+                    self.hp_spin.blockSignals(False)
+                except (TypeError, ValueError):
+                    pass
+            if payload.get("gold") is not None:
+                try:
+                    self.gold_spin.blockSignals(True)
+                    self.gold_spin.setValue(max(0, min(200, int(payload["gold"]))))
+                    self.gold_spin.blockSignals(False)
+                except (TypeError, ValueError):
+                    pass
+            picked = payload.get("picked_augments")
+            if isinstance(picked, (list, tuple)):
+                for i, cb in enumerate(self._picked_combos):
+                    cb.blockSignals(True)
+                    cb.setCurrentText(str(picked[i]) if i < len(picked) else "")
+                    cb.blockSignals(False)
+
+            # Populate 3 slot inputs without clearing live_payload
+            for ed in self._slot_edits:
+                ed.blockSignals(True)
+                ed.clear()
+                ed.blockSignals(False)
+            for pos, ch in enumerate(choices[:3]):
+                idx = int(ch.get("index", pos))
+                if 0 <= idx < 3:
+                    nm = str(ch.get("name") or ch.get("raw") or "").strip()
+                    self._slot_edits[idx].blockSignals(True)
+                    self._slot_edits[idx].setText(nm)
+                    self._slot_edits[idx].blockSignals(False)
+
+            self._update_subtitle()
+            self._recompute_comparison()
+        else:
+            self._set_live_pill_visual(False, 0)
+
+    def sync_from_runner(self) -> None:
+        """Pull live stage, HP, gold, picked augments, active comp, and latest augment payload from BotRunner."""
+        if self.runner is None:
+            return
+        ctx: Dict[str, Any] = {}
+        get_ctx = getattr(self.runner, "get_live_augment_context", None)
+        if callable(get_ctx):
+            try:
+                raw = get_ctx()
+                if isinstance(raw, dict):
+                    ctx = dict(raw)
+                elif raw is not None:
+                    ctx = {
+                        "stage": getattr(raw, "stage", "2-1"),
+                        "hp": getattr(raw, "hp", 100),
+                        "gold": getattr(raw, "gold", 0),
+                        "picked_augments": list(getattr(raw, "picked_augments", []) or []),
+                    }
+            except Exception:
+                ctx = {}
+        if not ctx:
+            st = getattr(self.runner, "state", None)
+            if st is not None and hasattr(st, "to_dict"):
+                try:
+                    ctx = dict(st.to_dict())
+                except Exception:
+                    ctx = {}
+
+        if getattr(self.runner, "active_comp", None) is not None and self.active_comp is None:
+            self.active_comp = self.runner.active_comp
+
+        # Map any stage (including 2-5, 3-5, 6-1+) -> nearest augment round button
+        raw_stage = str(ctx.get("stage") or "").strip()
+        if raw_stage:
+            head = raw_stage.split("-", 1)[0]
+            stg_num = int(head) if head.isdigit() else 2
+            self._stage = "2-1" if stg_num <= 2 else ("3-2" if stg_num == 3 else "4-2")
+        self._style_stage_pills()
+
+        if ctx.get("hp") is not None:
+            try:
+                self.hp_spin.blockSignals(True)
+                self.hp_spin.setValue(max(1, min(100, int(ctx["hp"]))))
+                self.hp_spin.blockSignals(False)
+            except (TypeError, ValueError):
+                pass
+
+        gold_val = ctx.get("gold")
+        if gold_val is None:
+            gold_val = getattr(self.runner, "current_gold", None)
+        if gold_val is not None:
+            try:
+                self.gold_spin.blockSignals(True)
+                self.gold_spin.setValue(max(0, min(200, int(gold_val))))
+                self.gold_spin.blockSignals(False)
+            except (TypeError, ValueError):
+                pass
+
+        picked = ctx.get("picked_augments") or ctx.get("augments") or []
+        if isinstance(picked, (list, tuple)):
+            for i, cb in enumerate(self._picked_combos):
+                cb.blockSignals(True)
+                cb.setCurrentText(str(picked[i]) if i < len(picked) else "")
+                cb.blockSignals(False)
+
+        live_payload = getattr(self.runner, "_latest_aug_payload", None)
+        if isinstance(live_payload, dict) and live_payload.get("choices"):
+            self.update_live_payload(live_payload)
+        else:
+            latest_titles = getattr(self.runner, "_latest_aug_titles", None) or []
+            if latest_titles:
+                for i, ed in enumerate(self._slot_edits):
+                    ed.blockSignals(True)
+                    ed.setText(str(latest_titles[i]) if i < len(latest_titles) else "")
+                    ed.blockSignals(False)
+            self._live_payload = None
+            self._cached_rank_key = None
+            self._update_subtitle()
+            self._recompute_comparison()
+            self._render_ranking_list()

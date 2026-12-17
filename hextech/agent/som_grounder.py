@@ -103,9 +103,13 @@ class SetOfMarksGrounder:
                 sid += 1
             rpt = card.get("reroll_pt")
             if rpt:
-                rw, rh = max(36, int(round(90 * hs))), max(20, int(round(36 * hs)))
+                rrect = card.get("reroll_rect")
                 rx, ry = int(rpt[0]), int(rpt[1])
-                elems.append(SoMElement(sid, f"aug_reroll:{idx}", f"Đổi Lõi #{idx + 1}", [rx - rw // 2, ry - rh // 2, rw, rh], (rx, ry), "augment"))
+                if rrect and len(rrect) >= 4:
+                    elems.append(SoMElement(sid, f"aug_reroll:{idx}", f"Đổi Lõi #{idx + 1}", list(rrect), (rx, ry), "augment"))
+                else:
+                    rw, rh = max(36, int(round(90 * hs))), max(20, int(round(36 * hs)))
+                    elems.append(SoMElement(sid, f"aug_reroll:{idx}", f"Đổi Lõi #{idx + 1}", [rx - rw // 2, ry - rh // 2, rw, rh], (rx, ry), "augment"))
                 sid += 1
 
         # 7) 5 Armory slots
@@ -233,9 +237,15 @@ class SetOfMarksGrounder:
             else:
                 action.dst_xy = pt(f"armory:{int(p.get('index', 0))}")
         elif at == ActionType.PICK_AUGMENT:
-            action.dst_xy = pt(f"aug:{int(p.get('index', 0))}")
+            if p.get("xy"):
+                action.dst_xy = (int(p["xy"][0]), int(p["xy"][1]))
+            else:
+                action.dst_xy = pt(f"aug:{int(p.get('index', 0))}")
         elif at == ActionType.REROLL_AUGMENT:
-            action.dst_xy = pt(f"aug_reroll:{int(p.get('index', 0))}")
+            if p.get("xy"):
+                action.dst_xy = (int(p["xy"][0]), int(p["xy"][1]))
+            else:
+                action.dst_xy = pt(f"aug_reroll:{int(p.get('index', 0))}")
         elif at == ActionType.CAROUSEL_MOVE:
             if p.get("tactician_xy"):
                 action.src_xy = (int(p["tactician_xy"][0]), int(p["tactician_xy"][1]))
@@ -254,6 +264,10 @@ class SetOfMarksGrounder:
             elif p.get("tag"):
                 action.dst_xy = pt(str(p["tag"]))
         return action
+
+    def ground_action(self, win: Dict[str, Any], action: AgentAction) -> AgentAction:
+        """Alias for attach_coordinates() to ground symbolic actions (including dynamic xy overrides)."""
+        return self.attach_coordinates(win, action)
 
     def annotate_som_image(
         self,

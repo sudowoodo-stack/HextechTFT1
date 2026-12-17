@@ -12,7 +12,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
-from ..config import CACHE_DIR, ICONS_CHAMP_DIR, ICONS_ITEM_DIR, ensure_dirs
+from ..config import CACHE_DIR, ICONS_AUGMENT_DIR, ICONS_CHAMP_DIR, ICONS_ITEM_DIR, ensure_dirs
+from .augment_data import AugmentCatalog, AugmentInfo, CompAugmentRec, META_TIER_RANK
 from .game_constants import (
     POOL_SIZES,
     classify_champion_role,
@@ -25,8 +26,23 @@ HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) HextechTFT/2
 METATFT_COMPS_URL = "https://api-hc.metatft.com/tft-comps-api/comps_data"
 METATFT_COMP_DETAILS_URL = "https://api-hc.metatft.com/tft-comps-api/comp_details"
 METATFT_LOOKUP_URL = "https://data.metatft.com/lookups/TFTSet{season}_latest_{locale}.json"
+METATFT_AUGMENT_TIERS_URL = "https://api-hc.metatft.com/tft-stat-api/augments_tiers"
+METATFT_COMP_AUGMENTS_URL = "https://api-hc.metatft.com/tft-comps-api/comp_augment_tiers"
 CDN_CHAMP_URL = "https://cdn.metatft.com/file/metatft/champions/{asset}.png"
 CDN_ITEM_URL = "https://cdn.metatft.com/file/metatft/items/{asset}.png"
+
+_STAGE_ORDER_MAP: Dict[str, str] = {"0": "2-1", "1": "3-2", "2": "4-2"}
+
+
+def _merge_comp_augment_tier(target: Dict[str, str], api_name: str, tier: str) -> None:
+    """Insert or upgrade a comp augment recommendation keeping strictly better tier (S > A > B > C > D)."""
+    aid = (api_name or "").strip()
+    t = (tier or "").strip().upper()
+    if not aid or t not in META_TIER_RANK:
+        return
+    prev = target.get(aid)
+    if prev is None or META_TIER_RANK[t] < META_TIER_RANK.get(prev, 99):
+        target[aid] = t
 
 
 @dataclass
@@ -44,16 +60,6 @@ class ChampionInfo:
     attack_range: int = 1
     planner_code: str = ""
     icon_path: Optional[Path] = None
-
-
-@dataclass
-class AugmentInfo:
-    api_name: str
-    name: str
-    en_name: str
-    desc: str
-    traits: List[str] = field(default_factory=list)
-    tier: str = "Gold"
 
 
 @dataclass
@@ -75,6 +81,9 @@ class MetaComp:
     traits: List[str] = field(default_factory=list)
     early_options: Dict[str, List[Dict[str, Any]]] = field(default_factory=dict)
     positioning: Dict[str, List[Tuple[int, int]]] = field(default_factory=dict)
+    comp_augments: Dict[str, str] = field(default_factory=dict)
+    comp_augment_distance: float = 1.0
+    recommended_augments: List[CompAugmentRec] = field(default_factory=list)
 
     @property
     def tier(self) -> str:
@@ -180,6 +189,7 @@ class MetaTFTDatabase:
         self.trait_breakpoints: Dict[str, List[int]] = {}  # trait name / apiName -> sorted [minUnits >= 2]
         self.all_traits_vi: List[str] = []
         self.items_map: Dict[str, Dict[str, Any]] = {}
+        self.augment_catalog: AugmentCatalog = AugmentCatalog()
         self.augments: List[AugmentInfo] = []
         self.comps: List[MetaComp] = []
         self.cluster_id: str = ""
@@ -196,11 +206,21 @@ class MetaTFTDatabase:
     def _comps_cache_path(self) -> Path:
         return CACHE_DIR / f"comps_s{self.season}.json"
 
+    def _augment_tiers_cache_path(self) -> Path:
+        return CACHE_DIR / f"augment_tiers_s{self.season}.json"
+
+    def _comp_augments_cache_path(self) -> Path:
+        return CACHE_DIR / f"comp_augments_s{self.season}_{self.cluster_id}.json"
+
     # ---- Load / Sync ----
     def load_or_sync(self, force_online: bool = False) -> Tuple[bool, str]:
-        """Load local cache or fetch fresh MetaTFT lookups & comps."""
+        """Load local cache or fetch fresh MetaTFT lookups, comps, and augment tiers."""
         lookup_ok = self._load_lookups(force_online=force_online)
         comps_ok = self._load_comps(force_online=force_online)
+        if lookup_ok:
+            self._load_augment_tiers(force_online=force_online)
+        if comps_ok:
+            self._load_comp_augment_tiers(force_online=force_online)
         if lookup_ok and comps_ok:
             return True, f"Mùa {self.season}: {len(self.champions)} tướng, {len(self.comps)} đội hình MetaTFT, {len(self.augments)} lõi."
         if lookup_ok:
@@ -242,7 +262,6 @@ class MetaTFTDatabase:
         new_traits_map: Dict[str, str] = {}
         new_trait_breakpoints: Dict[str, List[int]] = {}
         new_items_map: Dict[str, Dict[str, Any]] = {}
-        new_augments: List[AugmentInfo] = []
 
         # Traits
         trait_names_set: set[str] = set()
@@ -329,29 +348,13 @@ class MetaTFTDatabase:
                 "asset": api.lower(),
             }
 
-        # Augments
-        for aug in raw.get("augments", []):
-            api = aug.get("apiName", "")
-            name = aug.get("name") or aug.get("en_name") or api
-            en_name = aug.get("en_name") or name
-            if not name:
-                continue
-            tier = "Gold"
-            al = api.lower()
-            if "prismatic" in al or al.endswith("3") or "iii" in en_name.lower():
-                tier = "Prismatic"
-            elif "silver" in al or al.endswith("1") or " i" in en_name.lower():
-                tier = "Silver"
-            new_augments.append(
-                AugmentInfo(
-                    api_name=api,
-                    name=name,
-                    en_name=en_name,
-                    desc=_clean_desc(aug.get("desc") or ""),
-                    traits=[new_traits_map.get(t, t) for t in (aug.get("associatedTraits") or [])],
-                    tier=tier,
-                )
-            )
+        # Augments (exact rarity, curve-resolved descriptions, hero/semantic flags & O(1) catalog)
+        new_catalog = AugmentCatalog.from_lookup(
+            raw,
+            traits_map=new_traits_map,
+            icons_dir=ICONS_AUGMENT_DIR,
+        )
+        new_augments = list(new_catalog.selectable)
 
         # Atomic reference swaps so concurrent reader threads never observe cleared/partial state
         self.traits_map = new_traits_map
@@ -360,7 +363,98 @@ class MetaTFTDatabase:
         self.champions = new_champs
         self.code_to_champ = new_code_to_champ
         self.items_map = new_items_map
+        self.augment_catalog = new_catalog
         self.augments = new_augments
+
+    def _load_augment_tiers(self, force_online: bool = False) -> bool:
+        """Load or sync live MetaTFT global augment tier list (6h disk cache, non-fatal offline fallback)."""
+        cache_p = self._augment_tiers_cache_path()
+        raw: Optional[Dict[str, Any]] = None
+        if not force_online and cache_p.exists():
+            age_s = time.time() - cache_p.stat().st_mtime
+            if age_s < 3600 * 6:
+                try:
+                    raw = json.loads(cache_p.read_text(encoding="utf-8"))
+                except Exception:
+                    raw = None
+
+        if raw is None:
+            try:
+                r = self._session.get(METATFT_AUGMENT_TIERS_URL, timeout=15)
+                r.raise_for_status()
+                raw = r.json()
+                cache_p.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+            except Exception:
+                if cache_p.exists():
+                    try:
+                        raw = json.loads(cache_p.read_text(encoding="utf-8"))
+                    except Exception:
+                        return False
+                else:
+                    return False
+
+        updated = self.augment_catalog.apply_meta_tiers(raw)
+        return updated > 0
+
+    def _load_comp_augment_tiers(self, force_online: bool = False) -> bool:
+        """Load or sync MetaTFT per-comp augment tier recommendations (6h disk cache, non-fatal offline fallback)."""
+        if not self.comps:
+            return False
+        cache_p = self._comp_augments_cache_path()
+        raw: Optional[Dict[str, Any]] = None
+        if not force_online and cache_p.exists():
+            age_s = time.time() - cache_p.stat().st_mtime
+            if age_s < 3600 * 6:
+                try:
+                    raw = json.loads(cache_p.read_text(encoding="utf-8"))
+                except Exception:
+                    raw = None
+
+        if raw is None:
+            try:
+                r = self._session.get(METATFT_COMP_AUGMENTS_URL, timeout=15)
+                r.raise_for_status()
+                raw = r.json()
+                cache_p.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+            except Exception:
+                if cache_p.exists():
+                    try:
+                        raw = json.loads(cache_p.read_text(encoding="utf-8"))
+                    except Exception:
+                        return False
+                else:
+                    return False
+
+        results = raw.get("results") if isinstance(raw, dict) else None
+        if not isinstance(results, dict):
+            return False
+
+        attached = 0
+        for comp in self.comps:
+            entry = results.get(comp.cluster_key)
+            if not isinstance(entry, dict):
+                continue
+            dist = float(entry.get("distance") if entry.get("distance") is not None else 1.0)
+            aug_map: Dict[str, str] = dict(comp.comp_augments)
+            for item in entry.get("augments") or []:
+                if not isinstance(item, dict):
+                    continue
+                raw_id = str(item.get("id") or item.get("apiName") or "").strip()
+                tier_lbl = str(item.get("tier") or "A").strip().upper()
+                if not raw_id:
+                    continue
+                resolved = self.augment_catalog.resolve(raw_id)
+                canon_id = resolved.api_name if resolved else raw_id
+                _merge_comp_augment_tier(aug_map, canon_id, tier_lbl)
+            comp.comp_augments = aug_map
+            comp.comp_augment_distance = dist
+            if aug_map:
+                attached += 1
+        return attached > 0
+
+    def resolve_augment(self, raw: str, stage: str = "", rarity: str = "") -> Optional[AugmentInfo]:
+        """Resolve an augment by uid, apiName, legacy TFT*_Augment_* ID, or VI/EN title."""
+        return self.augment_catalog.resolve(raw, stage=stage, tier=rarity)
 
     def _load_comps(self, force_online: bool = False) -> bool:
         cache_p = self._comps_cache_path()
@@ -533,6 +627,93 @@ class MetaTFTDatabase:
 
         comp.positioning = pos
         comp.early_options = early_clean
+
+        # Parse proComps recommended augments (top-level augments/augments2, variations[*].augments/augments2, & tierlist variations)
+        pro_best: Dict[str, str] = {}
+
+        def _ingest_pro_aug(item: Any, default_tier: str = "A") -> None:
+            raw_id = ""
+            tier_lbl = default_tier
+            if isinstance(item, str):
+                raw_id = item.strip()
+            elif isinstance(item, dict):
+                itype = str(item.get("type") or "").strip().lower()
+                if itype and itype != "augment":
+                    return
+                raw_id = str(item.get("apiName") or "").strip()
+                if not raw_id:
+                    cand_id = str(item.get("id") or "").strip()
+                    if cand_id and not cand_id.startswith("item-"):
+                        raw_id = cand_id
+                if item.get("tier"):
+                    tier_lbl = str(item.get("tier")).strip().upper()
+            if not raw_id:
+                return
+            resolved = self.augment_catalog.resolve(raw_id)
+            canon_id = resolved.api_name if resolved else raw_id
+            _merge_comp_augment_tier(pro_best, canon_id, tier_lbl)
+
+        for pc in res.get("proComps") or []:
+            if not isinstance(pc, dict):
+                continue
+            outer = pc.get("content") if isinstance(pc.get("content"), dict) else pc
+            inner = outer.get("content") if isinstance(outer.get("content"), dict) else outer
+            if not isinstance(inner, dict):
+                continue
+            for key_name in ("augments", "augments2"):
+                for entry in inner.get(key_name) or []:
+                    _ingest_pro_aug(entry, default_tier="A")
+            for var in inner.get("variations") or []:
+                if not isinstance(var, dict):
+                    continue
+                for key_name in ("augments", "augments2"):
+                    for entry in var.get(key_name) or []:
+                        _ingest_pro_aug(entry, default_tier="A")
+                for tier_row in var.get("tiers") or []:
+                    if not isinstance(tier_row, dict):
+                        continue
+                    row_tier = str(tier_row.get("label") or "A").strip().upper()
+                    if row_tier not in META_TIER_RANK:
+                        continue
+                    for entry in tier_row.get("content") or []:
+                        _ingest_pro_aug(entry, default_tier=row_tier)
+
+        if pro_best:
+            recs = [
+                CompAugmentRec(api_name=aid, tier=t, source="pro_comp")
+                for aid, t in sorted(pro_best.items(), key=lambda kv: (META_TIER_RANK.get(kv[1], 99), kv[0]))
+            ]
+            comp.recommended_augments = recs
+            merged_comp_augs = dict(comp.comp_augments)
+            for aid, t in pro_best.items():
+                _merge_comp_augment_tier(merged_comp_augs, aid, t)
+            comp.comp_augments = merged_comp_augs
+
+        # Parse non-empty detail['augments'] entries into avg_place / stage_avg if present
+        for aentry in res.get("augments") or []:
+            if not isinstance(aentry, dict):
+                continue
+            aug_raw = str(aentry.get("aug") or "").strip()
+            if not aug_raw:
+                continue
+            aug_info = self.augment_catalog.resolve(aug_raw)
+            if aug_info is None:
+                continue
+            if aentry.get("avg") is not None:
+                try:
+                    aug_info.avg_place = float(aentry["avg"])
+                except (TypeError, ValueError):
+                    pass
+            orders = aentry.get("orders")
+            if isinstance(orders, dict):
+                for ord_k, ord_v in orders.items():
+                    stage_lbl = _STAGE_ORDER_MAP.get(str(ord_k))
+                    if stage_lbl and isinstance(ord_v, dict) and ord_v.get("avg") is not None:
+                        try:
+                            aug_info.stage_avg[stage_lbl] = float(ord_v["avg"])
+                        except (TypeError, ValueError):
+                            pass
+
         return pos, early_clean
 
     def match_closest_meta_comp(self, champs: List[str]) -> Optional[MetaComp]:
@@ -678,4 +859,12 @@ class MetaTFTDatabase:
 
     def get_item_icon_path(self, ik: str) -> Optional[Path]:
         p = ICONS_ITEM_DIR / f"{normalize_item_key(ik)}.png"
+        return p if p.exists() and p.stat().st_size > 200 else None
+
+    def get_augment_icon_path(self, icon_or_api: str) -> Optional[Path]:
+        aug = self.augment_catalog.resolve(icon_or_api)
+        key = aug.icon_key if (aug and aug.icon_key) else (icon_or_api or "").strip().lower()
+        if not key:
+            return None
+        p = ICONS_AUGMENT_DIR / f"{key}.png"
         return p if p.exists() and p.stat().st_size > 200 else None

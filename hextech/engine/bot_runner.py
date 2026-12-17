@@ -27,6 +27,7 @@ from .llm_advisor import QwenLLMAdvisor
 from .planners import (
     ArtifactAdvisor,
     AugmentAdvisor,
+    AugmentContext,
     AugmentDirectives,
     DynamicCompSelector,
     ItemCraftPlanner,
@@ -37,6 +38,11 @@ from .planners import (
     parse_stage,
 )
 
+try:
+    from ..vision.scanners import AugmentModalScanner
+except ImportError:
+    AugmentModalScanner = None  # type: ignore[assignment,misc]
+
 
 class BotRunner(QObject):
     """Coordinates all background loops, hotkeys, and thread-safe GUI/HUD update signals."""
@@ -46,7 +52,7 @@ class BotRunner(QObject):
     riot_status_signal = Signal(object) # {riot_id, client, phase, status_text}
     pool_hud_signal = Signal(object)    # live pool overlay data (win chance, players, shop badges, board badges)
     item_hud_signal = Signal(object)    # structured item craft advice for top-left HUD
-    augment_hud_signal = Signal(object) # [(rect, badge_text, color_hex), ...] for 3 augment cards
+    augment_hud_signal = Signal(object) # [] when closed, or rich Challenger Augment HUD dict payload when open
     scout_toast_signal = Signal(object) # F5 scout report toast payload
     board_scan_signal = Signal(object)  # [(r, c), ...] detected ally units on 28-hex board
     ghost_board_signal = Signal(object) # {(r, c): display_name} MetaTFT positioning ghost
@@ -66,6 +72,7 @@ class BotRunner(QObject):
         self.ocr = TFTOcrEngine()
         self.shop_scanner = ShopTemplateScanner(ocr=self.ocr)
         self.item_scanner = ItemBenchScanner()
+        self.aug_scanner = AugmentModalScanner() if AugmentModalScanner is not None else None
         self.riot = RiotClientBridge()
         self.event_stream = TFTLogEventStream(start_at_end=True)
         self._event_lock = threading.Lock()
@@ -90,7 +97,13 @@ class BotRunner(QObject):
 
         # Computer-Use Agent Stack (26 Symbolic Ops, SoM Grounder, FSM Planner, Closed-Loop Executor)
         self.som_grounder = SetOfMarksGrounder()
-        self.fsm_planner = TacticalFSMPlanner(db, self.item_planner, self.augment_advisor, self.som_grounder)
+        self.fsm_planner = TacticalFSMPlanner(
+            db,
+            self.item_planner,
+            self.augment_advisor,
+            self.som_grounder,
+            comp_selector=self.comp_selector,
+        )
         self.agent_executor = ClosedLoopExecutor(
             self.controller,
             self.som_grounder,
@@ -116,6 +129,12 @@ class BotRunner(QObject):
         self.enemy_carry_side = "center"
         self._latest_agent_plan: List[AgentAction] = []
         self._latest_aug_titles: List[str] = []
+        self._latest_aug_scan: Optional[Dict[str, Any]] = None
+        self._latest_aug_payload: Optional[Dict[str, Any]] = None
+        self._last_aug_sig: str = ""
+        self._aug_confirm_sig: str = ""
+        self._aug_confirm_streak: int = 0
+        self._last_aug_scan_ts: float = 0.0
         self._latest_armory_items: List[Dict[str, Any]] = []
         self._anvil_opened_ts: float = 0.0
         self._anvil_opened_until: float = 0.0
@@ -165,6 +184,12 @@ class BotRunner(QObject):
             self._event_stream_bootstrapped = False
         self._latest_agent_plan = []
         self._latest_aug_titles = []
+        self._latest_aug_scan = None
+        self._latest_aug_payload = None
+        self._last_aug_sig = ""
+        self._aug_confirm_sig = ""
+        self._aug_confirm_streak = 0
+        self._last_aug_scan_ts = 0.0
         self._latest_armory_items = []
         self._anvil_opened_ts = 0.0
         self._anvil_opened_until = 0.0
@@ -714,6 +739,279 @@ class BotRunner(QObject):
                     self.emit_log(f"🔓 [Mở khóa Mùa 19] Đã mở khóa tướng đặc biệt: {disp}")
             elif k == "player_afk":
                 self.live_pool.apply_afk_event(str(d.get("player") or ""), bool(d.get("is_afk")))
+            elif k == "augment_open":
+                self.agent_executor.rerolled_aug_slots.clear()
+                self.agent_executor._reroll_fail_slots.clear()
+                self._aug_suppress_until = 0.0
+                self._last_aug_sig = ""
+                self._aug_confirm_sig = ""
+                self._aug_confirm_streak = 0
+                self._last_aug_scan_ts = 0.0
+                self.emit_log("⚡ [TFT.log] Xuất hiện bảng chọn 3 Lõi nâng cấp!")
+            elif k == "augment_close":
+                self._clear_augment_state(force_emit=True)
+
+    def get_live_augment_context(self) -> Dict[str, Any]:
+        """Return live AugmentContext, target comp, and latest modal payload for AugmentAdvisorDialog."""
+        targets_snap, comp_snap = self._get_targets_snapshot()
+        st_dict = self.state.to_dict()
+        players_snap = self.live_pool.get_players_snapshot()
+        contested_cnt = 0
+        if comp_snap is not None and players_snap:
+            try:
+                contested_cnt = self.comp_selector._count_live_contesters(comp_snap, players_snap)
+            except Exception:
+                contested_cnt = 0
+        aug_ctx = AugmentContext.from_state_dict(
+            st_dict,
+            live_players=players_snap,
+            overall_win_chance=self._overall_win_chance,
+            contested_count=contested_cnt,
+            round_timer_s=self._round_timer_s,
+            equipped_counts=dict(self.state.equipped_counts),
+        )
+        return {
+            "ctx": aug_ctx,
+            "target_comp": comp_snap,
+            "target_champs": targets_snap,
+            "stage": aug_ctx.stage,
+            "hp": aug_ctx.hp,
+            "gold": aug_ctx.gold,
+            "level": aug_ctx.level,
+            "picked_augments": list(aug_ctx.picked_augments),
+            "latest_payload": dict(self._latest_aug_payload) if self._latest_aug_payload else None,
+            "modal_open": bool(self._latest_aug_payload or getattr(self.event_stream, "augment_modal_open", False)),
+            "rerolled_slots": sorted(self.agent_executor.rerolled_aug_slots),
+        }
+
+    def _clear_augment_state(self, force_emit: bool = False) -> None:
+        was_active = bool(self._latest_aug_titles or self._latest_aug_payload or self._last_aug_sig)
+        self._latest_aug_titles = []
+        self._latest_aug_scan = None
+        self._latest_aug_payload = None
+        self._last_aug_sig = ""
+        self._aug_confirm_sig = ""
+        self._aug_confirm_streak = 0
+        if was_active or force_emit:
+            self.augment_hud_signal.emit([])
+
+    def _should_probe_augments(self, now: float) -> bool:
+        """Cheap pre-capture gate deciding whether a decoupled Augment scan is due right now."""
+        if now < self._aug_suppress_until:
+            return False
+        if self.agent_executor.camera_away or self._latest_armory_items:
+            return False
+        if self._compute_active_phase() != "planning":
+            return False
+        st_pair = parse_stage(self.state.stage) or (2, 1)
+        if st_pair[0] == 1:
+            return False
+        log_open = bool(getattr(self.event_stream, "augment_modal_open", False))
+        if log_open:
+            return (now - self._last_aug_scan_ts) >= 0.35
+        if st_pair in ((2, 1), (3, 2), (4, 2)) or self._latest_aug_payload is not None:
+            return (now - self._last_aug_scan_ts) >= 2.0
+        return False
+
+    def _scan_and_emit_augments(
+        self,
+        win_bgr,
+        eff_win: Dict[str, Any],
+        comp_snap: Optional[MetaComp],
+        now: Optional[float] = None,
+        force: bool = False,
+    ) -> bool:
+        """Tiered Anti-FP Augment Modal Scanner + Challenger 5-Factor Evaluator + Rich HUD Payload Emitter."""
+        now_ts = time.time() if now is None else float(now)
+        cur_phase = self._compute_active_phase()
+        st_pair = parse_stage(self.state.stage) or (2, 1)
+
+        # Universal exclusions: planning only, stage != 1-x, home board, no Armory modal, outside suppression
+        if cur_phase != "planning" or st_pair[0] == 1 or self.agent_executor.camera_away or self._latest_armory_items:
+            if self._latest_aug_payload or self._latest_aug_titles:
+                self._clear_augment_state(force_emit=False)
+            return False
+        if now_ts < self._aug_suppress_until or win_bgr is None:
+            return False
+
+        rerolled_slots = self.agent_executor.sync_augment_round(self.state.stage, len(self.state.augments_picked))
+        log_modal_open = bool(getattr(self.event_stream, "augment_modal_open", False))
+
+        if not force:
+            if log_modal_open:
+                if (now_ts - self._last_aug_scan_ts) < 0.35:
+                    return False
+            else:
+                if st_pair not in ((2, 1), (3, 2), (4, 2)) and self._latest_aug_payload is None:
+                    return False
+                if (now_ts - self._last_aug_scan_ts) < 2.0:
+                    return False
+
+        self._last_aug_scan_ts = now_ts
+
+        # Scan via Builder B's AugmentModalScanner if available, else fallback to OCR augment card reader
+        scan_res: Optional[Dict[str, Any]] = None
+        if self.aug_scanner is not None and callable(getattr(self.aug_scanner, "scan_augment_modal", None)):
+            try:
+                scan_res = self.aug_scanner.scan_augment_modal(
+                    win_bgr,
+                    eff_win,
+                    self.ocr,
+                    log_modal_open=log_modal_open,
+                )
+            except TypeError:
+                try:
+                    scan_res = self.aug_scanner.scan_augment_modal(win_bgr, eff_win, self.ocr)
+                except Exception:
+                    scan_res = None
+            except Exception:
+                scan_res = None
+        elif self.ocr.has_ddddocr:
+            titles_fb = self.ocr.detect_and_read_augment_cards(
+                win_bgr, eff_win["left"], eff_win["top"], eff_win["augment_cards"]
+            )
+            if titles_fb:
+                cards_fb = []
+                for idx_c, raw_t in enumerate(titles_fb[:3]):
+                    wc = eff_win["augment_cards"][idx_c] if idx_c < len(eff_win.get("augment_cards") or []) else {}
+                    cards_fb.append({
+                        "index": idx_c,
+                        "raw_title": raw_t,
+                        "tier": "",
+                        "tier_conf": 0.0,
+                        "reroll_available": idx_c not in rerolled_slots,
+                        "reroll_conf": 0.5,
+                        "card_rect": list(wc.get("card_rect") or [0, 0, 1, 1]),
+                        "title_rect": list(wc.get("title_rect") or [0, 0, 1, 1]),
+                        "icon_rect": list(wc.get("icon_rect") or []),
+                        "reroll_rect": list(wc.get("reroll_rect") or []),
+                        "click_pt": tuple(wc.get("click_pt") or (0, 0)),
+                        "reroll_pt": tuple(wc.get("reroll_pt") or (0, 0)),
+                    })
+                scan_res = {"cards": cards_fb, "modal_tier": "", "geom_conf": 0.7}
+
+        if not scan_res or not scan_res.get("cards"):
+            self._aug_confirm_sig = ""
+            self._aug_confirm_streak = 0
+            if self._last_aug_sig or self._latest_aug_payload:
+                self._clear_augment_state(force_emit=False)
+            return False
+
+        cards = list(scan_res.get("cards") or [])[:3]
+        modal_tier = str(scan_res.get("modal_tier") or "")
+        titles = [str(c.get("raw_title") or "") for c in cards]
+        card_tiers = [str(c.get("tier") or modal_tier or "") for c in cards]
+        reroll_avail = [bool(c.get("reroll_available", True)) for c in cards]
+
+        players_snap = self.live_pool.get_players_snapshot()
+        contested_cnt = 0
+        if comp_snap is not None and players_snap:
+            try:
+                contested_cnt = self.comp_selector._count_live_contesters(comp_snap, players_snap)
+            except Exception:
+                contested_cnt = 0
+
+        aug_ctx = AugmentContext.from_state_dict(
+            self.state.to_dict(),
+            live_players=players_snap,
+            overall_win_chance=self._overall_win_chance,
+            contested_count=contested_cnt,
+            round_timer_s=self._round_timer_s,
+            equipped_counts=dict(self.state.equipped_counts),
+        )
+        aug_res = self.augment_advisor.score_choices(
+            titles,
+            comp_snap,
+            stage=self.state.stage,
+            ctx=aug_ctx,
+            rerolled_slots=rerolled_slots,
+            comp_selector=self.comp_selector,
+            card_tiers=card_tiers,
+            reroll_available=reroll_avail,
+        )
+
+        choices = aug_res.get("choices") or []
+        matched_cnt = sum(1 for ch in choices if float(ch.get("confidence", 0.0)) >= 0.55)
+        min_matches = 1 if log_modal_open else 2
+        if len(choices) < 1 or matched_cnt < min_matches:
+            self._aug_confirm_sig = ""
+            self._aug_confirm_streak = 0
+            if self._last_aug_sig or self._latest_aug_payload:
+                self._clear_augment_state(force_emit=False)
+            return False
+
+        # Path B (visual-only): require 2 consecutive matching frames to eliminate transient false positives
+        confirm_sig = "|".join(
+            f"{ch.get('api_name') or ch.get('name')}:{int(bool(ch.get('reroll_available', True)))}"
+            for ch in choices
+        )
+        if not log_modal_open and not force:
+            if confirm_sig == self._aug_confirm_sig:
+                self._aug_confirm_streak += 1
+            else:
+                self._aug_confirm_sig = confirm_sig
+                self._aug_confirm_streak = 1
+            if self._aug_confirm_streak < 2 and self._latest_aug_payload is None:
+                return False
+        else:
+            self._aug_confirm_sig = confirm_sig
+            self._aug_confirm_streak = 2
+
+        # Attach calibrated card geometry to every choice for Builder D's Augment HUD Overlay
+        win_cards = eff_win.get("augment_cards") or []
+        enriched_choices: List[Dict[str, Any]] = []
+        for ch in choices:
+            idx_c = int(ch.get("index", 0))
+            sc_card = cards[idx_c] if idx_c < len(cards) else {}
+            wc_card = win_cards[idx_c] if idx_c < len(win_cards) else {}
+            c_rect = sc_card.get("card_rect") or wc_card.get("card_rect") or [0, 0, 1, 1]
+            t_rect = sc_card.get("title_rect") or wc_card.get("title_rect") or [0, 0, 1, 1]
+            r_rect = sc_card.get("reroll_rect") or wc_card.get("reroll_rect")
+            r_pt = sc_card.get("reroll_pt") or wc_card.get("reroll_pt") or (0, 0)
+            enriched = dict(ch)
+            enriched["card_rect"] = [int(v) for v in c_rect]
+            enriched["title_rect"] = [int(v) for v in t_rect]
+            if isinstance(r_rect, (list, tuple)) and len(r_rect) >= 4:
+                enriched["reroll_rect"] = [int(v) for v in r_rect]
+            enriched["reroll_pt"] = (int(r_pt[0]), int(r_pt[1]))
+            enriched_choices.append(enriched)
+
+        payload: Dict[str, Any] = {
+            "stage": str(aug_res.get("stage") or self.state.stage),
+            "hp": int(aug_res.get("hp", self.state.hp)),
+            "gold": int(aug_res.get("gold", self.state.gold)),
+            "picked_augments": list(aug_res.get("picked_augments") or []),
+            "comp_title": str(aug_res.get("comp_title") or ""),
+            "best_idx": int(aug_res.get("best_idx", 0)),
+            "reroll_indices": [int(i) for i in (aug_res.get("reroll_indices") or [])],
+            "recommended_action": str(aug_res.get("recommended_action") or "pick"),
+            "reroll_plan": dict(aug_res.get("reroll_plan") or {}),
+            "choices": enriched_choices,
+        }
+
+        self._latest_aug_titles = list(titles)
+        self._latest_aug_scan = scan_res
+        self._latest_aug_payload = payload
+
+        emit_sig = (
+            f"{confirm_sig}|{payload['best_idx']}|{payload['recommended_action']}|"
+            f"{payload['reroll_indices']}|{payload['comp_title']}"
+        )
+        if emit_sig != self._last_aug_sig:
+            self._last_aug_sig = emit_sig
+            self.augment_hud_signal.emit(payload)
+            c_summary = " | ".join(
+                f"{int(ch['index']) + 1}) [{ch['tier']} {int(round(ch['score']))}đ] {ch['name']}"
+                for ch in enriched_choices
+            )
+            if payload["recommended_action"] == "reroll" and payload["reroll_indices"]:
+                r_idx = payload["reroll_indices"][0]
+                rec_str = f"↻ ĐỔI Ô #{r_idx + 1} (dự phòng #{payload['best_idx'] + 1})"
+            else:
+                best_ch = next((c for c in enriched_choices if c["index"] == payload["best_idx"]), enriched_choices[0])
+                rec_str = f"★ CHỌN #{payload['best_idx'] + 1} ({best_ch['name']})"
+            self.emit_log(f"✨ Cố vấn 3 Lõi ({payload['stage']}): {c_summary} → {rec_str}")
+        return True
 
     def _compute_active_phase(self) -> str:
         lp_phase = self.live_pool.phase
@@ -731,6 +1029,7 @@ class BotRunner(QObject):
         directives = AugmentDirectives.from_augments(
             st_dict.get("augments") or [],
             equipped_items=dict(self.state.equipped_counts),
+            db=self.db,
         )
         ovr = self.agent_executor.max_board_override
         if ovr is not None:
@@ -831,6 +1130,15 @@ class BotRunner(QObject):
         now = time.time()
         gold_known = (self.current_gold is not None) and ((now - self._last_gold_ok_ts) < 20.0)
         anvil_wait = bool(now < self._anvil_opened_until and not self._latest_armory_items)
+        rerolled_slots = self.agent_executor.sync_augment_round(self.state.stage, len(self.state.augments_picked))
+        aug_scan = self._latest_aug_scan or {}
+        aug_cards = list(aug_scan.get("cards") or [])[:3] or None
+        aug_tiers: Optional[List[str]] = None
+        aug_reroll_avail: Optional[List[bool]] = None
+        if aug_cards:
+            m_tier = str(aug_scan.get("modal_tier") or "")
+            aug_tiers = [str(c.get("tier") or m_tier or "") for c in aug_cards]
+            aug_reroll_avail = [bool(c.get("reroll_available", True)) for c in aug_cards]
         planned = self.fsm_planner.plan(
             self.state,
             eff_win,
@@ -847,7 +1155,7 @@ class BotRunner(QObject):
             shop_locked=self.agent_executor.shop_locked,
             max_board_override=eff_max_board,
             camera_away=self.agent_executor.camera_away,
-            rerolled_aug_slots=self.agent_executor.rerolled_aug_slots,
+            rerolled_aug_slots=rerolled_slots,
             bench_full_hint=self.agent_executor.bench_full_detected,
             gold_known=gold_known,
             orb_blacklist=self._orb_blacklist,
@@ -859,6 +1167,10 @@ class BotRunner(QObject):
             allow_scout_in_combat=False,
             remover_cooldown_locs=self.agent_executor.get_remover_cooldown_locs(),
             round_timer_s=self._round_timer_s,
+            live_players=self.live_pool.get_players_snapshot(),
+            aug_reroll_available=aug_reroll_avail,
+            aug_tiers=aug_tiers,
+            aug_card_geoms=aug_cards,
         )
         return planned, eff_max_board
     def _get_active_shop_and_gold_rects(self, win: Dict[str, Any]) -> Tuple[List[int], List[List[int]], List[int]]:
@@ -1044,6 +1356,16 @@ class BotRunner(QObject):
                             self._carousel_prev_tac = None
                             self._carousel_clicked_since_tac = False
 
+                        # Immediate synchronous Augment scan if TFT.log signaled modal open before planning (Mode A never acts behind modal!)
+                        if (
+                            getattr(self.event_stream, "augment_modal_open", False)
+                            and not self._latest_aug_titles
+                            and now >= self._aug_suppress_until
+                        ):
+                            win_bgr_aug = grab_region_bgr([win["left"], win["top"], win["width"], win["height"]], reject_black=True)
+                            if win_bgr_aug is not None:
+                                self._scan_and_emit_augments(win_bgr_aug, eff_win, comp_snap, now=now, force=True)
+
                         planned, eff_max_board = self._plan_with_context(eff_win, phase)
                         self._latest_agent_plan = planned
                         if self.shadow_hud_enabled:
@@ -1127,10 +1449,27 @@ class BotRunner(QObject):
                                             pt for pt in self._latest_orbs_xy
                                             if abs(pt[0] - xy[0]) > 55 or abs(pt[1] - xy[1]) > 55
                                         ]
-                                elif at in (ActionType.PICK_AUGMENT, ActionType.REROLL_AUGMENT):
-                                    self._latest_aug_titles = []
-                                    self._aug_suppress_until = time.time() + (4.5 if at == ActionType.PICK_AUGMENT else 1.5)
-                                    self.augment_hud_signal.emit([])
+                                elif at == ActionType.PICK_AUGMENT:
+                                    with self._event_lock:
+                                        self.event_stream.augment_modal_open = False
+                                        self.event_stream.augment_request_id = None
+                                    self._clear_augment_state(force_emit=True)
+                                    self._aug_suppress_until = time.time() + 2.5
+                                    pivot_title = str(chosen.params.get("pivot_comp_title") or "").strip()
+                                    if pivot_title and self.flex_enabled:
+                                        piv_comp = next((c for c in self.db.comps if c.title == pivot_title), None)
+                                        if piv_comp is not None and (comp_snap is None or piv_comp.title != comp_snap.title):
+                                            self._pivots_used += 1
+                                            self.set_targets(list(piv_comp.champs), piv_comp)
+                                            self.auto_pivot_signal.emit(piv_comp)
+                                            self.emit_log(
+                                                f"🔄 [Xoay bài theo Lõi] → {piv_comp.title} "
+                                                f"({chosen.params.get('name', '')})"
+                                            )
+                                elif at == ActionType.REROLL_AUGMENT:
+                                    self._clear_augment_state(force_emit=True)
+                                    self._aug_suppress_until = time.time() + 0.75
+                                    self._last_aug_scan_ts = 0.0
                                 elif at == ActionType.MIRROR_BOARD:
                                     if isinstance(self.llm_advisor.last_plan, dict):
                                         self.llm_advisor.last_plan["mirror_side"] = False
@@ -1260,13 +1599,11 @@ class BotRunner(QObject):
     def _live_tracker_loop(self) -> None:
         last_item_scan = 0.0
         last_shop_badge_scan = 0.0
-        last_aug_scan = 0.0
         last_armory_scan = 0.0
         last_s_tier_ts = 0.0
         last_pivot_ts = 0.0
         last_plan_ts = 0.0
         warned_3star: set[str] = set()
-        last_aug_sig: str = ""
 
         while not self._stop_event.is_set():
             try:
@@ -1288,7 +1625,11 @@ class BotRunner(QObject):
                     if me_pl is not None:
                         self.state.update_hud(hp=me_pl.hp)
                         for aug_name in self.live_pool.local_augments:
-                            self.state.add_augment(aug_name)
+                            aug_obj = self.db.resolve_augment(aug_name) if hasattr(self.db, "resolve_augment") else None
+                            self.state.add_augment(
+                                aug_obj.name if aug_obj else aug_name,
+                                canonical_key=aug_obj.api_name if aug_obj else aug_name,
+                            )
                     for w_msg in self.live_pool.get_three_star_warnings():
                         if w_msg not in warned_3star:
                             warned_3star.add(w_msg)
@@ -1324,12 +1665,14 @@ class BotRunner(QObject):
                         self._last_shop_keys = curr_keys
                         self.state.update_hud(shop=curr_keys, capture_ts=cap_ts_shop)
 
-                # Scan item bench, HUD OCR, board/bench units, Armory & 3-Augment OCR when TFT window is foreground
+                # Scan item bench, HUD OCR, board/bench units & Armory when TFT window is foreground
                 bench_comps: List[str] = []
+                frame_bgr_cache = None
                 if win.get("found") and is_fg and (now - last_item_scan) >= 1.2:
                     last_item_scan = now
                     cap_ts = time.time()
                     win_bgr = grab_region_bgr([win["left"], win["top"], win["width"], win["height"]], reject_black=True)
+                    frame_bgr_cache = win_bgr
                     if win_bgr is not None:
                         items = self.item_scanner.scan_slots(win_bgr, win["left"], win["top"], win["item_slots"])
                         self.state.update_hud(item_bench=items, capture_ts=cap_ts)
@@ -1471,44 +1814,20 @@ class BotRunner(QObject):
                                 eog_version=self.live_pool.game_length_s if eog_units else None,
                             )
 
-                        # Live 3-Augment OCR (planning only, requires >=2 DB matches >=0.55 to reject combat noise!)
-                        if (
-                            self.ocr.has_ddddocr
-                            and not self.state.in_combat
-                            and now >= self._aug_suppress_until
-                            and (now - last_aug_scan) >= 1.4
-                        ):
-                            last_aug_scan = now
-                            titles = self.ocr.detect_and_read_augment_cards(
-                                win_bgr, win["left"], win["top"], win["augment_cards"]
-                            )
-                            if titles:
-                                aug_res = self.augment_advisor.score_choices(titles, comp_snap, self.state.stage)
-                                matched_cnt = sum(1 for ch in aug_res["choices"] if float(ch.get("confidence", 0.0)) >= 0.55)
-                                if matched_cnt >= 2:
-                                    self._latest_aug_titles = list(titles)
-                                    sig = "|".join(titles)
-                                    if sig != last_aug_sig:
-                                        last_aug_sig = sig
-                                        tags = []
-                                        for ch in aug_res["choices"]:
-                                            idx = ch["index"]
-                                            col = "#34D399" if ch["tier"] == "S" else ("#38BDF8" if ch["tier"] == "A" else ("#FBBF24" if ch["tier"] == "B" else "#FB7185"))
-                                            tags.append((win["augment_cards"][idx]["title_rect"], f"{ch['badge']} • {int(ch['score'])}đ", col))
-                                        self.augment_hud_signal.emit(tags)
-                                        self.emit_log(
-                                            f"✨ Gợi ý 3 Lõi: 1) {aug_res['choices'][0]['name']} | "
-                                            f"2) {aug_res['choices'][1]['name']} | 3) {aug_res['choices'][2]['name']} "
-                                            f"→ Chọn #{aug_res['best_idx'] + 1} ({aug_res['best_name']})"
-                                        )
-                                elif last_aug_sig:
-                                    self._latest_aug_titles = []
-                                    last_aug_sig = ""
-                                    self.augment_hud_signal.emit([])
-                            elif last_aug_sig:
-                                self._latest_aug_titles = []
-                                last_aug_sig = ""
-                                self.augment_hud_signal.emit([])
+                # Decoupled Augment Modal Scan (Path A 0.35s TFT.log burst / Path B 2.0s visual 2-frame gate)
+                if win.get("found") and is_fg:
+                    if self._should_probe_augments(now):
+                        aug_bgr = frame_bgr_cache
+                        if aug_bgr is None:
+                            aug_bgr = grab_region_bgr([win["left"], win["top"], win["width"], win["height"]], reject_black=True)
+                        if aug_bgr is not None:
+                            self._scan_and_emit_augments(aug_bgr, eff_win, comp_snap, now=now, force=False)
+                    elif self._latest_aug_payload and (
+                        self._compute_active_phase() != "planning"
+                        or self.agent_executor.camera_away
+                        or bool(self._latest_armory_items)
+                    ):
+                        self._clear_augment_state(force_emit=False)
 
                 # Passive Shadow Dry-Run HUD emit (only when Agent Autoplay is NOT emitting, or TFT lost focus to hide HUD)
                 if (self.shadow_hud_enabled or self.agent_autoplay_enabled) and (now - last_plan_ts) >= 0.85:

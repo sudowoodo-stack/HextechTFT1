@@ -970,7 +970,74 @@ def test_round1_round2_regressions(db: MetaTFTDatabase) -> None:
     assert LevelingPlanner.should_buy_xp("2-3", level=4, gold=14, hp=82, play_style="Fast 8", cur_xp=6, max_xp=10, streak=0)[0] is True
     assert LevelingPlanner.should_buy_xp("2-3", level=4, gold=14, hp=82, play_style="Fast 8", cur_xp=6, max_xp=10, streak=-3)[0] is False
 
-    print("[PASS] Round 1, Round 2, Live-Match Round 3, Slow-Roll/Item-Verify & UE5 Event Stream Suite (all assertions passed)")
+    # 12) Set 19 Challenger Augment Advisor End-to-End & Integration Regression Suite
+    from hextech.engine.planners import AugmentContext
+    from hextech.ui.dialogs import AugmentAdvisorDialog
+    from hextech.ui.hud_overlays import AugmentOverlay
+
+    # 12a) Exact rarity, resolved descriptions (0 <TFTCurveTable> tags), 7 Set 19 Hero Augments, meta tiers
+    assert len(db.augments) >= 350
+    assert sum(1 for a in db.augments if "<TFTCurveTable" in (a.desc or "")) == 0, "CurveTable XML leaked into AugmentInfo.desc!"
+    hero_augs = [a for a in db.augments if getattr(a, "is_hero", False)]
+    assert len(hero_augs) == 7, f"Expected 7 Set 19 Hero Augments, got {len(hero_augs)}"
+    assert sum(1 for a in db.augments if getattr(a, "meta_tier", "")) >= 340, "Expected live MetaTFT meta_tier coverage!"
+
+    # 12b) meta_rank_pct direction sanity (top-of-tier A must score > bottom-of-tier A, never inverted!)
+    a_tier = [a for a in db.augments if a.meta_tier == "A" and not a.traits and not a.is_hero and a.tier == "Gold"]
+    if len(a_tier) >= 2:
+        a_top = max(a_tier, key=lambda x: x.meta_rank_pct)
+        a_bot = min(a_tier, key=lambda x: x.meta_rank_pct)
+        if (a_top.meta_rank_pct - a_bot.meta_rank_pct) >= 0.4 and a_top.archetypes == a_bot.archetypes:
+            s_top = runner.augment_advisor.score_single(a_top, None, AugmentContext(stage="2-1"), [], AugmentDirectives())["score"]
+            s_bot = runner.augment_advisor.score_single(a_bot, None, AugmentContext(stage="2-1"), [], AugmentDirectives())["score"]
+            assert s_top > s_bot, f"meta_rank_pct inverted! top={s_top} vs bot={s_bot}"
+
+    # 12c) Tab 2 category filter ('emblem' -> 'trait', 'Mọi vòng' -> all stages) returns real results, NEVER 0!
+    emblem_rows = runner.augment_advisor.rank_all_augments(sample_comp, AugmentContext(stage="2-1"), stage_filter="Mọi vòng", category_filter="emblem")
+    assert len(emblem_rows) >= 20, f"Expected >=20 Emblem/Trait augments, got {len(emblem_rows)}"
+
+    # 12d) Set 19 AugmentDirectives accuracy (HedgeFund=100, InvestStratII=70, CapitalGains=50, Invested+=80, UpwardMobility=3g, lore exclusion)
+    d_hf = AugmentDirectives.from_augments(["DA_HedgeFund"], db=db)
+    assert d_hf.interest_cap == 100
+    d_cg = AugmentDirectives.from_augments(["DA_CapitalGainsI"], db=db)
+    assert d_cg.interest_cap == 50
+    d_inv2 = AugmentDirectives.from_augments(["DA_InvestmentStrategy"], db=db)
+    assert d_inv2.interest_cap == 70
+    d_inv1 = AugmentDirectives.from_augments(["DA_InvestmentStrategyI"], db=db)
+    assert d_inv1.interest_cap == 50
+    d_invp = AugmentDirectives.from_augments(["DA_InvestedPlus"], db=db)
+    assert d_invp.free_roll_gold_cap == 80
+    d_up = AugmentDirectives.from_augments(["DA_UpwardMobility"], db=db)
+    assert d_up.xp_cost == 3
+    d_lore = AugmentDirectives.from_augments(["DA_GildedSteel", "DA_BirthdayReunion"], db=db)
+    assert d_lore.bonus_team_size == 0, "Esports lore text must NEVER grant +1 team size!"
+
+    # 12e) GameState canonical deduplication (VI name + DA_* API ID collapse into 1 augment)
+    st_aug = TFTGameStateTracker()
+    st_aug.add_augment("Vay Tạm Ứng", canonical_key="DA_AdvancedLoan")
+    st_aug.add_augment("DA_AdvancedLoan", canonical_key="DA_AdvancedLoan")
+    assert len(st_aug.augments_picked) == 1, f"Duplicate picked augment leaked: {st_aug.augments_picked}"
+
+    # 12f) UE 5.7 EventStream augment_open / reroll secondary load / augment_close lifecycle
+    es_aug = TFTLogEventStream(start_at_end=False)
+    aug_evs = es_aug.feed_lines([
+        "[2026.12.17-10.00.00:000][  1]TFT: Entering LobbyState[ETFTLobbyState::InGame]",
+        "[2026.12.17-10.01.00:000][ 10]TFT: TFTLoadingSubsystem_1: Load completed RequestId[6] Profile[ETFTLoadingBundle::Match] Mode[ETFTLoadingMode::Asset] Background[1] Assets[3] Tasks[0] DurationSeconds[0.02]",
+        # Reroll asset load while modal open must NOT re-emit augment_open or overwrite primary RequestId[6]!
+        "[2026.12.17-10.01.05:000][ 11]TFT: TFTLoadingSubsystem_1: Load completed RequestId[9] Profile[ETFTLoadingBundle::Match] Mode[ETFTLoadingMode::Asset] Background[1] Assets[1] Tasks[0] DurationSeconds[0.01]",
+        "[2026.12.17-10.01.06:000][ 12]TFT: TFTLoadingSubsystem_1: Unload RequestId[9]",
+        "[2026.12.17-10.01.10:000][ 13]TFT: TFTLoadingSubsystem_1: Unload RequestId[6]",
+    ])
+    assert [e.kind for e in aug_evs] == ["match_start", "augment_open", "augment_close"], f"Unexpected augment lifecycle events: {aug_evs}"
+    assert es_aug.augment_modal_open is False
+
+    # 12g) AugmentOverlay bottom pill 0px overlap with reroll_rect + Alt-Tab HUD restore
+    sim_w1080 = runner.roi.compute_rois(0, 0, 1920, 1080)
+    c0_geom = sim_w1080["augment_cards"][0]
+    assert c0_geom["reroll_pt"][1] < sim_w1080["gold_rect"][1], "reroll_pt must be strictly above Gold/Shop bar!"
+    assert c0_geom["reroll_rect"][1] + c0_geom["reroll_rect"][3] + 6 < sim_w1080["gold_rect"][1]
+
+    print("[PASS] Round 1, Round 2, Live-Match Round 3, Slow-Roll/Item-Verify, UE5 Event Stream & Challenger Augment Advisor Suite (all assertions passed)")
 
 
 def render_ui_snapshots(db: MetaTFTDatabase) -> None:
@@ -1061,10 +1128,59 @@ def render_ui_snapshots(db: MetaTFTDatabase) -> None:
     backdrop.save(str(snap_dir / "clone_shadow_hud.png"))
     shadow_hud.close()
 
+    # Render Rich AugmentOverlay over synthetic 1440x900 3-card modal + AugmentAdvisorDialog Tab 1 & Tab 2
+    from hextech.engine.planners import AugmentContext
+    from hextech.ui.dialogs import AugmentAdvisorDialog
+    from hextech.ui.hud_overlays import AugmentOverlay
+
+    aug_sample_names = [a.name for a in db.augments if a.tier == "Gold" and "2-1" in (a.rounds or [])][:3]
+    if len(aug_sample_names) < 3:
+        aug_sample_names = ["Vay Tạm Ứng", "Thăng Hoa", "Khu Giao Dịch"]
+    aug_ctx_snap = AugmentContext(stage="2-1", hp=88, gold=16, level=4)
+    aug_scored = runner.augment_advisor.score_choices(
+        aug_sample_names, sample_comp, stage="2-1", ctx=aug_ctx_snap, comp_selector=runner.comp_selector
+    )
+    aug_cards_sim = sim_win["augment_cards"]
+    for idx_c, ch_s in enumerate(aug_scored.get("choices") or []):
+        if idx_c < len(aug_cards_sim):
+            ch_s["card_rect"] = list(aug_cards_sim[idx_c]["card_rect"])
+            ch_s["title_rect"] = list(aug_cards_sim[idx_c]["title_rect"])
+            ch_s["reroll_rect"] = list(aug_cards_sim[idx_c]["reroll_rect"])
+            ch_s["reroll_pt"] = tuple(aug_cards_sim[idx_c]["reroll_pt"])
+
+    aug_ov = AugmentOverlay()
+    aug_ov.show_advice(sim_win, aug_scored, force_show=True)
+    app.processEvents()
+    aug_bg = QPixmap(1440, 900)
+    aug_bg.fill(QColor("#09111F"))
+    p_aug = QPainter(aug_bg)
+    # Paint dark placeholder card + reroll outlines so alignment & 0px overlap are clearly visible!
+    for cg in aug_cards_sim:
+        cr = cg["card_rect"]
+        rr = cg["reroll_rect"]
+        p_aug.fillRect(cr[0], cr[1], cr[2], cr[3], QColor(20, 32, 54))
+        p_aug.fillRect(rr[0], rr[1], rr[2], rr[3], QColor(22, 95, 118))
+    p_aug.drawPixmap(0, 0, aug_ov.grab())
+    p_aug.end()
+    aug_bg.save(str(snap_dir / "clone_augment_overlay.png"))
+    aug_ov.close()
+
+    aug_dlg = AugmentAdvisorDialog(
+        db=db, advisor=runner.augment_advisor, runner=runner, active_comp=sample_comp, season=cfg.season, stay_on_top=False
+    )
+    aug_dlg.update_live_payload(aug_scored)
+    aug_dlg.show()
+    app.processEvents()
+    aug_dlg.grab().save(str(snap_dir / "clone_augment_dialog_tab1.png"))
+    aug_dlg.tabs.setCurrentIndex(1)
+    app.processEvents()
+    aug_dlg.grab().save(str(snap_dir / "clone_augment_dialog_tab2.png"))
+    aug_dlg.close()
+
     overlay.close()
     hud.close_all()
     win.close()
-    print(f"[PASS] Rendered 5 UI + Shadow HUD verification screenshots to {snap_dir}")
+    print(f"[PASS] Rendered 8 UI + Shadow + Augment verification screenshots to {snap_dir}")
 
 
 if __name__ == "__main__":

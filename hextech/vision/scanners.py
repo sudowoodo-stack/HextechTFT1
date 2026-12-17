@@ -1088,3 +1088,795 @@ class ItemBenchScanner:
             "tactician_xy": tac_xy,
             "items": items_out,
         }
+
+
+class AugmentModalScanner:
+    """UE 5.7 3-Augment Modal Vision Scanner: dynamic card border refinement, tier, reroll & title OCR."""
+
+    @staticmethod
+    def _build_nominal_cards(
+        win_left: int,
+        win_top: int,
+        win_w: int,
+        win_h: int,
+        hud_scale: float,
+    ) -> List[Dict[str, Any]]:
+        """Fallback nominal UE 5.7 Augment card coordinates matching TFTAutoROI.compute_augment_cards."""
+        s = max(0.4, float(hud_scale))
+        cx = win_left + win_w / 2.0
+        modal_cy = win_top + 470.0 * s
+        cards: List[Dict[str, Any]] = []
+        for idx, dx in enumerate((-385.0, 0.0, 385.0)):
+            card_cx = cx + dx * s
+            card_x = int(round(card_cx - 154.0 * s))
+            card_y = int(round(modal_cy - 235.0 * s))
+            card_w = max(1, int(round(308.0 * s)))
+            card_h = max(1, int(round(470.0 * s)))
+            card_bottom = card_y + card_h
+            cards.append({
+                "index": idx,
+                "card_rect": [card_x, card_y, card_w, card_h],
+                "icon_rect": [
+                    int(round(card_cx - 56.0 * s)),
+                    int(round(card_y + 38.0 * s)),
+                    max(1, int(round(112.0 * s))),
+                    max(1, int(round(112.0 * s))),
+                ],
+                "title_search_rect": [
+                    int(round(card_cx - 138.0 * s)),
+                    int(round(card_y + 160.0 * s)),
+                    max(1, int(round(276.0 * s))),
+                    max(1, int(round(112.0 * s))),
+                ],
+                "title_rect": [
+                    int(round(card_cx - 134.0 * s)),
+                    int(round(card_y + 172.0 * s)),
+                    max(1, int(round(268.0 * s))),
+                    max(1, int(round(72.0 * s))),
+                ],
+                "reroll_rect": [
+                    int(round(card_cx - 68.0 * s)),
+                    int(round(card_bottom + 18.0 * s)),
+                    max(1, int(round(136.0 * s))),
+                    max(1, int(round(46.0 * s))),
+                ],
+                "click_pt": (int(round(card_cx)), int(round(modal_cy))),
+                "reroll_pt": (int(round(card_cx)), int(round(card_bottom + 41.0 * s))),
+            })
+        return cards
+
+    @staticmethod
+    def _rebuild_card_dict(
+        idx: int,
+        abs_x: int,
+        abs_y: int,
+        w: int,
+        h: int,
+        hud_scale: float,
+    ) -> Dict[str, Any]:
+        """Rebuild all derived sub-rectangles & click points from a refined card_rect."""
+        s = max(0.4, float(hud_scale))
+        s_card = max(0.4, float(h) / 470.0)
+        card_cx = abs_x + w * 0.5
+        card_bottom = abs_y + h
+        return {
+            "index": int(idx),
+            "card_rect": [int(abs_x), int(abs_y), int(w), int(h)],
+            "icon_rect": [
+                int(round(card_cx - 56.0 * s_card)),
+                int(round(abs_y + 38.0 * s_card)),
+                max(1, int(round(112.0 * s_card))),
+                max(1, int(round(112.0 * s_card))),
+            ],
+            "title_search_rect": [
+                int(round(card_cx - 138.0 * s_card)),
+                int(round(abs_y + 160.0 * s_card)),
+                max(1, int(round(276.0 * s_card))),
+                max(1, int(round(112.0 * s_card))),
+            ],
+            "title_rect": [
+                int(round(card_cx - 134.0 * s_card)),
+                int(round(abs_y + 172.0 * s_card)),
+                max(1, int(round(268.0 * s_card))),
+                max(1, int(round(72.0 * s_card))),
+            ],
+            "reroll_rect": [
+                int(round(card_cx - 68.0 * s)),
+                int(round(card_bottom + 18.0 * s)),
+                max(1, int(round(136.0 * s))),
+                max(1, int(round(46.0 * s))),
+            ],
+            "click_pt": (int(round(card_cx)), int(round(abs_y + h * 0.5))),
+            "reroll_pt": (int(round(card_cx)), int(round(card_bottom + 41.0 * s))),
+        }
+
+    @staticmethod
+    def _eval_card_interior(v_card: np.ndarray) -> Tuple[float, float, float]:
+        """Measure interior median(V), dark-margin median(V), and dark-margin std(V) on a card body."""
+        ch, cw = v_card.shape[:2]
+        if ch < 20 or cw < 20:
+            return 255.0, 255.0, 255.0
+        inner = v_card[int(ch * 0.08) : int(ch * 0.92), int(cw * 0.08) : int(cw * 0.92)]
+        inner_med = float(np.median(inner)) if inner.size > 0 else 255.0
+
+        # Sample smooth dark backdrop zones (avoiding center icon & title/desc text)
+        left_strip = v_card[int(ch * 0.10) : int(ch * 0.90), int(cw * 0.07) : max(int(cw * 0.07) + 1, int(cw * 0.17))]
+        right_strip = v_card[int(ch * 0.10) : int(ch * 0.90), int(cw * 0.83) : max(int(cw * 0.83) + 1, int(cw * 0.93))]
+        top_l = v_card[int(ch * 0.08) : int(ch * 0.24), int(cw * 0.08) : int(cw * 0.28)]
+        top_r = v_card[int(ch * 0.08) : int(ch * 0.24), int(cw * 0.72) : int(cw * 0.92)]
+        bot_band = v_card[int(ch * 0.78) : int(ch * 0.93), int(cw * 0.10) : int(cw * 0.90)]
+        parts = [p.ravel() for p in (left_strip, right_strip, top_l, top_r, bot_band) if p.size > 0]
+        if not parts:
+            return inner_med, inner_med, 255.0
+        margins = np.concatenate(parts)
+        return inner_med, float(np.median(margins)), float(margins.std())
+
+    @staticmethod
+    def refine_card_geometries(
+        win_bgr: np.ndarray,
+        win_left: int,
+        win_top: int,
+        nominal_cards: List[Dict[str, Any]],
+        hud_scale: float = 1.0,
+        log_modal_open: bool = False,
+    ) -> Tuple[bool, List[Dict[str, Any]], float]:
+        """Verify 3 symmetric dark modal cards and refine horizontal/vertical bounds (±35px drift)."""
+        if win_bgr is None or win_bgr.size == 0 or not nominal_cards or len(nominal_cards) != 3:
+            return False, list(nominal_cards or []), 0.0
+
+        ih, iw = win_bgr.shape[:2]
+        s = max(0.4, float(hud_scale or 1.0))
+        max_shift = max(12, int(round(35.0 * s)))
+        rim_t = max(2, int(round(3.5 * s)))
+        in_off = max(4, int(round(7.0 * s)))
+        in_w = max(10, int(round(18.0 * s)))
+
+        # Normalize nominal cards into relative rectangles and clean fallback dicts
+        nom_rects: List[Tuple[int, int, int, int, int]] = []
+        nom_clean: List[Dict[str, Any]] = []
+        for i, card in enumerate(nominal_cards):
+            idx = int(card.get("index", i))
+            cr = card.get("card_rect") or []
+            if len(cr) < 4:
+                return False, list(nominal_cards), 0.0
+            rx = int(cr[0]) - int(win_left)
+            ry = int(cr[1]) - int(win_top)
+            rw = max(24, int(cr[2]))
+            rh = max(40, int(cr[3]))
+            nom_rects.append((idx, rx, ry, rw, rh))
+            nom_clean.append(AugmentModalScanner._rebuild_card_dict(idx, int(cr[0]), int(cr[1]), rw, rh, s))
+
+        # Convert a single bounding box around all 3 cards (+search margin) to HSV once
+        pad_roi = max_shift + in_off + in_w + 8
+        bx0 = max(0, min(r[1] for r in nom_rects) - pad_roi)
+        by0 = max(0, min(r[2] for r in nom_rects) - pad_roi)
+        bx1 = min(iw, max(r[1] + r[3] for r in nom_rects) + pad_roi)
+        by1 = min(ih, max(r[2] + r[4] for r in nom_rects) + pad_roi)
+        if bx1 - bx0 < 60 or by1 - by0 < 60:
+            return (True, nom_clean, 0.40) if log_modal_open else (False, nom_clean, 0.0)
+
+        hsv_roi = cv2.cvtColor(win_bgr[by0:by1, bx0:bx1], cv2.COLOR_BGR2HSV)
+        v_roi = hsv_roi[:, :, 2]
+        rim_mask_roi = (v_roi >= 115).astype(np.float32)
+        dark_mask_roi = (v_roi < 95).astype(np.float32)
+        v_f_roi = v_roi.astype(np.float32) / 255.0
+        rh_roi, rw_roi = v_roi.shape[:2]
+
+        refined_rel: List[Tuple[int, int, int, int, int, float, bool]] = []
+        for idx, nx0, ny0, nw, nh in nom_rects:
+            # Map nominal rect into hsv_roi coordinates
+            lx0 = nx0 - bx0
+            ly0 = ny0 - by0
+            lx1 = lx0 + nw
+            ly1 = ly0 + nh
+
+            # --- Step A: Horizontal edge refinement using safe inner vertical band [18%..82%] ---
+            ym0 = max(0, min(rh_roi - 2, ly0 + int(round(nh * 0.18))))
+            ym1 = max(ym0 + 2, min(rh_roi, ly0 + int(round(nh * 0.82))))
+            col_rim = rim_mask_roi[ym0:ym1, :].mean(axis=0)
+            col_dark = dark_mask_roi[ym0:ym1, :].mean(axis=0)
+            col_v = v_f_roi[ym0:ym1, :].mean(axis=0)
+
+            best_l, best_l_sc, best_l_rim = lx0, -1e9, 0.0
+            l_lo = max(1, lx0 - max_shift)
+            l_hi = min(rw_roi - in_off - in_w - 2, lx0 + max_shift)
+            for x in range(l_lo, l_hi + 1):
+                r_sc = float(col_rim[x : min(rw_roi, x + rim_t)].mean())
+                d_sc = float(col_dark[x + in_off : min(rw_roi, x + in_off + in_w)].mean())
+                rise = max(0.0, float(col_v[x] - col_v[x - 1]))
+                prior = 0.03 * abs(x - lx0) / max(1.0, float(max_shift))
+                sc_val = 0.55 * r_sc + 0.30 * d_sc + 0.15 * rise - prior
+                if sc_val > best_l_sc:
+                    best_l_sc = sc_val
+                    best_l = x
+                    best_l_rim = r_sc
+
+            best_r, best_r_sc, best_r_rim = lx1, -1e9, 0.0
+            r_lo = max(in_off + in_w + 2, lx1 - max_shift)
+            r_hi = min(rw_roi - 2, lx1 + max_shift)
+            for x in range(r_lo, r_hi + 1):
+                r_sc = float(col_rim[max(0, x - rim_t) : x].mean())
+                d_sc = float(col_dark[max(0, x - in_off - in_w) : max(1, x - in_off)].mean())
+                rise = max(0.0, float(col_v[max(0, x - 1)] - col_v[min(rw_roi - 1, x)]))
+                prior = 0.03 * abs(x - lx1) / max(1.0, float(max_shift))
+                sc_val = 0.55 * r_sc + 0.30 * d_sc + 0.15 * rise - prior
+                if sc_val > best_r_sc:
+                    best_r_sc = sc_val
+                    best_r = x
+                    best_r_rim = r_sc
+
+            use_x = (
+                best_l_rim >= 0.28
+                and best_r_rim >= 0.28
+                and (0.86 * nw <= (best_r - best_l) <= 1.14 * nw)
+            )
+            if use_x:
+                fx0, fx1 = best_l, best_r
+            elif best_l_rim >= 0.38 and best_l_rim > best_r_rim:
+                shift_x = best_l - lx0
+                fx0, fx1 = lx0 + shift_x, lx1 + shift_x
+            elif best_r_rim >= 0.38:
+                shift_x = best_r - lx1
+                fx0, fx1 = lx0 + shift_x, lx1 + shift_x
+            else:
+                fx0, fx1 = lx0, lx1
+
+            fx0 = max(0, min(rw_roi - 20, fx0))
+            fx1 = max(fx0 + 20, min(rw_roi, fx1))
+            fw = fx1 - fx0
+
+            # --- Step B: Vertical edge refinement using refined [fx0, fx1] ---
+            xm0 = max(0, fx0 + int(round(fw * 0.10)))
+            xm1 = max(xm0 + 2, fx1 - int(round(fw * 0.10)))
+            row_rim = rim_mask_roi[:, xm0:xm1].mean(axis=1)
+            row_v = v_f_roi[:, xm0:xm1].mean(axis=1)
+            # Upper corner strips avoid the centered icon when checking dark interior below top border
+            cl0, cl1 = max(0, fx0 + int(round(fw * 0.08))), max(1, fx0 + int(round(fw * 0.25)))
+            cr0, cr1 = max(0, fx0 + int(round(fw * 0.75))), max(1, fx0 + int(round(fw * 0.92)))
+            row_dark_top = 0.5 * (
+                dark_mask_roi[:, cl0:cl1].mean(axis=1) + dark_mask_roi[:, cr0:cr1].mean(axis=1)
+            )
+            row_dark_bot = dark_mask_roi[:, xm0:xm1].mean(axis=1)
+
+            best_t, best_t_sc, best_t_rim = ly0, -1e9, 0.0
+            t_lo = max(1, ly0 - max_shift)
+            t_hi = min(rh_roi - in_off - in_w - 2, ly0 + max_shift)
+            for y in range(t_lo, t_hi + 1):
+                r_sc = float(row_rim[y : min(rh_roi, y + rim_t)].mean())
+                d_sc = float(row_dark_top[y + in_off : min(rh_roi, y + in_off + in_w)].mean())
+                rise = max(0.0, float(row_v[y] - row_v[y - 1]))
+                prior = 0.03 * abs(y - ly0) / max(1.0, float(max_shift))
+                sc_val = 0.55 * r_sc + 0.30 * d_sc + 0.15 * rise - prior
+                if sc_val > best_t_sc:
+                    best_t_sc = sc_val
+                    best_t = y
+                    best_t_rim = r_sc
+
+            best_b, best_b_sc, best_b_rim = ly1, -1e9, 0.0
+            b_lo = max(in_off + in_w + 2, ly1 - max_shift)
+            b_hi = min(rh_roi - 2, ly1 + max_shift)
+            for y in range(b_lo, b_hi + 1):
+                r_sc = float(row_rim[max(0, y - rim_t) : y].mean())
+                d_sc = float(row_dark_bot[max(0, y - in_off - in_w) : max(1, y - in_off)].mean())
+                rise = max(0.0, float(row_v[max(0, y - 1)] - row_v[min(rh_roi - 1, y)]))
+                prior = 0.03 * abs(y - ly1) / max(1.0, float(max_shift))
+                sc_val = 0.55 * r_sc + 0.30 * d_sc + 0.15 * rise - prior
+                if sc_val > best_b_sc:
+                    best_b_sc = sc_val
+                    best_b = y
+                    best_b_rim = r_sc
+
+            use_y = (
+                best_t_rim >= 0.28
+                and best_b_rim >= 0.28
+                and (0.86 * nh <= (best_b - best_t) <= 1.14 * nh)
+            )
+            if use_y:
+                fy0, fy1 = best_t, best_b
+            elif best_t_rim >= 0.38 and best_t_rim > best_b_rim:
+                shift_y = best_t - ly0
+                fy0, fy1 = ly0 + shift_y, ly1 + shift_y
+            elif best_b_rim >= 0.38:
+                shift_y = best_b - ly1
+                fy0, fy1 = ly0 + shift_y, ly1 + shift_y
+            else:
+                fy0, fy1 = ly0, ly1
+
+            fy0 = max(0, min(rh_roi - 32, fy0))
+            fy1 = max(fy0 + 32, min(rh_roi, fy1))
+            edge_rim_avg = 0.25 * (best_l_rim + best_r_rim + best_t_rim + best_b_rim)
+            has_strong_border = (best_l_rim >= 0.28 or best_r_rim >= 0.28) and (best_t_rim >= 0.28 or best_b_rim >= 0.28)
+            refined_rel.append((idx, fx0 + bx0, fy0 + by0, fx1 - fx0, fy1 - fy0, edge_rim_avg, has_strong_border))
+
+        # Harmonize Y bounds if >=2 cards have strong border locks and agree closely
+        strong_y = [(r[2], r[2] + r[4]) for r in refined_rel if r[6]]
+        if len(strong_y) >= 2:
+            med_yt = int(round(float(np.median([p[0] for p in strong_y]))))
+            med_yb = int(round(float(np.median([p[1] for p in strong_y]))))
+            if med_yb - med_yt >= 32:
+                harmonized: List[Tuple[int, int, int, int, int, float, bool]] = []
+                for idx, rx, ry, rw, rh, erim, strong in refined_rel:
+                    if not strong:
+                        ry = max(0, min(ih - 32, med_yt))
+                        rh = max(32, min(ih - ry, med_yb - ry))
+                    harmonized.append((idx, rx, ry, rw, rh, erim, strong))
+                refined_rel = harmonized
+
+        # Evaluate interior darkness, low backdrop noise, and 3-card symmetry
+        dark_v_limit = 95.0 if log_modal_open else 92.0
+        dark_ok_count = 0
+        smooth_ok_count = 0
+        strong_border_count = 0
+        card_v_meds: List[float] = []
+        card_rim_scores: List[float] = []
+        refined_cards: List[Dict[str, Any]] = []
+
+        for idx, rx, ry, rw, rh, erim, strong in refined_rel:
+            x0c = max(0, min(iw - 1, rx))
+            y0c = max(0, min(ih - 1, ry))
+            x1c = max(x0c + 1, min(iw, rx + rw))
+            y1c = max(y0c + 1, min(ih, ry + rh))
+            v_slice = v_roi[max(0, y0c - by0) : max(1, y1c - by0), max(0, x0c - bx0) : max(1, x1c - bx0)]
+            inner_med, margin_med, margin_std = AugmentModalScanner._eval_card_interior(v_slice)
+            card_v_meds.append(inner_med)
+            card_rim_scores.append(erim)
+            if inner_med < dark_v_limit and margin_med < dark_v_limit:
+                dark_ok_count += 1
+            if margin_std < 42.0:
+                smooth_ok_count += 1
+            if strong:
+                strong_border_count += 1
+            refined_cards.append(
+                AugmentModalScanner._rebuild_card_dict(idx, win_left + rx, win_top + ry, rw, rh, s)
+            )
+
+        # Symmetry validation across left/center/right cards
+        cxs = [c["card_rect"][0] + c["card_rect"][2] * 0.5 for c in refined_cards]
+        cys = [c["card_rect"][1] + c["card_rect"][3] * 0.5 for c in refined_cards]
+        ws = [c["card_rect"][2] for c in refined_cards]
+        hs = [c["card_rect"][3] for c in refined_cards]
+
+        gap_l = cxs[1] - cxs[0]
+        gap_r = cxs[2] - cxs[1]
+        spacing_diff = abs(gap_l - gap_r)
+        y_spread = max(cys) - min(cys)
+        w_ratio = min(ws) / max(1.0, float(max(ws)))
+        h_ratio = min(hs) / max(1.0, float(max(hs)))
+
+        spacing_valid = (
+            (250.0 * s <= gap_l <= 500.0 * s)
+            and (250.0 * s <= gap_r <= 500.0 * s)
+            and spacing_diff <= max(28.0, 42.0 * s)
+            and y_spread <= max(20.0, 28.0 * s)
+            and w_ratio >= 0.80
+            and h_ratio >= 0.80
+        )
+
+        # Compute overall geometry confidence
+        avg_v = sum(card_v_meds) / 3.0
+        dark_score = max(0.0, min(1.0, (105.0 - avg_v) / 65.0)) * (dark_ok_count / 3.0)
+        sym_score = max(0.0, 1.0 - spacing_diff / max(1.0, 50.0 * s)) * max(0.0, 1.0 - y_spread / max(1.0, 36.0 * s))
+        rim_score = min(1.0, (sum(card_rim_scores) / 3.0) / 0.55)
+        geom_conf = round(max(0.0, min(0.99, 0.45 * dark_score + 0.30 * sym_score + 0.25 * rim_score)), 3)
+
+        # Strict pass: 3/3 dark smooth cards + symmetric layout
+        if dark_ok_count == 3 and smooth_ok_count >= 2 and spacing_valid:
+            # If border contrast was very weak on all cards, keep nominal coords rather than noisy drift
+            if strong_border_count == 0:
+                if log_modal_open:
+                    return True, nom_clean, max(0.50, geom_conf)
+                return False, nom_clean, geom_conf
+            return True, refined_cards, geom_conf
+
+        # Clean fallback to nominal coordinates when log telemetry confirms modal is open
+        if log_modal_open:
+            return True, nom_clean, max(0.45, geom_conf)
+
+        return False, nom_clean, geom_conf
+
+    @staticmethod
+    def classify_card_tier(
+        card_bgr: np.ndarray,
+        icon_bgr: Optional[np.ndarray] = None,
+    ) -> Tuple[str, float]:
+        """Classify Augment tier ('Silver' | 'Gold' | 'Prismatic') from outer perimeter metallic rim + optional icon halo."""
+        if card_bgr is None or card_bgr.size == 0:
+            return "Silver", 0.0
+        ch, cw = card_bgr.shape[:2]
+        if ch < 16 or cw < 16:
+            return "Silver", 0.0
+
+        hsv = cv2.cvtColor(card_bgr, cv2.COLOR_BGR2HSV)
+        yt = max(2, int(round(ch * 0.07)))
+        yb = min(ch - 2, int(round(ch * 0.93)))
+        xl = max(2, int(round(cw * 0.06)))
+        xr = min(cw - 2, int(round(cw * 0.94)))
+
+        strips = [
+            hsv[:yt, :, :].reshape(-1, 3),
+            hsv[yb:, :, :].reshape(-1, 3),
+        ]
+        if yb > yt:
+            strips.append(hsv[yt:yb, :xl, :].reshape(-1, 3))
+            strips.append(hsv[yt:yb, xr:, :].reshape(-1, 3))
+
+        rim_pixels = np.concatenate(strips, axis=0)
+
+        # Optional icon halo (outer 16% perimeter ring of icon_bgr)
+        if icon_bgr is not None and icon_bgr.size > 0:
+            ih, iw = icon_bgr.shape[:2]
+            if ih >= 12 and iw >= 12:
+                ihsv = cv2.cvtColor(icon_bgr, cv2.COLOR_BGR2HSV)
+                iyt = max(2, int(round(ih * 0.16)))
+                iyb = min(ih - 2, int(round(ih * 0.84)))
+                ixl = max(2, int(round(iw * 0.16)))
+                ixr = min(iw - 2, int(round(iw * 0.84)))
+                iparts = [
+                    ihsv[:iyt, :, :].reshape(-1, 3),
+                    ihsv[iyb:, :, :].reshape(-1, 3),
+                ]
+                if iyb > iyt:
+                    iparts.append(ihsv[iyt:iyb, :ixl, :].reshape(-1, 3))
+                    iparts.append(ihsv[iyt:iyb, ixr:, :].reshape(-1, 3))
+                halo_px = np.concatenate(iparts, axis=0)
+                rim_pixels = np.concatenate([rim_pixels, halo_px], axis=0)
+
+        if rim_pixels.size == 0:
+            return "Silver", 0.0
+
+        h_ch = rim_pixels[:, 0]
+        s_ch = rim_pixels[:, 1]
+        v_ch = rim_pixels[:, 2]
+
+        bright_mask = v_ch >= 125
+        bright_frac = float(bright_mask.mean())
+        if bright_frac < 0.02:
+            return "Silver", 0.0
+
+        n_bright = max(1, int(bright_mask.sum()))
+
+        # Prismatic: pastel iridescent spread containing BOTH cyan/aqua and magenta/violet
+        prism_cyan = (h_ch >= 75) & (h_ch <= 118) & (s_ch >= 42) & (v_ch >= 135)
+        prism_mag = (h_ch >= 124) & (h_ch <= 172) & (s_ch >= 42) & (v_ch >= 135)
+        p_cyan_b = float(prism_cyan.sum()) / n_bright
+        p_mag_b = float(prism_mag.sum()) / n_bright
+        prism_has_both = (
+            (p_cyan_b >= 0.07 and p_mag_b >= 0.07)
+            or (p_cyan_b >= 0.04 and p_mag_b >= 0.12)
+            or (p_cyan_b >= 0.12 and p_mag_b >= 0.04)
+        )
+        prism_score = (p_cyan_b + p_mag_b) * (1.28 if prism_has_both else 0.12)
+
+        # Gold: warm metallic yellow-gold (14<=H<=34, S>=105, V>=135) + bright gold specular highlights
+        gold_core = (h_ch >= 14) & (h_ch <= 34) & (s_ch >= 105) & (v_ch >= 135)
+        gold_hi = (h_ch >= 14) & (h_ch <= 36) & (s_ch >= 78) & (v_ch >= 185)
+        gold_core_b = float(gold_core.sum()) / n_bright
+        gold_all_b = float((gold_core | gold_hi).sum()) / n_bright
+        gold_score = gold_all_b if gold_core_b >= 0.12 else gold_core_b * 0.85
+
+        # Silver: low-saturation bright neutral (S<=62, V>=140) or cool metallic steel (no magenta)
+        silver_neutral = (s_ch <= 62) & (v_ch >= 140)
+        silver_cool = (h_ch >= 90) & (h_ch <= 125) & (s_ch <= 95) & (v_ch >= 135)
+        silver_mask = silver_neutral if prism_has_both else (silver_neutral | silver_cool)
+        silver_score = float(silver_mask.sum()) / n_bright
+
+        scores = {
+            "Prismatic": prism_score,
+            "Gold": gold_score,
+            "Silver": silver_score,
+        }
+        best_tier, best_val = max(scores.items(), key=lambda kv: kv[1])
+        rim_presence = min(1.0, bright_frac / 0.10)
+        conf = max(0.0, min(0.99, min(1.0, best_val) * (0.40 + 0.60 * rim_presence)))
+        return best_tier, round(float(conf), 3)
+
+    @staticmethod
+    def detect_reroll_button_state(
+        reroll_bgr: np.ndarray,
+        hud_scale: float = 1.0,
+    ) -> Tuple[bool, float]:
+        """Detect active bright cyan/teal/gold-rimmed reroll button with crisp white icon/text vs dimmed/used/absent."""
+        if reroll_bgr is None or reroll_bgr.size == 0:
+            return False, 0.0
+        rh, rw = reroll_bgr.shape[:2]
+        if rh < 8 or rw < 12:
+            return False, 0.0
+
+        hsv = cv2.cvtColor(reroll_bgr, cv2.COLOR_BGR2HSV)
+        h_ch, s_ch, v_ch = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+
+        v_p10 = float(np.percentile(v_ch, 10))
+        v_p95 = float(np.percentile(v_ch, 95))
+        v_span = v_p95 - v_p10
+
+        # Inner core white icon/text check
+        y0, y1 = int(rh * 0.12), max(int(rh * 0.12) + 1, int(rh * 0.88))
+        x0, x1 = int(rw * 0.08), max(int(rw * 0.08) + 1, int(rw * 0.92))
+        s_core = s_ch[y0:y1, x0:x1]
+        v_core = v_ch[y0:y1, x0:x1]
+        white_ratio = float(((v_core >= 175) & (s_core <= 95)).mean())
+
+        # Bright cyan/teal OR gold rim/accent presence
+        cyan_teal = (h_ch >= 76) & (h_ch <= 112) & (s_ch >= 70) & (v_ch >= 115)
+        gold_rim = (h_ch >= 14) & (h_ch <= 36) & (s_ch >= 90) & (v_ch >= 130)
+        accent_ratio = float((cyan_teal | gold_rim).mean())
+        dark_fill_ratio = float((v_ch <= 135).mean())
+
+        is_active = (
+            v_span >= 80.0
+            and (0.012 <= white_ratio <= 0.55)
+            and accent_ratio >= 0.04
+            and dark_fill_ratio >= 0.25
+        )
+        if is_active:
+            span_sc = min(1.0, (v_span - 60.0) / 110.0)
+            accent_sc = min(1.0, accent_ratio / 0.16)
+            white_sc = min(1.0, white_ratio / 0.06)
+            conf = max(0.55, min(0.99, 0.40 * span_sc + 0.35 * accent_sc + 0.25 * white_sc))
+            return True, round(float(conf), 3)
+
+        dim_conf = max(
+            0.50,
+            min(0.98, 1.0 - min(0.48, accent_ratio * 2.8 + (0.22 if v_span >= 80.0 else 0.0))),
+        )
+        return False, round(float(dim_conf), 3)
+
+    @staticmethod
+    def localize_title_band(
+        card_bgr: np.ndarray,
+        hud_scale: float = 1.0,
+    ) -> Optional[Tuple[int, int, int, int]]:
+        """Dynamically locate the 1- or 2-line white title ROI inside card_bgr (y=33%..58%), returning (x, y, w, h)."""
+        if card_bgr is None or card_bgr.size == 0:
+            return None
+        ch, cw = card_bgr.shape[:2]
+        if ch < 40 or cw < 40:
+            return None
+        s = max(0.4, float(hud_scale or 1.0))
+
+        sy0 = int(round(ch * 0.33))
+        sy1 = int(round(ch * 0.58))
+        sx0 = int(round(cw * 0.06))
+        sx1 = int(round(cw * 0.94))
+        if sy1 - sy0 < 12 or sx1 - sx0 < 20:
+            return None
+
+        band = card_bgr[sy0:sy1, sx0:sx1]
+        hsv = cv2.cvtColor(band, cv2.COLOR_BGR2HSV)
+        mask = ((hsv[:, :, 2] >= 145) & (hsv[:, :, 1] <= 105)).astype(np.uint8)
+        row_counts = mask.sum(axis=1)
+        min_row_px = max(2, int(round(3.0 * s)))
+
+        raw_runs: List[Tuple[int, int]] = []
+        in_run = False
+        run_start = 0
+        for y, cnt in enumerate(row_counts.tolist()):
+            if cnt >= min_row_px:
+                if not in_run:
+                    run_start = y
+                    in_run = True
+            else:
+                if in_run:
+                    raw_runs.append((run_start, y - 1))
+                    in_run = False
+        if in_run:
+            raw_runs.append((run_start, band.shape[0] - 1))
+        if not raw_runs:
+            return None
+
+        # Merge diacritic fragments into parent line
+        merge_gap = max(3, int(4 * s))
+        merged: List[Tuple[int, int]] = []
+        for y0, y1 in raw_runs:
+            if merged and (y0 - merged[-1][1] - 1) <= merge_gap:
+                merged[-1] = (merged[-1][0], y1)
+            else:
+                merged.append((y0, y1))
+
+        thin_h = max(4, int(5 * s))
+        tall_h = max(7, int(9 * s))
+        diac_gap = max(5, int(6 * s))
+        changed = True
+        while changed and len(merged) >= 2:
+            changed = False
+            i = 0
+            while i < len(merged):
+                y0, y1 = merged[i]
+                if (y1 - y0 + 1) <= thin_h:
+                    best_nb: Optional[int] = None
+                    best_g = diac_gap + 1
+                    if i > 0:
+                        py0, py1 = merged[i - 1]
+                        g = y0 - py1 - 1
+                        if (py1 - py0 + 1) >= tall_h and g <= diac_gap and g < best_g:
+                            best_nb = i - 1
+                            best_g = g
+                    if i + 1 < len(merged):
+                        ny0, ny1 = merged[i + 1]
+                        g = ny0 - y1 - 1
+                        if (ny1 - ny0 + 1) >= tall_h and g <= diac_gap and g < best_g:
+                            best_nb = i + 1
+                            best_g = g
+                    if best_nb is not None:
+                        ty0, ty1 = merged[best_nb]
+                        merged[best_nb] = (min(ty0, y0), max(ty1, y1))
+                        merged.pop(i)
+                        changed = True
+                        break
+                i += 1
+
+        min_line_h = max(5, int(6 * s))
+        min_line_px = max(10, int(14 * s))
+        lines = [
+            (y0, y1)
+            for y0, y1 in merged
+            if (y1 - y0 + 1) >= min_line_h and int(mask[y0 : y1 + 1, :].sum()) >= min_line_px
+        ]
+        if not lines:
+            return None
+
+        # Keep top 1-2 title lines (discard description line separated by a large gap or any 3rd+ line)
+        kept = [lines[0]]
+        if len(lines) >= 2 and (lines[1][0] - lines[0][1] - 1) <= max(16, int(round(18.0 * s))):
+            kept.append(lines[1])
+
+        top_y = kept[0][0]
+        bot_y = kept[-1][1]
+        col_has = mask[top_y : bot_y + 1, :].sum(axis=0) > 0
+        xs = np.where(col_has)[0]
+        if xs.size == 0:
+            return None
+        rx0, rx1 = int(xs[0]), int(xs[-1])
+
+        pad_top = max(5, int(round(7.0 * s)))
+        pad_bot = max(4, int(round(6.0 * s)))
+        pad_x = max(8, int(round(12.0 * s)))
+
+        x = max(sx0, sx0 + rx0 - pad_x)
+        x2 = min(sx1, sx0 + rx1 + 1 + pad_x)
+        y = max(max(0, sy0 - max(2, int(round(4.0 * s)))), sy0 + top_y - pad_top)
+        y2 = min(ch, sy0 + bot_y + 1 + pad_bot)
+        if len(lines) > len(kept):
+            next_desc_y = sy0 + lines[len(kept)][0]
+            y2 = min(y2, max(sy0 + bot_y + 2, next_desc_y - 2))
+
+        w = x2 - x
+        h = y2 - y
+        if w < max(16, int(round(20.0 * s))) or h < max(10, int(round(12.0 * s))):
+            return None
+        return (int(x), int(y), int(w), int(h))
+
+    def scan_augment_modal(
+        self,
+        win_bgr: np.ndarray,
+        win: Dict[str, Any],
+        ocr: Optional[TFTOcrEngine],
+        log_modal_open: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """Unified 3-Augment modal scan returning cards (title, tier, reroll, refined geometry), modal_tier & geom_conf."""
+        if win_bgr is None or win_bgr.size == 0 or not win:
+            return None
+
+        ih, iw = win_bgr.shape[:2]
+        win_left = int(win.get("left", 0))
+        win_top = int(win.get("top", 0))
+        win_w = int(win.get("width", iw))
+        win_h = int(win.get("height", ih))
+        hud_scale = float(win.get("hud_scale") or min(win_h / 1080.0, win_w / 1480.0))
+
+        nominal_cards = list(win.get("augment_cards") or [])
+        if len(nominal_cards) != 3:
+            nominal_cards = self._build_nominal_cards(win_left, win_top, win_w, win_h, hud_scale)
+
+        ok_geom, refined_cards, geom_conf = self.refine_card_geometries(
+            win_bgr, win_left, win_top, nominal_cards, hud_scale, log_modal_open=log_modal_open
+        )
+        if not ok_geom or len(refined_cards) != 3:
+            return None
+
+        def _crop_abs(rect: Sequence[int]) -> Optional[np.ndarray]:
+            if not rect or len(rect) < 4:
+                return None
+            rx = int(rect[0]) - win_left
+            ry = int(rect[1]) - win_top
+            rw, rh = int(rect[2]), int(rect[3])
+            x0 = max(0, rx)
+            y0 = max(0, ry)
+            x1 = min(iw, rx + rw)
+            y1 = min(ih, ry + rh)
+            if x1 - x0 < 4 or y1 - y0 < 4:
+                return None
+            return win_bgr[y0:y1, x0:x1]
+
+        staged: List[Dict[str, Any]] = []
+        metallic_count = 0
+        title_band_count = 0
+
+        for i, card in enumerate(refined_cards):
+            card_rect = list(card["card_rect"])
+            icon_rect = list(card["icon_rect"])
+            reroll_rect = list(card["reroll_rect"])
+            card_bgr = _crop_abs(card_rect)
+            if card_bgr is None or card_bgr.shape[0] < 32 or card_bgr.shape[1] < 24:
+                if not log_modal_open:
+                    return None
+                card_bgr = np.zeros((40, 30, 3), dtype=np.uint8)
+
+            icon_bgr = _crop_abs(icon_rect)
+            tier, tier_conf = self.classify_card_tier(card_bgr, icon_bgr=icon_bgr)
+            if tier_conf >= 0.35:
+                metallic_count += 1
+
+            reroll_bgr = _crop_abs(reroll_rect)
+            reroll_avail, reroll_conf = self.detect_reroll_button_state(reroll_bgr, hud_scale=hud_scale)
+
+            loc = self.localize_title_band(card_bgr, hud_scale=hud_scale)
+            if loc is not None:
+                lx, ly, lw, lh = loc
+                title_rect = [card_rect[0] + lx, card_rect[1] + ly, lw, lh]
+                title_bgr = card_bgr[ly : ly + lh, lx : lx + lw]
+                has_band = True
+            else:
+                title_rect = list(card["title_rect"])
+                title_bgr = _crop_abs(title_rect)
+                has_band = False
+
+            white_ok = False
+            if title_bgr is not None and title_bgr.size > 0:
+                thsv = cv2.cvtColor(title_bgr, cv2.COLOR_BGR2HSV)
+                w_ratio = float(((thsv[:, :, 2] >= 165) & (thsv[:, :, 1] <= 90)).mean())
+                white_ok = (0.010 <= w_ratio <= 0.45)
+            if has_band and white_ok:
+                title_band_count += 1
+
+            staged.append({
+                "index": int(card.get("index", i)),
+                "tier": tier,
+                "tier_conf": tier_conf,
+                "reroll_available": bool(reroll_avail),
+                "reroll_conf": reroll_conf,
+                "card_rect": card_rect,
+                "title_rect": title_rect,
+                "icon_rect": icon_rect,
+                "reroll_rect": reroll_rect,
+                "click_pt": (int(card["click_pt"][0]), int(card["click_pt"][1])),
+                "reroll_pt": (int(card["reroll_pt"][0]), int(card["reroll_pt"][1])),
+                "_title_bgr": title_bgr,
+            })
+
+        # CRITICAL ANTI-FALSE-POSITIVE GATE when log_modal_open=False
+        if not log_modal_open:
+            if metallic_count < 2 or title_band_count < 2:
+                return None
+            if any(c["_title_bgr"] is None or c["_title_bgr"].size == 0 for c in staged):
+                return None
+
+        out_cards: List[Dict[str, Any]] = []
+        non_empty_ocr = 0
+        for item in staged:
+            tbgr = item.pop("_title_bgr")
+            raw_title = ""
+            if ocr is not None and tbgr is not None and tbgr.size > 0:
+                if hasattr(ocr, "read_augment_title"):
+                    raw_title = ocr.read_augment_title(tbgr, hud_scale=hud_scale)
+                elif hasattr(ocr, "read_text_line_word_split"):
+                    raw_title = ocr.read_text_line_word_split(tbgr)
+            if len(raw_title.strip()) >= 2:
+                non_empty_ocr += 1
+            item["raw_title"] = raw_title
+            out_cards.append(item)
+
+        if not log_modal_open and ocr is not None and getattr(ocr, "has_ddddocr", True) and non_empty_ocr < 2:
+            return None
+
+        tier_weights: Dict[str, float] = {"Silver": 0.0, "Gold": 0.0, "Prismatic": 0.0}
+        for c in out_cards:
+            t = c["tier"]
+            tier_weights[t] = tier_weights.get(t, 0.0) + max(0.05, float(c["tier_conf"]))
+        modal_tier = max(tier_weights.items(), key=lambda kv: kv[1])[0]
+
+        return {
+            "cards": out_cards,
+            "modal_tier": modal_tier,
+            "geom_conf": round(float(geom_conf), 3),
+        }

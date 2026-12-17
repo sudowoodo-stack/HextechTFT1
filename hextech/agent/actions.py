@@ -55,7 +55,21 @@ PLANNING_ONLY_ACTIONS = {
 }
 
 
-_VOLATILE_SIG_KEYS = {"gold", "level", "cost", "item_name"}
+_VOLATILE_SIG_KEYS = {
+    "gold",
+    "level",
+    "cost",
+    "item_name",
+    "score",
+    "confidence",
+    "card_rect",
+    "title_rect",
+    "reroll_rect",
+    "rerolled_slots",
+    "reroll_available",
+    "tier",
+    "pivot_comp_title",
+}
 
 
 @dataclass
@@ -134,8 +148,9 @@ class ActionInvariantValidator:
             lvl = int(state_dict.get("level") or 1)
             if lvl >= 10:
                 return False, "Đã đạt cấp tối đa (Lv10)"
-            if gold < 4:
-                return False, "Không đủ 4 vàng để mua XP"
+            xp_cost = max(1, int(p.get("xp_cost", 4) or 4))
+            if gold < xp_cost:
+                return False, f"Không đủ {xp_cost} vàng để mua XP"
 
         # 3) Deploy / Bench / Swap board & bench geometry & capacity guards
         elif at == ActionType.DEPLOY_BENCH_TO_BOARD:
@@ -249,11 +264,27 @@ class ActionInvariantValidator:
             if "lesser" in dup_key and unit_cost > 3:
                 return False, f"Máy Nhân Bản Thường chỉ dùng cho tướng ≤3v (tướng {unit_cost}v)!"
 
-        # 7) Augment / Armory bounds
+        # 7) Augment / Armory bounds & Augment Reroll safety guards
         elif at in (ActionType.PICK_AUGMENT, ActionType.REROLL_AUGMENT):
             idx = int(p.get("index", -1))
             if not (0 <= idx <= 2):
                 return False, f"Chỉ số Lõi không hợp lệ: {idx}"
+            if at == ActionType.REROLL_AUGMENT:
+                raw_rerolled = p.get("rerolled_slots") or ()
+                try:
+                    rerolled_set = {int(x) for x in raw_rerolled}
+                except (TypeError, ValueError):
+                    rerolled_set = set()
+                if idx in rerolled_set:
+                    return False, f"Ô Lõi #{idx + 1} đã đổi rồi trong vòng này!"
+                if p.get("reroll_available") is False:
+                    return False, f"Nút đổi Lõi #{idx + 1} không khả dụng (hết lượt đổi)!"
+                try:
+                    conf = float(p.get("confidence", 1.0))
+                except (TypeError, ValueError):
+                    conf = 0.0
+                if conf < 0.55:
+                    return False, f"Độ tin cậy nhận diện Lõi #{idx + 1} thấp ({conf:.2f} < 0.55) — không đổi!"
         elif at == ActionType.PICK_ARMORY:
             idx = int(p.get("index", -1))
             if not (0 <= idx <= 4):

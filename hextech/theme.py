@@ -22,10 +22,12 @@ COST_COLORS: Dict[int, str] = {
 }
 
 TIER_COLORS: Dict[str, str] = {
+    "S+": "#FDE047",
     "S": "#F59E0B",
     "A": "#34D399",
     "B": "#38BDF8",
     "C": "#94A3B8",
+    "D": "#EF4444",
 }
 
 LIQUID_GLASS_QSS = """

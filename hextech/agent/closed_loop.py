@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -15,6 +16,11 @@ from ..vision.ocr import TFTOcrEngine
 from ..vision.scanners import BoardVisionScanner, ShopTemplateScanner
 from .actions import ActionInvariantValidator, ActionResult, ActionType, AgentAction
 from .som_grounder import SetOfMarksGrounder
+
+try:
+    from ..vision.scanners import AugmentModalScanner
+except ImportError:
+    AugmentModalScanner = None  # type: ignore[assignment,misc]
 
 
 class ClosedLoopExecutor:
@@ -59,6 +65,8 @@ class ClosedLoopExecutor:
         self.shop_locked: bool = False
         self.last_scout_ts: float = 0.0
         self.rerolled_aug_slots: set[int] = set()
+        self._reroll_fail_slots: Dict[int, int] = {}
+        self._aug_round_key: Tuple[str, int] = ("", 0)
         self._swap_cooldowns: Dict[Tuple[Tuple[int, int], Tuple[int, int]], float] = {}
         self._remover_cooldowns: Dict[Tuple[str, Any], float] = {}
         self.history: List[ActionResult] = []
@@ -108,6 +116,8 @@ class ClosedLoopExecutor:
         self.shop_locked = False
         self.last_scout_ts = 0.0
         self.rerolled_aug_slots.clear()
+        self._reroll_fail_slots.clear()
+        self._aug_round_key = ("", 0)
         self._swap_cooldowns.clear()
         self._remover_cooldowns.clear()
         self._fail_counts.clear()
@@ -144,6 +154,41 @@ class ClosedLoopExecutor:
         for k in expired:
             del self._remover_cooldowns[k]
         return set(self._remover_cooldowns.keys())
+
+    def sync_augment_round(self, stage: str, picked_count: int) -> set[int]:
+        """Reset per-round rerolled augment slots whenever stage bucket (2-1/3-2/4-2) or picked_count changes."""
+        m = re.match(r"^\s*(\d+)\s*[-–:]\s*(\d+)\s*$", str(stage or ""))
+        s_num = int(m.group(1)) if m else 2
+        bucket = "2-1" if s_num <= 2 else ("3-2" if s_num == 3 else "4-2")
+        key = (bucket, max(0, int(picked_count or 0)))
+        if key != self._aug_round_key:
+            self._aug_round_key = key
+            self.rerolled_aug_slots.clear()
+            self._reroll_fail_slots.clear()
+        return self.rerolled_aug_slots
+
+    @staticmethod
+    def _resolve_augment_rects(
+        action: AgentAction,
+        win: Dict[str, Any],
+    ) -> Tuple[Optional[List[int]], Optional[List[int]], Optional[List[int]]]:
+        p = action.params
+        idx = int(p.get("index", -1))
+        cards = win.get("augment_cards") or []
+        card_fallback = cards[idx] if (0 <= idx < len(cards) and isinstance(cards[idx], dict)) else {}
+        card_rect = p.get("card_rect") or card_fallback.get("card_rect")
+        title_rect = p.get("title_rect") or card_fallback.get("title_rect")
+        reroll_rect = p.get("reroll_rect") or card_fallback.get("reroll_rect")
+        if reroll_rect is None and card_fallback.get("reroll_pt"):
+            hs = float(win.get("hud_scale") or win.get("scale") or 1.0)
+            rw, rh = max(36, int(round(92 * hs))), max(22, int(round(38 * hs)))
+            rx, ry = int(card_fallback["reroll_pt"][0]), int(card_fallback["reroll_pt"][1])
+            reroll_rect = [rx - rw // 2, ry - rh // 2, rw, rh]
+        return (
+            [int(v) for v in card_rect] if (card_rect and len(card_rect) == 4) else None,
+            [int(v) for v in title_rect] if (title_rect and len(title_rect) == 4) else None,
+            [int(v) for v in reroll_rect] if (reroll_rect and len(reroll_rect) == 4) else None,
+        )
 
     def _record_history(self, result: ActionResult) -> ActionResult:
         self.history.append(result)
@@ -195,6 +240,8 @@ class ClosedLoopExecutor:
     ) -> ActionResult:
         t0 = time.perf_counter()
         self.grounder.attach_coordinates(win, action)
+        if action.action_type in (ActionType.PICK_AUGMENT, ActionType.REROLL_AUGMENT) and action.params.get("xy"):
+            action.dst_xy = (int(action.params["xy"][0]), int(action.params["xy"][1]))
         sig = action.signature
 
         # 1) Anti-Loop Watchdog gate
@@ -328,6 +375,32 @@ class ClosedLoopExecutor:
                     armory_crop_rect = list(a_slots[a_idx]["rect"])
             if armory_crop_rect is not None:
                 pre_armory_img = self._grab_rect(armory_crop_rect)
+        aug_card_rect: Optional[List[int]] = None
+        aug_title_rect: Optional[List[int]] = None
+        aug_reroll_rect: Optional[List[int]] = None
+        pre_aug_card_img: Optional[np.ndarray] = None
+        pre_aug_title_img: Optional[np.ndarray] = None
+        pre_aug_reroll_img: Optional[np.ndarray] = None
+        pre_reroll_avail: Optional[bool] = None
+        if action.action_type in (ActionType.PICK_AUGMENT, ActionType.REROLL_AUGMENT) and self._grab_fn is not None:
+            aug_card_rect, aug_title_rect, aug_reroll_rect = self._resolve_augment_rects(action, win)
+            if action.action_type == ActionType.PICK_AUGMENT and aug_card_rect is not None:
+                pre_aug_card_img = self._grab_rect(aug_card_rect)
+            elif action.action_type == ActionType.REROLL_AUGMENT:
+                if aug_title_rect is not None:
+                    pre_aug_title_img = self._grab_rect(aug_title_rect)
+                if aug_reroll_rect is not None:
+                    pre_aug_reroll_img = self._grab_rect(aug_reroll_rect)
+                    if (
+                        pre_aug_reroll_img is not None
+                        and AugmentModalScanner is not None
+                        and callable(getattr(AugmentModalScanner, "detect_reroll_button_state", None))
+                    ):
+                        try:
+                            hs_pre = float(win.get("hud_scale") or win.get("scale") or 1.0)
+                            pre_reroll_avail, _conf = AugmentModalScanner.detect_reroll_button_state(pre_aug_reroll_img, hs_pre)
+                        except Exception:
+                            pre_reroll_avail = None
 
         # 6) Dispatch symbolic action to TFTActionController
         dispatched, dispatch_detail = self._dispatch(action, win)
@@ -380,6 +453,13 @@ class ClosedLoopExecutor:
             pre_bench_count=pre_bench_count,
             pre_item_slot_img=pre_item_slot_img,
             item_verify_rect=item_verify_rect,
+            pre_aug_card_img=pre_aug_card_img,
+            aug_card_rect=aug_card_rect,
+            pre_aug_title_img=pre_aug_title_img,
+            aug_title_rect=aug_title_rect,
+            pre_aug_reroll_img=pre_aug_reroll_img,
+            aug_reroll_rect=aug_reroll_rect,
+            pre_reroll_avail=pre_reroll_avail,
         )
         if verified:
             self.record_success(sig)
@@ -507,6 +587,13 @@ class ClosedLoopExecutor:
         pre_bench_count: Optional[int] = None,
         pre_item_slot_img: Optional[np.ndarray] = None,
         item_verify_rect: Optional[List[int]] = None,
+        pre_aug_card_img: Optional[np.ndarray] = None,
+        aug_card_rect: Optional[List[int]] = None,
+        pre_aug_title_img: Optional[np.ndarray] = None,
+        aug_title_rect: Optional[List[int]] = None,
+        pre_aug_reroll_img: Optional[np.ndarray] = None,
+        aug_reroll_rect: Optional[List[int]] = None,
+        pre_reroll_avail: Optional[bool] = None,
     ) -> Tuple[bool, str]:
         at = action.action_type
         p = action.params
@@ -639,9 +726,11 @@ class ClosedLoopExecutor:
                 if not changed:
                     return False, "XP/Vàng không đổi sau khi nhấn F & click nút Mua XP (có thể tối đa cấp hoặc thiếu vàng)"
             with self.state._lock:
-                new_gold = max(0, self.state.gold - 4)
+                xp_cost = max(1, int(p.get("xp_cost") or 4))
+                xp_gain = 4 + max(0, int(p.get("xp_bonus") or 0))
+                new_gold = max(0, self.state.gold - xp_cost)
                 if self.state.max_xp > 0:
-                    new_xp = self.state.cur_xp + 4
+                    new_xp = self.state.cur_xp + xp_gain
                     new_lvl = self.state.level
                     new_max_xp = self.state.max_xp
                     if new_xp >= new_max_xp and new_lvl < 10:
@@ -806,11 +895,70 @@ class ClosedLoopExecutor:
         elif at == ActionType.LOCK_SHOP:
             self.shop_locked = not self.shop_locked
         elif at == ActionType.REROLL_AUGMENT:
-            if "index" in p:
-                self.rerolled_aug_slots.add(int(p["index"]))
+            idx = int(p.get("index", -1))
+            if (
+                self._grab_fn is not None
+                and (pre_aug_title_img is not None or pre_aug_reroll_img is not None)
+                and win.get("found")
+            ):
+                rerolled_ok = False
+                hs_post = float(win.get("hud_scale") or win.get("scale") or 1.0)
+                has_btn_fn = bool(
+                    AugmentModalScanner is not None
+                    and callable(getattr(AugmentModalScanner, "detect_reroll_button_state", None))
+                )
+                for _ in range(3):
+                    time.sleep(0.120)
+                    title_changed = False
+                    if pre_aug_title_img is not None and aug_title_rect is not None:
+                        post_title = self._grab_rect(aug_title_rect)
+                        if self._img_diff_exceeds(pre_aug_title_img, post_title, 7.5):
+                            title_changed = True
+                    btn_flipped = False
+                    if pre_reroll_avail is True and aug_reroll_rect is not None and has_btn_fn:
+                        post_rr = self._grab_rect(aug_reroll_rect)
+                        if post_rr is not None:
+                            try:
+                                post_avail, _c = AugmentModalScanner.detect_reroll_button_state(post_rr, hs_post)
+                                if post_avail is False:
+                                    btn_flipped = True
+                            except Exception:
+                                pass
+                    if title_changed or btn_flipped:
+                        rerolled_ok = True
+                        break
+                if not rerolled_ok:
+                    fails = self._reroll_fail_slots.get(idx, 0) + 1
+                    self._reroll_fail_slots[idx] = fails
+                    if fails >= 2 and 0 <= idx <= 2:
+                        self.rerolled_aug_slots.add(idx)
+                    return False, f"Ô Lõi #{idx + 1} không thay đổi sau khi bấm Đổi (lần {fails}/2)"
+            if 0 <= idx <= 2:
+                self.rerolled_aug_slots.add(idx)
+                self._reroll_fail_slots.pop(idx, None)
+            return True, f"Đã xác minh đổi Lõi #{idx + 1}"
         elif at == ActionType.PICK_AUGMENT:
-            if p.get("name"):
-                self.state.add_augment(str(p["name"]))
+            if (
+                self._grab_fn is not None
+                and pre_aug_card_img is not None
+                and aug_card_rect is not None
+                and win.get("found")
+            ):
+                closed = False
+                for _ in range(3):
+                    time.sleep(0.110)
+                    post_card = self._grab_rect(aug_card_rect)
+                    if self._img_diff_exceeds(pre_aug_card_img, post_card, 12.0):
+                        closed = True
+                        break
+                if not closed:
+                    return False, "Bảng chọn 3 Lõi chưa đóng sau khi click chọn"
+            aug_name = str(p.get("name") or p.get("api_name") or "").strip()
+            aug_api = str(p.get("api_name") or "").strip()
+            if aug_name or aug_api:
+                self.state.add_augment(aug_name or aug_api, canonical_key=aug_api)
             self.rerolled_aug_slots.clear()
+            self._reroll_fail_slots.clear()
+            return True, f"Đã xác minh chọn Lõi {aug_name or aug_api}"
 
         return True, f"Đã thực thi {action.label or at.value}"

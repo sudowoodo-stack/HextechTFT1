@@ -17,7 +17,29 @@ from ..data.game_constants import (
     ITEM_VI_NAMES,
     normalize_champ_key,
     normalize_item_key,
+    strip_accents,
 )
+
+
+def _canonical_augment_key(raw: str) -> str:
+    """Normalize VI/EN/Riot augment strings (stripping TFT\\d+_Augment_ / DA_ prefixes) for deduplication."""
+    s = strip_accents(str(raw or "")).lower().strip()
+    if not s:
+        return ""
+    s = re.sub(r"^(?:tft\d*_augment_|da_(?:\d+_)?)", "", s)
+    plus_suffix = ""
+    if s.endswith("++") or s.endswith("plusplus"):
+        plus_suffix = "++"
+        s = re.sub(r"(?:\+\+|plusplus)$", "", s)
+    elif s.endswith("+") or s.endswith("plus"):
+        plus_suffix = "+"
+        s = re.sub(r"(?:\+|plus)$", "", s)
+    tok = re.sub(r"[^a-z0-9]", "", s)
+    return f"{tok}{plus_suffix}" if tok else ""
+
+
+def _is_raw_augment_api_id(raw: str) -> bool:
+    return bool(re.match(r"^(?:DA_|TFT\d*_Augment_)", str(raw or "").strip(), re.I))
 
 
 def _parse_stage_tuple(stage_str: str) -> Optional[Tuple[int, int]]:
@@ -56,6 +78,7 @@ class TFTGameStateTracker:
         self.board: Dict[Tuple[int, int], TrackedUnit] = {}  # (0..3, 0..6)
         self.item_bench: List[Dict[str, Any]] = []  # up to 10 slots
         self.augments_picked: List[str] = []
+        self._augment_token_map: Dict[str, set[str]] = {}
         self.opening_encounter: str = ""
         self.unlocked_champs: List[str] = []
         self.equipped_counts: Dict[str, int] = {}
@@ -105,6 +128,7 @@ class TFTGameStateTracker:
             self.board.clear()
             self.item_bench.clear()
             self.augments_picked.clear()
+            self._augment_token_map.clear()
             self.opening_encounter = ""
             self.unlocked_champs.clear()
             self.equipped_counts.clear()
@@ -216,14 +240,37 @@ class TFTGameStateTracker:
                 self.shop[slot_idx] = None
                 self._touch_domain("shop")
 
-    def add_augment(self, name: str) -> None:
-        """Thread-safely record a picked augment."""
+    def add_augment(self, name: str, canonical_key: str = "") -> None:
+        """Thread-safely record a picked augment, deduplicating canonically across VI names & Riot API IDs."""
         clean = str(name or "").strip()
-        if not clean:
+        canon_raw = str(canonical_key or "").strip()
+        if not clean and not canon_raw:
             return
+        if not clean:
+            clean = canon_raw
+
+        cand_tokens = {
+            tok
+            for tok in (_canonical_augment_key(clean), _canonical_augment_key(canon_raw))
+            if tok
+        }
         with self._lock:
-            if clean not in self.augments_picked:
-                self.augments_picked.append(clean)
+            for idx, existing in enumerate(self.augments_picked):
+                existing_tokens = set(self._augment_token_map.get(existing, set()))
+                ex_tok = _canonical_augment_key(existing)
+                if ex_tok:
+                    existing_tokens.add(ex_tok)
+                if clean == existing or (cand_tokens and (cand_tokens & existing_tokens)):
+                    merged_tokens = existing_tokens | cand_tokens
+                    if _is_raw_augment_api_id(existing) and not _is_raw_augment_api_id(clean):
+                        self.augments_picked[idx] = clean
+                        self._augment_token_map.pop(existing, None)
+                        self._augment_token_map[clean] = merged_tokens
+                    else:
+                        self._augment_token_map[existing] = merged_tokens
+                    return
+            self.augments_picked.append(clean)
+            self._augment_token_map[clean] = cand_tokens
 
     def confirm_star_up(self, champ_key: str, star: int) -> None:
         """Reconcile an exact UE 5.7 TFT.log StarUp.2Star / StarUp.3Star event directly into board/bench."""

@@ -84,6 +84,21 @@ class TFTOcrEngine:
         )
         return mask
 
+    def _classify_gray_ocr(self, inv_gray: np.ndarray, pad: int = 8) -> str:
+        """Run ddddocr on an antialiased dark-text-on-white-background grayscale crop with white border."""
+        if self._ocr_inst is None or inv_gray is None or inv_gray.size == 0:
+            return ""
+        p = max(0, int(pad))
+        padded = cv2.copyMakeBorder(inv_gray, p, p, p, p, cv2.BORDER_CONSTANT, value=255) if p > 0 else inv_gray
+        ok, buf = cv2.imencode(".png", padded)
+        if not ok:
+            return ""
+        try:
+            with self._ocr_lock:
+                return (self._ocr_inst.classification(buf.tobytes()) or "").strip()
+        except Exception:
+            return ""
+
     def _classify_mask_ocr(self, mask: np.ndarray) -> str:
         """Run ddddocr on a clean binary white-on-black mask (inverted to black-on-white with padding)."""
         if self._ocr_inst is None or mask is None or mask.size == 0:
@@ -423,57 +438,198 @@ class TFTOcrEngine:
             return best_key, min(0.99, round(best_score, 3))
         return None
 
+    def read_augment_title(self, title_bgr: np.ndarray, hud_scale: float = 1.0) -> str:
+        """Read 1-line or 2-line Vietnamese/English Augment title using diacritic-safe row split + soft grayscale invert."""
+        if self._ocr_inst is None or title_bgr is None or title_bgr.size == 0:
+            return ""
+        th, tw = title_bgr.shape[:2]
+        if th < 8 or tw < 12:
+            return ""
+        s = max(0.5, float(hud_scale or 1.0))
+
+        # 1) Y-axis text row segmentation with relaxed mask (V >= 140, S <= 105)
+        hsv = cv2.cvtColor(title_bgr, cv2.COLOR_BGR2HSV)
+        row_mask = ((hsv[:, :, 2] >= 140) & (hsv[:, :, 1] <= 105)).astype(np.uint8)
+        row_counts = row_mask.sum(axis=1)
+        min_row_px = 2 if tw >= 40 else 1
+
+        raw_runs: List[Tuple[int, int]] = []
+        in_run = False
+        run_start = 0
+        for y, cnt in enumerate(row_counts.tolist()):
+            if cnt >= min_row_px:
+                if not in_run:
+                    run_start = y
+                    in_run = True
+            else:
+                if in_run:
+                    raw_runs.append((run_start, y - 1))
+                    in_run = False
+        if in_run:
+            raw_runs.append((run_start, th - 1))
+        if not raw_runs:
+            return ""
+
+        # 2) Merge diacritic fragments within <= max(3, int(4*s)) rows into their parent line
+        merge_gap = max(3, int(4 * s))
+        merged: List[Tuple[int, int]] = []
+        for y0, y1 in raw_runs:
+            if merged and (y0 - merged[-1][1] - 1) <= merge_gap:
+                merged[-1] = (merged[-1][0], y1)
+            else:
+                merged.append((y0, y1))
+
+        # Also fold tiny isolated Vietnamese accent/dot fragments (h <= max(4, int(5*s))) into nearest taller line
+        thin_h = max(4, int(5 * s))
+        tall_h = max(7, int(9 * s))
+        diac_gap = max(5, int(6 * s))
+        changed = True
+        while changed and len(merged) >= 2:
+            changed = False
+            i = 0
+            while i < len(merged):
+                y0, y1 = merged[i]
+                h_cur = y1 - y0 + 1
+                if h_cur <= thin_h:
+                    best_nb: Optional[int] = None
+                    best_g = diac_gap + 1
+                    if i > 0:
+                        py0, py1 = merged[i - 1]
+                        g = y0 - py1 - 1
+                        if (py1 - py0 + 1) >= tall_h and g <= diac_gap and g < best_g:
+                            best_nb = i - 1
+                            best_g = g
+                    if i + 1 < len(merged):
+                        ny0, ny1 = merged[i + 1]
+                        g = ny0 - y1 - 1
+                        if (ny1 - ny0 + 1) >= tall_h and g <= diac_gap and g < best_g:
+                            best_nb = i + 1
+                            best_g = g
+                    if best_nb is not None:
+                        ty0, ty1 = merged[best_nb]
+                        merged[best_nb] = (min(ty0, y0), max(ty1, y1))
+                        merged.pop(i)
+                        changed = True
+                        break
+                i += 1
+
+        # Filter noise bands
+        min_line_h = max(5, int(6 * s))
+        min_line_px = max(10, int(12 * s))
+        lines: List[Tuple[int, int]] = []
+        for y0, y1 in merged:
+            if (y1 - y0 + 1) >= min_line_h and int(row_mask[y0 : y1 + 1, :].sum()) >= min_line_px:
+                lines.append((y0, y1))
+        if not lines:
+            return ""
+
+        # 3) Keep top 1-2 title lines (discard any 3rd line separated by >= max(10, int(13*s)) or beyond 2 title lines)
+        desc_gap_3rd = max(10, int(13 * s))
+        desc_gap_2nd = max(16, int(round(18 * s)))
+        kept_lines: List[Tuple[int, int]] = [lines[0]]
+        if len(lines) >= 2:
+            gap12 = lines[1][0] - lines[0][1] - 1
+            if gap12 < desc_gap_2nd:
+                kept_lines.append(lines[1])
+        # Explicitly ignore 3rd+ lines (description text; especially separated by >= desc_gap_3rd)
+        if len(lines) >= 3 and (lines[2][0] - lines[1][1] - 1) >= desc_gap_3rd:
+            kept_lines = kept_lines[:2]
+
+        # 4) Pad vertically [y0 - 5*s, y1 + 3*s], upscale to ~36px height via INTER_CUBIC, soft grayscale invert, word-split OCR
+        pad_top = max(3, int(round(5.0 * s)))
+        pad_bot = max(2, int(round(3.0 * s)))
+        target_h = 36
+        all_tokens: List[str] = []
+
+        for idx, (y0, y1) in enumerate(kept_lines):
+            min_y = 0 if idx == 0 else max(0, (kept_lines[idx - 1][1] + y0) // 2 + 1)
+            max_y = th if idx + 1 >= len(kept_lines) else min(th, (y1 + kept_lines[idx + 1][0]) // 2 + 1)
+            if idx + 1 == len(kept_lines) and len(lines) > len(kept_lines):
+                # Do not bleed into discarded description line below
+                next_desc_y0 = lines[len(kept_lines)][0]
+                max_y = min(max_y, max(y1 + 2, next_desc_y0 - 1))
+
+            py0 = max(min_y, y0 - pad_top)
+            py1 = min(max_y, y1 + 1 + pad_bot)
+            if py1 - py0 < 4:
+                continue
+
+            line_bgr = title_bgr[py0:py1, :]
+            lh, lw = line_bgr.shape[:2]
+            scale = float(target_h) / max(1.0, float(lh))
+            new_w = max(8, int(round(lw * scale)))
+            up_bgr = cv2.resize(line_bgr, (new_w, target_h), interpolation=cv2.INTER_CUBIC)
+
+            up_hsv = cv2.cvtColor(up_bgr, cv2.COLOR_BGR2HSV)
+            s_r = up_hsv[:, :, 1].astype(np.float32)
+            v_r = up_hsv[:, :, 2].astype(np.float32)
+            clean = np.where((v_r >= 95.0) & (s_r <= 115.0), v_r, 0.0)
+            inv = np.clip((255.0 - clean - 25.0) * (255.0 / 160.0), 0.0, 255.0).astype(np.uint8)
+
+            # X-axis word segmentation
+            col_ink = (inv < 215).any(axis=0)
+            gap_thr = max(4, int(round(5.0 * max(1.0, scale))))
+            words: List[Tuple[int, int]] = []
+            in_word = False
+            w_start = 0
+            gap_count = 0
+            for x, has_ink in enumerate(col_ink.tolist()):
+                if has_ink:
+                    if not in_word:
+                        w_start = x
+                        in_word = True
+                    gap_count = 0
+                elif in_word:
+                    gap_count += 1
+                    if gap_count >= gap_thr:
+                        words.append((w_start, x - gap_count + 1))
+                        in_word = False
+            if in_word:
+                words.append((w_start, new_w))
+
+            for wx0, wx1 in words:
+                if wx1 - wx0 < 3:
+                    continue
+                wcrop = inv[:, max(0, wx0 - 2) : min(new_w, wx1 + 2)]
+                tok = self._classify_gray_ocr(wcrop, pad=8)
+                if tok:
+                    all_tokens.append(tok)
+
+        return re.sub(r"\s+", " ", " ".join(all_tokens)).strip()
+
     def detect_and_read_augment_cards(
         self,
         win_bgr: np.ndarray,
         win_left: int,
         win_top: int,
         augment_cards: List[Dict],
+        hud_scale: float = 1.0,
     ) -> List[str]:
         """Detect if the 3-Augment selection modal is currently open and read all 3 Vietnamese/English titles."""
         if self._ocr_inst is None or win_bgr is None or win_bgr.size == 0 or len(augment_cards) != 3:
             return []
+        from .scanners import AugmentModalScanner
+
         ih, iw = win_bgr.shape[:2]
-
-        # Guard against combat floating damage numbers: verify >= 2 of 3 card bodies are dark modal backdrops
-        dark_cards = 0
-        for card in augment_cards:
-            crect = card.get("card_rect")
-            if not crect or len(crect) < 4:
-                continue
-            cx0 = max(0, int(crect[0]) - win_left)
-            cy0 = max(0, int(crect[1]) - win_top)
-            cx1 = min(iw, int(crect[0]) - win_left + int(crect[2]))
-            cy1 = min(ih, int(crect[1]) - win_top + int(crect[3]))
-            cw, ch = cx1 - cx0, cy1 - cy0
-            if cw < 20 or ch < 40:
-                continue
-            body = win_bgr[cy0:cy1, cx0:cx1]
-            v_chan = cv2.cvtColor(body, cv2.COLOR_BGR2HSV)[:, :, 2]
-            x_a, x_b = int(cw * 0.10), max(int(cw * 0.10) + 1, int(cw * 0.90))
-            upper = v_chan[int(ch * 0.06) : max(int(ch * 0.06) + 1, int(ch * 0.20)), x_a:x_b]
-            lower = v_chan[int(ch * 0.74) : max(int(ch * 0.74) + 1, int(ch * 0.92)), x_a:x_b]
-            samples = np.concatenate([upper.ravel(), lower.ravel()])
-            if samples.size > 0 and float(np.median(samples)) < 105.0:
-                dark_cards += 1
-        if dark_cards < 2:
+        eff_scale = (
+            float(hud_scale)
+            if (hud_scale and abs(float(hud_scale) - 1.0) > 1e-3)
+            else min(ih / 1080.0, iw / 1480.0)
+        )
+        win_stub = {
+            "left": int(win_left),
+            "top": int(win_top),
+            "width": int(iw),
+            "height": int(ih),
+            "hud_scale": eff_scale,
+            "augment_cards": augment_cards,
+        }
+        res = AugmentModalScanner().scan_augment_modal(
+            win_bgr, win_stub, self, log_modal_open=False
+        )
+        if not res or len(res.get("cards") or []) != 3:
             return []
-
-        crops: List[np.ndarray] = []
-        for card in augment_cards:
-            rx, ry, rw, rh = card["title_rect"]
-            x0, y0 = rx - win_left, ry - win_top
-            if x0 < 0 or y0 < 0 or x0 + rw > iw or y0 + rh > ih:
-                return []
-            crop = win_bgr[y0 : y0 + rh, x0 : x0 + rw]
-            # Every open augment title bar has bright white text over dark backdrop
-            wmask = self.filter_white_hud_text(crop, val_min=175, sat_max=70)
-            white_ratio = float((wmask > 0).mean())
-            if not (0.015 <= white_ratio <= 0.35):
-                return []
-            crops.append(crop)
-
-        titles = [self.read_text_line_word_split(c) for c in crops]
-        if sum(1 for t in titles if len(t.strip()) >= 3) < 2:
+        titles = [str(c.get("raw_title") or "").strip() for c in res["cards"]]
+        if sum(1 for t in titles if len(t) >= 3) < 2:
             return []
         return titles

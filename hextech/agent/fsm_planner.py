@@ -20,7 +20,9 @@ from ..data.metatft_sync import MetaComp, MetaTFTDatabase
 from ..engine.game_state import TFTGameStateTracker
 from ..engine.planners import (
     AugmentAdvisor,
+    AugmentContext,
     AugmentDirectives,
+    DynamicCompSelector,
     ItemCraftPlanner,
     LevelingPlanner,
     RollPlanner,
@@ -43,11 +45,13 @@ class TacticalFSMPlanner:
         item_planner: ItemCraftPlanner,
         augment_advisor: AugmentAdvisor,
         grounder: Optional[SetOfMarksGrounder] = None,
+        comp_selector: Optional[DynamicCompSelector] = None,
     ) -> None:
         self.db = db
         self.item_planner = item_planner
         self.augment_advisor = augment_advisor
         self.grounder = grounder or SetOfMarksGrounder()
+        self.comp_selector = comp_selector
 
     def _champ_name(self, ck: str) -> str:
         ch = self.db.champions.get(ck)
@@ -235,6 +239,10 @@ class TacticalFSMPlanner:
         overall_win_chance: float = 50.0,
         remover_cooldown_locs: Optional[Set[Tuple[str, Any]]] = None,
         round_timer_s: Optional[int] = None,
+        live_players: Optional[List[Any]] = None,
+        aug_reroll_available: Optional[List[bool]] = None,
+        aug_tiers: Optional[List[str]] = None,
+        aug_card_geoms: Optional[List[Dict[str, Any]]] = None,
     ) -> List[AgentAction]:
         state_dict = state.to_dict()
         stage = str(state_dict.get("stage") or "2-1")
@@ -255,7 +263,11 @@ class TacticalFSMPlanner:
             else set()
         )
 
-        directives = AugmentDirectives.from_augments(augs_picked, equipped_items=state.equipped_counts)
+        directives = AugmentDirectives.from_augments(
+            augs_picked,
+            equipped_items=state.equipped_counts,
+            db=self.db,
+        )
         max_board = max_board_override if max_board_override is not None else max(1, level + directives.bonus_team_size)
         active_phase = phase or ("combat" if state_dict.get("in_combat") else "planning")
 
@@ -285,6 +297,10 @@ class TacticalFSMPlanner:
         else:
             target_list = list((target_comp.champs if target_comp else []) or state_dict.get("target_champs") or [])
         target_set: Set[str] = {normalize_champ_key(c) for c in target_list if c}
+        if directives.hero_augment_champ:
+            hero_ck_dir = normalize_champ_key(directives.hero_augment_champ)
+            if hero_ck_dir:
+                target_set.add(hero_ck_dir)
 
         # H1: Merge MetaTFT early_options[str(level)] (Lv <= 7) into buy_interest_set
         early_interest_set: Set[str] = set()
@@ -339,35 +355,112 @@ class TacticalFSMPlanner:
         # B) MODAL OVERLAYS: AUGMENT PICK / REROLL & ARMORY PICK (Exclusive Modal Guard)
         # ===================================================================
         if augment_choices:
-            scored = self.augment_advisor.score_choices(augment_choices, target_comp, stage=stage)
+            contested_cnt = 0
+            if self.comp_selector is not None and target_comp is not None and live_players:
+                try:
+                    contested_cnt = self.comp_selector._count_live_contesters(target_comp, live_players)
+                except Exception:
+                    contested_cnt = 0
+            aug_ctx = AugmentContext.from_state_dict(
+                state_dict,
+                live_players=live_players,
+                overall_win_chance=overall_win_chance,
+                contested_count=contested_cnt,
+                round_timer_s=round_timer_s,
+                equipped_counts=dict(state.equipped_counts),
+            )
+            rerolled = {int(x) for x in (rerolled_aug_slots or set())}
+            scored = self.augment_advisor.score_choices(
+                augment_choices,
+                target_comp,
+                stage=stage,
+                ctx=aug_ctx,
+                rerolled_slots=rerolled,
+                comp_selector=self.comp_selector,
+                card_tiers=aug_tiers,
+                reroll_available=aug_reroll_available,
+            )
             choices = scored.get("choices") or []
             matched = [c for c in choices if float(c.get("confidence") or 0.0) >= 0.55]
             # C6: Require >=1 confident OCR match and guard combat false triggers
             if choices and matched and (active_phase != "combat" or len(matched) >= 2):
-                rerolled = rerolled_aug_slots or set()
-                best = max(choices, key=lambda c: c["score"])
-                reroll_cands = [c for c in choices if int(c["index"]) not in rerolled]
-                if reroll_cands:
-                    worst = min(reroll_cands, key=lambda c: c["score"])
-                    if worst["score"] < 62.0 and best["score"] < 88.0:
+                win_cards = win.get("augment_cards") or []
+                scan_cards = aug_card_geoms or []
+
+                def _card_geom(idx_c: int) -> Dict[str, Any]:
+                    g_base = dict(win_cards[idx_c]) if 0 <= idx_c < len(win_cards) else {}
+                    if 0 <= idx_c < len(scan_cards) and isinstance(scan_cards[idx_c], dict):
+                        for gk in ("card_rect", "title_rect", "reroll_rect", "click_pt", "reroll_pt"):
+                            if scan_cards[idx_c].get(gk):
+                                g_base[gk] = scan_cards[idx_c][gk]
+                    return g_base
+
+                def _build_aug_params(ch_d: Dict[str, Any], is_reroll: bool) -> Dict[str, Any]:
+                    idx_c = int(ch_d["index"])
+                    geom = _card_geom(idx_c)
+                    ap: Dict[str, Any] = {
+                        "index": idx_c,
+                        "name": str(ch_d.get("name") or ""),
+                        "api_name": str(ch_d.get("api_name") or ""),
+                        "tier": str(ch_d.get("tier") or ""),
+                        "score": float(ch_d.get("score") or 0.0),
+                        "confidence": float(ch_d.get("confidence") or 0.0),
+                        "pivot_comp_title": str(ch_d.get("pivot_comp_title") or ""),
+                    }
+                    if is_reroll:
+                        ap["rerolled_slots"] = sorted(rerolled)
+                        ap["reroll_available"] = bool(ch_d.get("reroll_available", True))
+                        if geom.get("reroll_pt"):
+                            ap["xy"] = (int(geom["reroll_pt"][0]), int(geom["reroll_pt"][1]))
+                    else:
+                        if geom.get("click_pt"):
+                            ap["xy"] = (int(geom["click_pt"][0]), int(geom["click_pt"][1]))
+                    if geom.get("card_rect"):
+                        ap["card_rect"] = [int(v) for v in geom["card_rect"]]
+                    if geom.get("title_rect"):
+                        ap["title_rect"] = [int(v) for v in geom["title_rect"]]
+                    if geom.get("reroll_rect"):
+                        ap["reroll_rect"] = [int(v) for v in geom["reroll_rect"]]
+                    return ap
+
+                best_idx = int(scored.get("best_idx", 0))
+                best = next((c for c in choices if int(c["index"]) == best_idx), max(choices, key=lambda c: float(c["score"])))
+                rec_action = str(scored.get("recommended_action") or "pick")
+                reroll_plan = scored.get("reroll_plan") or {}
+                reroll_indices = list(scored.get("reroll_indices") or [])
+
+                if rec_action == "reroll" and reroll_indices:
+                    r_idx = int(reroll_plan.get("target_idx", reroll_indices[0]))
+                    r_ch = next((c for c in choices if int(c["index"]) == r_idx), None)
+                    if r_ch is not None:
                         raw_actions.append(
                             AgentAction(
                                 action_type=ActionType.REROLL_AUGMENT,
-                                params={"index": int(worst["index"]), "name": worst["name"]},
-                                priority=98,
-                                label=f"Đổi Lõi #{int(worst['index']) + 1} ({worst['name'][:18]})",
-                                reason=f"Điểm thấp ({worst['score']:.0f}) và chưa có Lõi S-tier",
+                                params=_build_aug_params(r_ch, is_reroll=True),
+                                priority=99,
+                                label=f"Đổi Lõi #{r_idx + 1} ({str(r_ch['name'])[:18]})",
+                                reason=str(reroll_plan.get("reason") or f"Điểm thấp ({r_ch['score']:.0f}đ) — tối ưu EV đổi miễn phí"),
                             )
                         )
-                raw_actions.append(
-                    AgentAction(
-                        action_type=ActionType.PICK_AUGMENT,
-                        params={"index": int(best["index"]), "name": best["name"]},
-                        priority=96,
-                        label=f"Chọn Lõi [{best['tier']}]: {best['name'][:22]}",
-                        reason=best["reason"],
+                    raw_actions.append(
+                        AgentAction(
+                            action_type=ActionType.PICK_AUGMENT,
+                            params=_build_aug_params(best, is_reroll=False),
+                            priority=96,
+                            label=f"Chọn Lõi [{best['tier']}]: {str(best['name'])[:22]}",
+                            reason=str(best.get("reason") or "Lõi dự phòng cao điểm nhất"),
+                        )
                     )
-                )
+                else:
+                    raw_actions.append(
+                        AgentAction(
+                            action_type=ActionType.PICK_AUGMENT,
+                            params=_build_aug_params(best, is_reroll=False),
+                            priority=98,
+                            label=f"Chọn Lõi [{best['tier']}]: {str(best['name'])[:22]}",
+                            reason=str(best.get("reason") or "Lõi tối ưu đội hình"),
+                        )
+                    )
 
         if armory_items:
             bench_comps = [
@@ -402,6 +495,10 @@ class TacticalFSMPlanner:
         elif anvil_opening_wait and not raw_actions:
             return []
 
+        # Augment Modal Exclusivity Guard: ZERO shop/board/orb actions leak behind an open Augment modal!
+        if any(a.action_type in (ActionType.PICK_AUGMENT, ActionType.REROLL_AUGMENT) for a in raw_actions):
+            return self._finalize(raw_actions, active_phase, state_dict, max_board, win)
+
         # ===================================================================
         # C) SHOP BUY & SHOP LOCK (Core, Early Pairs/2★, Trait Synergy & Interest Protection)
         # ===================================================================
@@ -418,6 +515,10 @@ class TacticalFSMPlanner:
             else []
         )
         star_targets = {normalize_champ_key(c) for c in raw_stars if c}
+        if directives.hero_augment_champ:
+            hero_ck_st = normalize_champ_key(directives.hero_augment_champ)
+            if hero_ck_st:
+                star_targets.add(hero_ck_st)
 
         for slot_idx, raw_ck in enumerate(shop[:5]):
             ck = normalize_champ_key(raw_ck or "")
@@ -429,9 +530,10 @@ class TacticalFSMPlanner:
             is_core = ck in (target_set | llm_buy_set)
             is_star_carry = ck in star_targets
 
-            # Fast 8/9 4th+ copy guard: avoid clogging bench buying extra copies of already-2★ units
+            # Fast 8/9 4th+ copy guard: avoid clogging bench buying extra copies of already-2★ units (unless Double Trouble!)
             if (
                 not is_slow_roll
+                and not (directives.double_trouble and is_core and c2 < 2)
                 and len(board) >= max_board
                 and c2 >= 1
                 and not is_star_carry
@@ -648,13 +750,15 @@ class TacticalFSMPlanner:
                 (int(k.split(",")[0]), int(k.split(",")[1])) for k in board.keys()
             }
 
-            # D3) Deploy Bench -> Board (Unified Combat Power Board Optimizer [Track 3C])
+            # D3) Deploy Bench -> Board (Unified Combat Power Board Optimizer + Double Trouble + No Scout No Pivot)
             if bench:
                 board_max_star_by_key: Dict[str, int] = {}
+                board_copy_counts: Counter[str] = Counter()
                 for bu in board.values():
                     bk = normalize_champ_key(bu.get("key", ""))
                     if bk and bk != "unknown":
                         board_max_star_by_key[bk] = max(board_max_star_by_key.get(bk, 0), int(bu.get("star", 1)))
+                        board_copy_counts[bk] += 1
                 board_keys: Set[str] = set(board_max_star_by_key.keys())
 
                 bench_candidates: List[Tuple[Tuple[int, int, float], int, Dict[str, Any]]] = []
@@ -662,9 +766,19 @@ class TacticalFSMPlanner:
                     uk = normalize_champ_key(u.get("key", ""))
                     if uk in llm_sell_set:
                         continue
-                    already_on_board = 0 if (uk and uk != "unknown" and uk in board_keys) else 1
+                    # Double Trouble: actively allow deploying a 2nd copy of a target/star carry on board!
+                    allow_dt_dup = bool(
+                        directives.double_trouble
+                        and uk
+                        and uk != "unknown"
+                        and uk in (target_set | star_targets)
+                        and board_copy_counts[uk] == 1
+                    )
+                    already_on_board = 1 if (allow_dt_dup or not (uk and uk != "unknown" and uk in board_keys)) else 0
                     is_known = 1 if (uk and uk != "unknown") else 0
                     c_score = self._unit_combat_score(u, board, target_set, llm_in_set, comp_traits)
+                    if allow_dt_dup:
+                        c_score += 18.0
                     bench_candidates.append(((already_on_board, is_known, c_score), int(b_str), u))
                 bench_candidates.sort(key=lambda x: x[0], reverse=True)
 
@@ -692,8 +806,8 @@ class TacticalFSMPlanner:
                             reason=f"Đang thiếu tướng trên sân ({len(board)}/{max_board})",
                         )
                     )
-                elif bench_candidates and board:
-                    # Unified Combat Power Swap: protect 3★, unknown & itemized units; block duplicate swap-ins unless bench_star > board_copy_star; require +6.0 margin
+                elif bench_candidates and board and not directives.lock_board_units:
+                    # Unified Combat Power Swap: protect 3★, unknown & itemized units; block duplicate swap-ins unless bench_star > board_copy_star or Double Trouble; require +6.0 margin
                     best_swap: Optional[Tuple[float, int, Dict[str, Any], str, Dict[str, Any]]] = None
                     for _, b_idx, bench_u in bench_candidates:
                         bk = normalize_champ_key(bench_u.get("key", ""))
@@ -701,8 +815,13 @@ class TacticalFSMPlanner:
                             continue
                         b_star = max(1, int(bench_u.get("star", 1)))
                         is_dup_on_board = bk in board_max_star_by_key
-                        if is_dup_on_board and b_star <= board_max_star_by_key[bk]:
-                            continue  # Never swap in duplicate unless strictly higher star!
+                        dt_second_copy = bool(
+                            directives.double_trouble
+                            and bk in (target_set | star_targets)
+                            and board_copy_counts[bk] == 1
+                        )
+                        if is_dup_on_board and b_star <= board_max_star_by_key[bk] and not dt_second_copy:
+                            continue  # Never swap in duplicate unless strictly higher star (or Double Trouble 2nd copy)!
 
                         for rc_str, board_u in board.items():
                             uk = normalize_champ_key(board_u.get("key", ""))
@@ -713,12 +832,16 @@ class TacticalFSMPlanner:
                             # Protect itemized units: NEVER bench itemized unit for a 1★ unit (or itemized target unit)
                             if u_items and (b_star <= 1 or uk in target_set):
                                 continue
-                            # If bench unit is a higher-star duplicate of a board copy, only replace that lower-star copy!
-                            if is_dup_on_board and (uk != bk or u_star >= b_star):
+                            # If bench unit is a higher-star duplicate of a board copy (not Double Trouble 2nd copy), only replace that lower-star copy!
+                            if is_dup_on_board and not dt_second_copy and (uk != bk or u_star >= b_star):
+                                continue
+                            if dt_second_copy and uk == bk:
                                 continue
                             board_without = {k: v for k, v in board.items() if k != rc_str}
                             cur_sc = self._unit_combat_score(board_u, board_without, target_set, llm_in_set, comp_traits)
                             new_sc = self._unit_combat_score(bench_u, board_without, target_set, llm_in_set, comp_traits)
+                            if dt_second_copy:
+                                new_sc += 18.0
                             gain = new_sc - cur_sc
                             if gain >= 6.0 and (best_swap is None or gain > best_swap[0]):
                                 best_swap = (gain, b_idx, bench_u, rc_str, board_u)
@@ -738,8 +861,8 @@ class TacticalFSMPlanner:
                             )
                         )
 
-            # D4) Bench from Board (if LLM specifically requests `out` and bench has empty slot)
-            if llm_out_set and free_bench_slots:
+            # D4) Bench from Board (if LLM specifically requests `out`, bench has empty slot, and NOT locked by No Scout No Pivot)
+            if llm_out_set and free_bench_slots and not directives.lock_board_units:
                 for rc_str, u in board.items():
                     if u.get("key", "") in llm_out_set:
                         r0, c0 = map(int, rc_str.split(","))
@@ -917,7 +1040,7 @@ class TacticalFSMPlanner:
                         target_set,
                         allowed_loose={c1, c2},
                         forbid_unrelated_loose=True,
-                        allow_fallback=(adv.get("tag") in ("GIỮ ĐỒ", "TẠM GIỮ", "LẮP ĐỒ") or stage_num >= 4),
+                        allow_fallback=(adv.get("tag") in ("GIỮ ĐỒ", "TẠM GIỮ", "LẮP ĐỒ") or stage_num >= 4 or directives.slam_all_items),
                         item_key=adv.get("item_key", ""),
                     )
                     if target_rc is None:
@@ -990,7 +1113,7 @@ class TacticalFSMPlanner:
                         board,
                         adv.get("champ_key", ""),
                         target_set,
-                        allow_fallback=(adv.get("tag") in ("GIỮ ĐỒ", "TẠM GIỮ", "LẮP ĐỒ") or stage_num >= 4),
+                        allow_fallback=(adv.get("tag") in ("GIỮ ĐỒ", "TẠM GIỮ", "LẮP ĐỒ") or stage_num >= 4 or directives.slam_all_items),
                         item_key=adv.get("item_key", ""),
                     )
                     if target_rc is None:
@@ -1127,7 +1250,12 @@ class TacticalFSMPlanner:
                     emitted_sell_bench = True
                     break
 
-        # Slow-Roll 3★ protection: only trigger bench overflow at 9/9 (not 8/9), NEVER sell unknown/target/star_targets!
+        # Slow-Roll 3★ & Pandora's Bench protection: protect rightmost slots >= 9 - protect_right_bench_slots from junk-sell!
+        protected_bench_min = (
+            9 - int(directives.protect_right_bench_slots)
+            if int(directives.protect_right_bench_slots or 0) > 0
+            else 9
+        )
         bench_overflow_limit = 9 if is_slow_roll else 8
         need_sell_bench = (
             directives.bench_mode == "clear"
@@ -1143,10 +1271,14 @@ class TacticalFSMPlanner:
         if not emitted_sell_bench and need_sell_bench and allow_sell_phase and bench:
             sell_cands: List[Tuple[Tuple[int, int, int, int], int, Dict[str, Any]]] = []
             for b_str, u in bench.items():
+                b_idx_int = int(b_str)
                 uk = normalize_champ_key(u.get("key", ""))
                 star = int(u.get("star", 1))
                 # Hard law: NEVER sell unidentified ('unknown'), 3★, or itemized bench units!
                 if not uk or uk == "unknown" or star >= 3 or (u.get("items") or []):
+                    continue
+                # Pandora's Bench: protect rightmost bench slots from junk-sell unless Clear Mind demands empty bench
+                if directives.bench_mode != "clear" and b_idx_int >= protected_bench_min:
                     continue
                 is_star_carry = uk in star_targets
                 is_target = 1 if (uk in target_set or is_star_carry) else 0
@@ -1157,7 +1289,7 @@ class TacticalFSMPlanner:
                 if directives.bench_mode != "clear" and is_target and is_llm_sell == 1 and not can_override_target_protection:
                     continue
                 c1_u, _ = self._copy_count(state_dict, uk)
-                sell_cands.append(((is_llm_sell, is_target, 1 if c1_u >= 2 else 0, star), int(b_str), u))
+                sell_cands.append(((is_llm_sell, is_target, 1 if c1_u >= 2 else 0, star), b_idx_int, u))
             if sell_cands:
                 sell_cands.sort(key=lambda x: x[0])
                 _, b_idx, su = sell_cands[0]
@@ -1198,6 +1330,9 @@ class TacticalFSMPlanner:
         ):
             disposable: List[Tuple[int, int, str]] = []
             for b_str, u in bench.items():
+                b_idx_int = int(b_str)
+                if b_idx_int >= protected_bench_min:
+                    continue
                 uk = normalize_champ_key(u.get("key", ""))
                 star = int(u.get("star", 1))
                 if (
@@ -1215,7 +1350,7 @@ class TacticalFSMPlanner:
                 c1, c2 = self._copy_count(state_dict, uk)
                 if c1 > 1 or c2 > 0:
                     continue  # Protect pairs / copies of 2★ units
-                disposable.append((self._champ_cost(uk), int(b_str), uk))
+                disposable.append((self._champ_cost(uk), b_idx_int, uk))
             if disposable and sum(c for c, _, _ in disposable) >= interest_gap:
                 # Prefer exact-gap unit or cheapest disposable unit to cross the 10g bracket cleanly
                 disposable.sort(key=lambda item: (0 if item[0] == interest_gap else 1, item[0]))
@@ -1251,13 +1386,13 @@ class TacticalFSMPlanner:
                     board_stabilized=board_stabilized,
                     streak=int(state_dict.get("streak") or 0),
                 )
-                if not do_xp and (llm_action == "level" or llm_economy == "buy_xp") and gold >= 4 and level < 10:
+                if not do_xp and (llm_action == "level" or llm_economy == "buy_xp") and gold >= directives.xp_cost and level < 10:
                     do_xp, xp_reason = True, "AI đề xuất lên cấp"
                 if do_xp:
                     raw_actions.append(
                         AgentAction(
                             action_type=ActionType.BUY_XP,
-                            params={"level": level, "gold": gold},
+                            params={"level": level, "gold": gold, "xp_cost": directives.xp_cost, "xp_bonus": directives.xp_bonus_per_buy},
                             priority=54,
                             label=f"Mua XP [F] → Lv{level + 1}",
                             reason=xp_reason,
@@ -1336,6 +1471,8 @@ class TacticalFSMPlanner:
             if not ok:
                 continue
             self.grounder.attach_coordinates(win, act)
+            if act.action_type in (ActionType.PICK_AUGMENT, ActionType.REROLL_AUGMENT) and act.params.get("xy"):
+                act.dst_xy = (int(act.params["xy"][0]), int(act.params["xy"][1]))
             seen_sigs.add(act.signature)
             valid.append(act)
             if len(valid) >= 8:

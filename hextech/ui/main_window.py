@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set
 
 from PySide6.QtCore import QEasingCurve, QEvent, QPropertyAnimation, Property, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QFont, QGuiApplication, QPainter, QPainterPath, QPen, QPixmap
@@ -38,6 +38,7 @@ from ..theme import COST_COLORS, LIQUID_GLASS_QSS, make_svg_icon
 from .board_panel import TacticalBoardDialog
 from .dialogs import (
     ArtifactAdvisorDialog,
+    AugmentAdvisorDialog,
     GuideDialog,
     MetaCompPickerDialog,
     QuickSettingsDialog,
@@ -333,6 +334,8 @@ class HextechMainWindow(QMainWindow):
         self._last_is_tft_fg: bool = False
         self._last_is_app_fg: bool = True
         self._board_dialog_dnd_hidden: bool = False
+        self._augment_dialog_dnd_hidden: bool = False
+        self._latest_aug_payload: Any = None
         self._closing: bool = False
         self.sound = SoundManager(
             enabled=cfg.sound_enabled,
@@ -347,6 +350,7 @@ class HextechMainWindow(QMainWindow):
         self._cards: Dict[str, ChampionCard] = {}
         self._roi_overlay: Optional[ROISelectorOverlay] = None
         self.board_dialog: Optional[TacticalBoardDialog] = None
+        self.augment_dialog: Optional[AugmentAdvisorDialog] = None
         self.floating_overlay = None
         self.hud_manager = None
         self.tray_icon: Optional[QSystemTrayIcon] = None
@@ -374,6 +378,11 @@ class HextechMainWindow(QMainWindow):
                 self.floating_overlay.set_dnd_visual(self.cfg.dnd_mode)
             if hasattr(self.floating_overlay, "dnd_toggled_signal"):
                 self.floating_overlay.dnd_toggled_signal.connect(self._apply_dnd_state)
+            if (
+                getattr(self.floating_overlay, "on_open_augments", None) is None
+                and hasattr(self.floating_overlay, "open_augments_signal")
+            ):
+                self.floating_overlay.open_augments_signal.connect(self.open_augment_advisor)
         if self.hud_manager and hasattr(self.hud_manager, "set_dnd_mode"):
             self.hud_manager.set_dnd_mode(self.cfg.dnd_mode)
 
@@ -715,15 +724,25 @@ class HextechMainWindow(QMainWindow):
         hdr_row.addStretch()
 
         # Quick tools pills tucked cleanly on top-right
-        for txt, cb in [
-            ("⬡ Sa bàn", self.open_board_panel),
-            ("👑 Cổ vật", self.open_artifact_advisor),
-            (f"🔭 Scout", self.runner.trigger_scout_7),
-            ("📋 Copy mã", self._copy_team_code),
+        self.btn_aug_advisor: Optional[QPushButton] = None
+        for key, txt, cb in [
+            ("board", "⬡ Sa bàn", self.open_board_panel),
+            ("aug", "⚡ Lõi", self.open_augment_advisor),
+            ("art", "👑 Cổ vật", self.open_artifact_advisor),
+            ("scout", "🔭 Scout", self.runner.trigger_scout_7),
+            ("copy", "📋 Copy mã", self._copy_team_code),
         ]:
             b = QPushButton(txt)
             b.setFixedHeight(27)
-            b.setStyleSheet("padding: 2px 10px; font-size: 11px; border-radius: 9px;")
+            if key == "aug":
+                b.setToolTip("Mở Cố Vấn Lõi Nâng Cấp (So sánh 3 Lõi & Bảng Xếp Hạng Mùa 19)")
+                b.setStyleSheet(
+                    "QPushButton { padding: 2px 10px; font-size: 11px; border-radius: 9px; color: #FBBF24; }"
+                    "QPushButton:hover { background: rgba(245,158,11,0.24); border-color: rgba(251,191,36,0.72); color: #FFFFFF; }"
+                )
+                self.btn_aug_advisor = b
+            else:
+                b.setStyleSheet("padding: 2px 10px; font-size: 11px; border-radius: 9px;")
             b.clicked.connect(cb)
             hdr_row.addWidget(b)
         lay.addLayout(hdr_row)
@@ -877,6 +896,7 @@ class HextechMainWindow(QMainWindow):
         self.runner.status_signal.connect(self._on_status_update)
         self.runner.riot_status_signal.connect(self._on_riot_status)
         self.runner.pool_hud_signal.connect(self._on_pool_hud_update)
+        self.runner.augment_hud_signal.connect(self._on_augment_hud_update)
         self.runner.board_scan_signal.connect(self._on_board_scanned)
         self.runner.ghost_board_signal.connect(self._on_ghost_board_update)
         self.runner.teamplanner_changed_signal.connect(self._on_teamplanner_saved)
@@ -942,6 +962,8 @@ class HextechMainWindow(QMainWindow):
 
         if self.floating_overlay:
             self.floating_overlay.set_teams_list(self.all_teams)
+        if self.augment_dialog is not None:
+            self.augment_dialog.refresh_augment_index()
 
     def _on_icons_downloaded(self, count: int) -> None:
         if count > 0:
@@ -1075,6 +1097,8 @@ class HextechMainWindow(QMainWindow):
         self.comp_cb.setCurrentIndex(0)
         self.comp_cb.blockSignals(False)
         self._sync_selection_to_runner()
+        if self.augment_dialog is not None:
+            self.augment_dialog.set_active_comp(None)
 
     def apply_comp(self, comp: MetaComp) -> None:
         self.active_comp = comp
@@ -1091,6 +1115,8 @@ class HextechMainWindow(QMainWindow):
                 break
 
         self._sync_selection_to_runner()
+        if self.augment_dialog is not None:
+            self.augment_dialog.set_active_comp(comp)
         self.append_log(f"🎯 Đã chọn đội hình: {comp.title} ({len(self.selected_champs)} tướng • {comp.play_style} • {comp.avg_place})")
 
         def _fetch_det() -> None:
@@ -1104,6 +1130,8 @@ class HextechMainWindow(QMainWindow):
             self.runner.refresh_ghost_board()
             if self.floating_overlay:
                 self.floating_overlay.update_active_comp(comp)
+            if self.augment_dialog is not None:
+                self.augment_dialog.set_active_comp(comp)
 
     def _sync_selection_to_runner(self) -> None:
         sorted_targets = sorted(
@@ -1212,19 +1240,30 @@ class HextechMainWindow(QMainWindow):
         self._apply_dnd_state(enabled)
 
     def _sync_board_dialog_dnd(self) -> None:
-        if self.board_dialog is None:
-            return
         suppress = bool(self.cfg.dnd_mode and not (self._last_is_tft_fg or self._last_is_app_fg))
-        if suppress:
-            if self.board_dialog.isVisible():
-                self._board_dialog_dnd_hidden = True
-                self.board_dialog.hide()
-        elif self._board_dialog_dnd_hidden:
-            self._board_dialog_dnd_hidden = False
-            prev_no_act = self.board_dialog.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
-            self.board_dialog.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-            self.board_dialog.show()
-            self.board_dialog.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, prev_no_act)
+        if self.board_dialog is not None:
+            if suppress:
+                if self.board_dialog.isVisible():
+                    self._board_dialog_dnd_hidden = True
+                    self.board_dialog.hide()
+            elif self._board_dialog_dnd_hidden:
+                self._board_dialog_dnd_hidden = False
+                prev_no_act = self.board_dialog.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+                self.board_dialog.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+                self.board_dialog.show()
+                self.board_dialog.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, prev_no_act)
+
+        if self.augment_dialog is not None:
+            if suppress:
+                if self.augment_dialog.isVisible():
+                    self._augment_dialog_dnd_hidden = True
+                    self.augment_dialog.hide()
+            elif self._augment_dialog_dnd_hidden:
+                self._augment_dialog_dnd_hidden = False
+                prev_no_act = self.augment_dialog.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+                self.augment_dialog.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+                self.augment_dialog.show()
+                self.augment_dialog.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, prev_no_act)
 
     def _apply_dnd_state(self, enabled: bool) -> None:
         enabled = bool(enabled)
@@ -1399,6 +1438,78 @@ class HextechMainWindow(QMainWindow):
         title = self.active_comp.title if self.active_comp else "Đội hình đang chọn"
         recs = self.runner.artifact_advisor.recommend(list(self.selected_champs))
         ArtifactAdvisorDialog(title, recs, parent=self).exec()
+
+    def open_augment_advisor(self) -> None:
+        if self.augment_dialog is None:
+            self.augment_dialog = AugmentAdvisorDialog(
+                db=self.db,
+                advisor=self.runner.augment_advisor,
+                runner=self.runner,
+                active_comp=self.active_comp,
+                season=self.cfg.season,
+                stay_on_top=not self.cfg.dnd_mode,
+                parent=None,
+            )
+            self.augment_dialog.augment_marked_picked.connect(self._on_augment_marked_picked)
+        self._augment_dialog_dnd_hidden = False
+        self.augment_dialog.set_active_comp(self.active_comp)
+        self.augment_dialog.sync_from_runner()
+        if self._latest_aug_payload:
+            self.augment_dialog.update_live_payload(self._latest_aug_payload)
+        self.augment_dialog.show()
+        self.augment_dialog.raise_()
+        self.augment_dialog.activateWindow()
+
+    def _on_augment_marked_picked(self, name: str) -> None:
+        clean = str(name or "").strip()
+        if not clean:
+            return
+        aug_obj = self.db.resolve_augment(clean) if hasattr(self.db, "resolve_augment") else None
+        disp_name = aug_obj.name if aug_obj else clean
+        api_key = aug_obj.api_name if aug_obj else ""
+        self.runner.state.add_augment(disp_name, canonical_key=api_key)
+        self.append_log(f"⚡ Đã đánh dấu lõi đã chọn: {disp_name}")
+
+    def _on_augment_hud_update(self, payload: Any) -> None:
+        is_active = False
+        best_tier = ""
+        if isinstance(payload, dict) and payload.get("choices"):
+            choices = [c for c in payload.get("choices", []) if isinstance(c, dict)]
+            if choices:
+                is_active = True
+                best_idx = payload.get("best_idx")
+                best_ch = None
+                if best_idx is not None:
+                    best_ch = next((c for c in choices if c.get("index") == best_idx), None)
+                if best_ch is None:
+                    best_ch = max(choices, key=lambda c: float(c.get("score") or 0.0))
+                best_tier = str(best_ch.get("tier") or "").strip().upper()
+        elif isinstance(payload, (list, tuple)) and len(payload) > 0:
+            is_active = True
+
+        self._latest_aug_payload = payload if is_active else None
+
+        if self.btn_aug_advisor is not None:
+            if is_active:
+                self.btn_aug_advisor.setText(f"⚡ Lõi ({best_tier})" if best_tier else "⚡ Lõi • LIVE")
+                self.btn_aug_advisor.setStyleSheet(
+                    "QPushButton { background: rgba(245,158,11,0.34); color: #FEF08A;"
+                    " border: 1.4px solid #FDE047; border-radius: 9px; padding: 2px 10px;"
+                    " font-size: 11px; font-weight: 900; }"
+                    "QPushButton:hover { background: rgba(245,158,11,0.52); color: #FFFFFF; }"
+                )
+            else:
+                self.btn_aug_advisor.setText("⚡ Lõi")
+                self.btn_aug_advisor.setStyleSheet(
+                    "QPushButton { padding: 2px 10px; font-size: 11px; border-radius: 9px; color: #FBBF24; }"
+                    "QPushButton:hover { background: rgba(245,158,11,0.24); border-color: rgba(251,191,36,0.72); color: #FFFFFF; }"
+                )
+
+        if self.floating_overlay and hasattr(self.floating_overlay, "set_augment_live_indicator"):
+            self.floating_overlay.set_augment_live_indicator(is_active, best_tier)
+
+        if self.augment_dialog is not None:
+            self.augment_dialog.update_live_payload(payload)
 
     def open_board_panel(self) -> None:
         if self.board_dialog is None:
@@ -1604,6 +1715,8 @@ class HextechMainWindow(QMainWindow):
             self.tray_icon.hide()
         if self.board_dialog:
             self.board_dialog.close()
+        if self.augment_dialog:
+            self.augment_dialog.close()
         if self.floating_overlay:
             self.floating_overlay.close()
         if self.hud_manager:
