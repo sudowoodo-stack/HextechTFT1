@@ -136,6 +136,8 @@ class PoolWinOverlay(_ClickThroughLayer):
         win_pct = float(self._data.get("overall_win_chance", 50.0))
         coach_txt = str(self._data.get("coach_action") or "")
         strength = str(self._data.get("strength_label") or "Sân ổn")
+        streak_val = int(self._data.get("streak") or 0)
+        sub_label = f"{strength} • {'🔥+' if streak_val > 0 else '❄️'}{streak_val}" if streak_val != 0 else strength
 
         card_w = min(430 * sc, self.width() * 0.28)
         card_h = 46 * sc
@@ -156,8 +158,8 @@ class PoolWinOverlay(_ClickThroughLayer):
             p.drawText(QRectF(card_x + 10, card_y + 4, 125 * sc, 18 * sc), Qt.AlignmentFlag.AlignVCenter, f"TỈ LỆ THẮNG {win_pct:.0f}%")
 
             p.setFont(QFont("Segoe UI", max(7, int(8 * sc)), QFont.Weight.Bold))
-            p.setPen(QColor("#94A3B8"))
-            p.drawText(QRectF(card_x + 10, card_y + 22 * sc, 125 * sc, 18 * sc), Qt.AlignmentFlag.AlignVCenter, strength)
+            p.setPen(QColor("#FBBF24") if streak_val >= 3 else (QColor("#38BDF8") if streak_val <= -3 else QColor("#94A3B8")))
+            p.drawText(QRectF(card_x + 10, card_y + 22 * sc, 125 * sc, 18 * sc), Qt.AlignmentFlag.AlignVCenter, sub_label)
 
             p.setPen(QColor("#E0F2FE"))
             p.setFont(QFont("Segoe UI", max(8, int(8.5 * sc)), QFont.Weight.DemiBold))

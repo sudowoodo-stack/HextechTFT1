@@ -5,11 +5,13 @@
 ## Tính năng chính
 
 - **Giao diện Apple Liquid Glass tối giản (`Hextech TFT - MÙA 19`)**:
-  - Công tắc gạt On/Off mượt, thanh `VÀNG • ECO`, chọn Mùa (`19`/`18`), Độ phân giải, Ngưỡng ECO, Nhịp Roll (`0.12s – 0.80s`).
+  - Công tắc gạt On/Off mượt, thanh `VÀNG • ECO`, chọn Mùa (`19`/`18`), Độ phân giải, Ngưỡng ECO, Nhịp Roll (`0.30s – 2.00s`).
   - Lưới tướng 6 cột theo từng bậc giá (`1, 2, 3, 4, 5, 7`), lọc theo Tộc/Hệ Tiếng Việt, `+ Chọn hệ`, tìm kiếm nhanh, nhập & copy mã **Team Planner**.
 - **Đồng bộ dữ liệu trực tiếp (MetaTFT & Riot Client)**:
   - Tải trực tiếp danh sách tướng, 50 Tộc/Hệ Tiếng Việt, 159 trang bị, 373 Lõi công nghệ, 68+ đội hình MetaTFT Mùa 19, sơ đồ xếp bài (`positioning`) & line giữ máu Lv 4–7 (`early_options`).
   - Tự động đọc đội hình soạn trong game (`TFTU.TeamPlannerPreferences` / `TFTTeamPlansPreferences.yaml`) và tự chấp nhận trận (LCU + TFT Standalone).
+- **📡 Luồng sự kiện UE 5.7 thời gian thực (`hextech/data/event_stream.py` — 100% chỉ đọc `TFT.log`, <0.2ms/lần)**:
+  - Bắt chính xác 10 loại sự kiện từ client UE 5.7: **Vào/Kết thúc trận & Chiến thắng Top 1 (`WB_Victory_C`)**, **Đi Chợ bắt đầu/kết thúc (`MS_Music_Set19_Carousel`)**, **Chuyển pha Planning ⇄ Combat**, **Mua tướng thủ công (`Audio.Event.VO.Unit.Purchase`)** đồng bộ hàng chờ tức thì (loại bỏ tướng `unknown`), **Lên 2★/3★ (`StarUp.2Star`/`.3Star`)** tự động nâng sao & bỏ chọn mục tiêu 3★, **Chuỗi thắng/thua (`UnitCombatVictory`)** tối ưu nhịp lên cấp (đẩy Cấp 6 vòng 3-1 khi chuỗi thắng `≥3`, giữ chuỗi thua `≤-3` bỏ qua pre-level 2-3), **Trạng thái kéo chuột (`ETFTCursorStyle::Drag`)** nhường tay 100% khi người chơi tự kéo, **Sự kiện Khởi đầu Encounter Mùa 19**, **Mở khóa tướng đặc biệt (`AC_VO_Unlock19`)**, và **Trạng thái AFK 8 nhà**.
 - **Bảng Overlay trượt mép trên (`F9`)**:
   - Tự trượt mượt 60fps khi rê chuột lên mép trên màn hình, nút Ghim (`📌`), kéo ngang, chuyển bài nhanh (`F12`/`PgDn`), tỉ lệ Roll 5 ô, line giữ máu Lv 4–7, gợi ý 1-click S-Tier.
 - **7 lớp phủ HUD xuyên chuột (`WS_EX_TRANSPARENT | WDA_EXCLUDEFROMCAPTURE`)**:

@@ -193,6 +193,7 @@ class TFTActionController:
         self._init_input_tick: int = init_tick
         self._last_seen_input_tick: int = init_tick
         self._last_bot_input_tick: int = 0
+        self.is_bot_dragging: bool = False
         self.last_craft_consumed_slots: List[int] = []
 
     def _mark_bot_input(self) -> None:
@@ -391,6 +392,7 @@ class TFTActionController:
                 return False
 
             mouse_down = False
+            self.is_bot_dragging = True
             try:
                 _send_mouse_flag(MOUSEEVENTF_LEFTDOWN)
                 self._mark_bot_input()
@@ -421,6 +423,7 @@ class TFTActionController:
                 mouse_down = False
                 return True
             finally:
+                self.is_bot_dragging = False
                 if mouse_down:
                     try:
                         _send_mouse_flag(MOUSEEVENTF_LEFTUP)

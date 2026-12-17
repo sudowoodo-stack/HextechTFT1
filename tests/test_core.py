@@ -875,7 +875,102 @@ def test_round1_round2_regressions(db: MetaTFTDatabase) -> None:
     assert res_eq.status == "failed_verify", f"Expected failed_verify when item didn't leave slot, got {res_eq}"
     assert len(st_eq.item_bench) == 1 and st_eq.board[(0, 3)].items == []
 
-    print("[PASS] Round 1, Round 2, Live-Match Round 3 & Slow-Roll/Item-Verify Suite (all assertions passed)")
+    # 11) Real-Time UE 5.7 TFT.log Event Stream + BotRunner / State / Streak Economy Integration
+    import tempfile
+    import time
+    from hextech.data.event_stream import TFTLogEventStream
+
+    es = TFTLogEventStream(start_at_end=False)
+    sample_log = [
+        "[2026.12.17-10.00.00:100][  1]LogTFT: Entering LobbyState[ETFTLobbyState::InGame]",
+        "[2026.12.17-10.00.05:200][  2]LogTFT: TFTAudioEventSubsystem: Event[MS_VO_Kobuko19_Encounter]",
+        "[2026.12.17-10.00.10:300][  3]LogTFT: UTFMusicPlayerSubsystem::SwitchToMusic - Switched to music [MS_Music_Set19_Carousel]",
+        "[2026.12.17-10.00.28:400][  4]LogTFT: UTFMusicPlayerSubsystem::Stop music [MS_Music_Set19_Carousel]",
+        # 3 initial PvE rounds (do not count toward PvP streak)
+        "[2026.12.17-10.01.00:000][  5]LogTFT: ETFTPhaseType::PlanningDeparture",
+        "[2026.12.17-10.01.20:000][  6]LogTFT: Audio.Event.VO.Army.Round.UnitCombatVictory Actor[TFTCharacter_1 {DA_Nasus19}]",
+        "[2026.12.17-10.01.25:000][  7]LogTFT: ETFTPhaseType::CombatDeparture",
+        "[2026.12.17-10.02.00:000][  8]LogTFT: ETFTPhaseType::PlanningDeparture",
+        "[2026.12.17-10.02.25:000][  9]LogTFT: ETFTPhaseType::CombatDeparture",
+        "[2026.12.17-10.03.00:000][ 10]LogTFT: ETFTPhaseType::PlanningDeparture",
+        "[2026.12.17-10.03.25:000][ 11]LogTFT: ETFTPhaseType::CombatDeparture",
+        # Round 4 (2-1 PvP) -> Loss! (streak = -1)
+        "[2026.12.17-10.04.00:000][ 12]LogTFT: ETFTPhaseType::PlanningDeparture",
+        "[2026.12.17-10.04.25:000][ 13]LogTFT: ETFTPhaseType::CombatDeparture",
+        # Round 5 (2-2 PvP) -> Win! (streak = +1)
+        "[2026.12.17-10.05.00:000][ 14]LogTFT: ETFTPhaseType::PlanningDeparture",
+        "[2026.12.17-10.05.20:000][ 15]LogTFT: Audio.Event.VO.Army.Round.UnitCombatVictory Actor[TFTCharacter_2 {DA_Nasus19}]",
+        "[2026.12.17-10.05.25:000][ 16]LogTFT: ETFTPhaseType::CombatDeparture",
+        # Local purchase (normal + InterruptChannel-blocked), 2★ & 3★ star-up, cursor drag, unlock, AFK
+        "[2026.12.17-10.05.30:000][ 17]LogTFT: Audio.Event.VO.Unit.Purchase Actor[TFTCharacter_10 {DA_Jax19}]",
+        "[2026.12.17-10.05.31:000][ 18]LogTFT: InterruptChannel[AC_VO_Action_Shop] Audio.Event.VO.Unit.Purchase Actor[TFTCharacter_11 {DA_Nasus19}]",
+        "[2026.12.17-10.05.32:000][ 19]LogTFT: Audio.Event.VO.Unit.StarUp.2Star Actor[TFTCharacter_11 {DA_Nasus19}]",
+        "[2026.12.17-10.05.33:000][ 20]LogTFT: Audio.Event.VO.Unit.StarUp.3Star Actor[TFTCharacter_11 {DA_Nasus19}]",
+        "[2026.12.17-10.05.34:000][ 21]LogTFT: TFTCursorSubsystem: Cursor style changed Style[ETFTCursorStyle::Drag]",
+        "[2026.12.17-10.05.35:000][ 22]LogTFT: TFTCursorSubsystem: Cursor style changed Style[ETFTCursorStyle::Default]",
+        "[2026.12.17-10.05.36:000][ 23]LogTFT: AC_VO_Unlock19 Event[A_VO_Ashe19_Unlock_Cue]",
+        "[2026.12.17-10.05.37:000][ 24]LogTFT: TFTPlayerAFKSubsystem: Updated player AFK - PlayerState[P1] PlayerName[EnemyBot] bNewIsAFK[1]",
+    ]
+    evs = es.feed_lines(sample_log)
+    kinds = [e.kind for e in evs]
+    assert "match_start" in kinds and "encounter" in kinds
+    assert es.opening_encounter == "kobuko"
+    assert es.win_streak == 1
+    assert es.purchased_counts.get("jax") == 1 and es.purchased_counts.get("nasus") == 1
+    assert "nasus" in es.starred_3_champs
+    assert "ashe" in es.unlocked_champs
+    assert "EnemyBot" in es.afk_players
+    assert es.cursor_dragging is False
+
+    # Incremental file-tailing + mid-match bootstrap + log truncation recovery + BotRunner._process_log_events()
+    with tempfile.TemporaryDirectory() as tmpd:
+        tmp_log = Path(tmpd) / "TFT.log"
+        tmp_log.write_text("\n".join(sample_log[:4]) + "\n", encoding="utf-8")
+        # Mid-match bootstrap attaches at end & seeds opening_encounter without replaying old events
+        es_boot = TFTLogEventStream(log_path=tmp_log, start_at_end=True)
+        assert es_boot.poll() == []
+        assert es_boot.opening_encounter == "kobuko" and es_boot.phase == "planning"
+
+        # Wire live runner to temp log and append manual buy, deduplicated bot buy, and 3★ star-up
+        runner.event_stream = es_boot
+        runner._event_stream_bootstrapped = False
+        runner.set_targets(["nasus", "jax"], sample_comp)
+        runner.state.reset()
+        runner.state.set_board_unit(0, 3, "nasus", star=2)
+        runner._recent_bot_buys["jax"] = time.time()  # bot just bought jax -> must deduplicate!
+
+        with tmp_log.open("a", encoding="utf-8") as f:
+            f.write("[2026.12.17-10.06.00:000][ 30]LogTFT: Audio.Event.VO.Unit.Purchase Actor[TFTCharacter_20 {DA_Jax19}]\n")
+            f.write("[2026.12.17-10.06.01:000][ 31]LogTFT: Audio.Event.VO.Unit.Purchase Actor[TFTCharacter_21 {DA_Varus19}]\n")
+            f.write("[2026.12.17-10.06.02:000][ 32]LogTFT: Audio.Event.VO.Unit.StarUp.3Star Actor[TFTCharacter_11 {DA_Nasus19}]\n")
+            f.write("[2026.12.17-10.06.03:000][ 33]LogTFT: UTFMusicPlayerSubsystem::SwitchToMusic - Switched to music [MS_Music_Set19_Carousel]\n")
+        runner._process_log_events()
+        assert runner.state.opening_encounter == "kobuko", "Bootstrap must copy opening_encounter to GameState!"
+        assert any(u.key == "varus" for u in runner.state.bench.values()), "Human manual buy must sync to bench!"
+        assert not any(u.key == "jax" for u in runner.state.bench.values()), "Recent bot buy must be deduplicated!"
+        assert runner.state.board[(0, 3)].star == 3, "StarUp.3Star must upgrade board unit to 3★!"
+        assert "nasus" not in runner.target_champs, "StarUp.3Star must auto-remove champion from target_champs!"
+        assert runner._compute_active_phase() == "carousel", "Carousel music event must immediately activate carousel phase!"
+
+        # Match end must emit strictly ONCE even when WB_Victory_C + Exiting InGame + EOG Summary all fire
+        with tmp_log.open("a", encoding="utf-8") as f:
+            f.write("[2026.12.17-10.35.30:000][ 40]LogUIActionRouter: Applying input config for leaf-most node [WB_Victory_C_1]\n")
+            f.write("[2026.12.17-10.35.43:000][ 41]TFT: Exiting LobbyState[ETFTLobbyState::InGame]\n")
+            f.write("[2026.12.17-10.35.43:001][ 42]TFT: Entering LobbyState[ETFTLobbyState::EndOfGameSummary]\n")
+        end_evs = es_boot.poll()
+        assert len(end_evs) == 1 and end_evs[0].kind == "match_end" and end_evs[0].data.get("victory") is True
+
+        # Truncation / client restart recovery
+        tmp_log.write_text("[2026.12.17-11.00.00:000][  1]LogTFT: Entering LobbyState[ETFTLobbyState::InGame]\n", encoding="utf-8")
+        rot_evs = es_boot.poll()
+        assert len(rot_evs) == 1 and rot_evs[0].kind == "match_start" and es_boot.opening_encounter == ""
+
+    # Streak-aware LevelingPlanner (Win-Streak >= 3 tempo push on 3-1 vs Loss-Streak <= -3 skip 2-3 pre-level)
+    assert LevelingPlanner.should_buy_xp("3-1", level=5, gold=24, hp=88, play_style="Fast 8", streak=3)[0] is True
+    assert LevelingPlanner.should_buy_xp("2-3", level=4, gold=14, hp=82, play_style="Fast 8", cur_xp=6, max_xp=10, streak=0)[0] is True
+    assert LevelingPlanner.should_buy_xp("2-3", level=4, gold=14, hp=82, play_style="Fast 8", cur_xp=6, max_xp=10, streak=-3)[0] is False
+
+    print("[PASS] Round 1, Round 2, Live-Match Round 3, Slow-Roll/Item-Verify & UE5 Event Stream Suite (all assertions passed)")
 
 
 def render_ui_snapshots(db: MetaTFTDatabase) -> None:

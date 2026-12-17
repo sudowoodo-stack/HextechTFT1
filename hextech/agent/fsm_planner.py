@@ -1249,6 +1249,7 @@ class TacticalFSMPlanner:
                     cur_xp=cur_xp,
                     max_xp=max_xp,
                     board_stabilized=board_stabilized,
+                    streak=int(state_dict.get("streak") or 0),
                 )
                 if not do_xp and (llm_action == "level" or llm_economy == "buy_xp") and gold >= 4 and level < 10:
                     do_xp, xp_reason = True, "AI đề xuất lên cấp"

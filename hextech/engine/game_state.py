@@ -56,6 +56,8 @@ class TFTGameStateTracker:
         self.board: Dict[Tuple[int, int], TrackedUnit] = {}  # (0..3, 0..6)
         self.item_bench: List[Dict[str, Any]] = []  # up to 10 slots
         self.augments_picked: List[str] = []
+        self.opening_encounter: str = ""
+        self.unlocked_champs: List[str] = []
         self.equipped_counts: Dict[str, int] = {}
         # Per-domain mutation timestamps so stale passive vision frames never clobber fresher executor state
         self._domain_ts: Dict[str, float] = {
@@ -103,6 +105,8 @@ class TFTGameStateTracker:
             self.board.clear()
             self.item_bench.clear()
             self.augments_picked.clear()
+            self.opening_encounter = ""
+            self.unlocked_champs.clear()
             self.equipped_counts.clear()
             for k in self._domain_ts:
                 self._domain_ts[k] = 0.0
@@ -220,6 +224,57 @@ class TFTGameStateTracker:
         with self._lock:
             if clean not in self.augments_picked:
                 self.augments_picked.append(clean)
+
+    def confirm_star_up(self, champ_key: str, star: int) -> None:
+        """Reconcile an exact UE 5.7 TFT.log StarUp.2Star / StarUp.3Star event directly into board/bench."""
+        ck = normalize_champ_key(champ_key)
+        st_val = max(2, min(3, int(star)))
+        if not ck:
+            return
+        with self._lock:
+            # Prefer upgrading highest-star copy already on board, else bench
+            board_locs = sorted(
+                (rc for rc, u in self.board.items() if u.key == ck),
+                key=lambda rc: (self.board[rc].star, len(self.board[rc].items)),
+                reverse=True,
+            )
+            bench_locs = sorted(
+                (idx for idx, u in self.bench.items() if u.key == ck),
+                key=lambda idx: (self.bench[idx].star, len(self.bench[idx].items)),
+                reverse=True,
+            )
+            if board_locs:
+                keeper = self.board[board_locs[0]]
+                if keeper.star < st_val:
+                    keeper.star = st_val
+                # Collapse lower-star duplicates that merged into this star-up
+                merged_items: List[str] = list(keeper.items)
+                for bi in [i for i in bench_locs if self.bench[i].star < st_val][:2]:
+                    merged_items.extend(self.bench[bi].items)
+                    del self.bench[bi]
+                keeper.items = merged_items[:3]
+                self._recount_equipped()
+                self._touch_domain("board", "bench")
+            elif bench_locs:
+                keeper = self.bench[bench_locs[0]]
+                if keeper.star < st_val:
+                    keeper.star = st_val
+                merged_items = list(keeper.items)
+                for bi in [i for i in bench_locs[1:] if self.bench[i].star < st_val][:2]:
+                    merged_items.extend(self.bench[bi].items)
+                    del self.bench[bi]
+                keeper.items = merged_items[:3]
+                self._recount_equipped()
+                self._touch_domain("bench")
+            else:
+                # Unit wasn't tracked yet -> record upgraded copy on first free bench slot (or replace an 'unknown')
+                dst_b = next(
+                    (i for i in range(9) if i not in self.bench),
+                    next((i for i, u in self.bench.items() if u.key == "unknown"), None),
+                )
+                if dst_b is not None:
+                    self.bench[dst_b] = TrackedUnit(key=ck, star=st_val, items=[])
+                    self._touch_domain("bench")
 
     def remove_bench_unit(self, slot: int) -> Optional[TrackedUnit]:
         """Thread-safely remove a sold/displaced bench unit and recount equipped items."""
@@ -657,6 +712,8 @@ class TFTGameStateTracker:
                 "bench": {str(i): asdict(u) for i, u in self.bench.items()},
                 "item_bench": list(self.item_bench),
                 "augments": list(self.augments_picked),
+                "opening_encounter": self.opening_encounter,
+                "unlocked_champs": list(self.unlocked_champs),
             }
 
     def build_vietnamese_round_prompt(self) -> str:
@@ -675,9 +732,10 @@ class TFTGameStateTracker:
                 for it in self.item_bench
             ) or "trống"
             augs_str = ", ".join(self.augments_picked) or "chưa có"
+            enc_part = f" | Sự kiện: {self.opening_encounter}" if self.opening_encounter else ""
             return (
                 f"Vòng {self.stage} | HP {self.hp} | Vàng {self.gold} | Cấp {self.level} "
-                f"(XP {self.cur_xp}/{self.max_xp}, ra sân tối đa {self.level}) | Chuỗi {self.streak}\n"
+                f"(XP {self.cur_xp}/{self.max_xp}, ra sân tối đa {self.level}) | Chuỗi {self.streak}{enc_part}\n"
                 f"Đội meta: {self.target_comp_title or 'chưa rõ'} ({', '.join(self.target_champs)})\n"
                 f"Shop: [{shop_str}]\n"
                 f"Trên sàn: {board_str}\n"

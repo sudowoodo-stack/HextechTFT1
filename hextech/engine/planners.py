@@ -353,6 +353,7 @@ class LevelingPlanner:
         cur_xp: int = 0,
         max_xp: int = 0,
         board_stabilized: bool = False,
+        streak: int = 0,
     ) -> Tuple[bool, str]:
         d = directives or AugmentDirectives()
         if (max_xp == 0 and cur_xp == 0 and level >= 10) or level >= 10 or gold < 4:
@@ -376,15 +377,23 @@ class LevelingPlanner:
                     return True, f"Cuối trận (Vòng {s_num}+) dư lãi ({gold}g) -> đẩy XP lên Lv{level + 1}"
                 return False, ""
 
-        # Pre-level 2-3 (4 XP away from Lv5, preserving interest)
+        # Pre-level 2-3 (4 XP away from Lv5, preserving interest; skip on >=3 loss streak to maximize 50g eco!)
         if (
             (s_num, r_num) == (2, 3)
             and level == 4
             and 0 < (max_xp - cur_xp) <= 4
             and gold >= 14
+            and streak > -3
             and not breaks_interest(gold, 4, cap)
         ):
             return True, "Pre-level 2-3 đón shop Lv5"
+
+        # Win-Streak Tempo Push (streak >= 3): aggressively push Lv5 at 2-5 or Lv6 at 3-1 to protect win streak gold!
+        if streak >= 3 and hp >= 75:
+            if (s_num, r_num) == (2, 5) and level < 5 and gold >= 12:
+                return True, f"Chuỗi thắng +{streak} -> đẩy Cấp 5 giữ chuỗi!"
+            if (s_num, r_num) == (3, 1) and level < 6 and gold >= 24:
+                return True, f"Chuỗi thắng +{streak} -> đẩy sớm Cấp 6 (3-1) bảo vệ chuỗi!"
 
         # Zero-waste partial-XP guard: never break interest on partial XP that cannot reach the next level (unless low HP)
         if max_xp > 0 and (max_xp - cur_xp) > 4:

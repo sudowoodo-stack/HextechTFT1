@@ -12,6 +12,7 @@ from PySide6.QtCore import QObject, Signal
 
 from ..agent import PLANNING_ONLY_ACTIONS, ActionType, AgentAction, ClosedLoopExecutor, SetOfMarksGrounder, TacticalFSMPlanner
 from ..config import BotConfig
+from ..data.event_stream import TFTLogEventStream
 from ..data.game_constants import BASE_COMPONENTS_VI, normalize_champ_key, normalize_item_key
 from ..data.metatft_sync import MetaComp, MetaTFTDatabase
 from ..data.riot_client import RiotClientBridge, check_uipi_elevation_mismatch, is_tft_standalone_running
@@ -66,6 +67,10 @@ class BotRunner(QObject):
         self.shop_scanner = ShopTemplateScanner(ocr=self.ocr)
         self.item_scanner = ItemBenchScanner()
         self.riot = RiotClientBridge()
+        self.event_stream = TFTLogEventStream(start_at_end=True)
+        self._event_lock = threading.Lock()
+        self._event_stream_bootstrapped: bool = False
+        self._recent_bot_buys: Dict[str, float] = {}
         self.live_pool = TFTLivePoolTracker(db)
         self.state = TFTGameStateTracker()
         self.dnd_mode = bool(getattr(cfg, "dnd_mode", True))
@@ -154,6 +159,10 @@ class BotRunner(QObject):
         self.live_pool.reset_match()
         self.state.reset()
         self.agent_executor.reset()
+        with self._event_lock:
+            self.event_stream.reset_match_telemetry()
+            self._recent_bot_buys.clear()
+            self._event_stream_bootstrapped = False
         self._latest_agent_plan = []
         self._latest_aug_titles = []
         self._latest_armory_items = []
@@ -605,13 +614,115 @@ class BotRunner(QObject):
         eff["board_hexes"] = self._get_active_board_hexes(win)
         return eff
 
+    def _process_log_events(self) -> None:
+        """Consume real-time incremental UE 5.7 TFT.log events (<0.2ms) for exact Carousel/Buy/3*/Streak/Drag sync."""
+        with self._event_lock:
+            events = self.event_stream.poll()
+            need_bootstrap = (not self._event_stream_bootstrapped) and self.event_stream._initialized
+            if need_bootstrap:
+                self._event_stream_bootstrapped = True
+                boot_enc = self.event_stream.opening_encounter
+                boot_unlocks = list(self.event_stream.unlocked_champs)
+                boot_streak = self.event_stream.win_streak
+                boot_phase = self.event_stream.phase
+                boot_afks = list(self.event_stream.afk_players)
+        if need_bootstrap:
+            if boot_phase in ("planning", "combat", "carousel"):
+                self.live_pool.apply_log_phase(boot_phase)
+                self.state.update_hud(in_combat=(boot_phase == "combat"))
+            if boot_streak != 0:
+                self.state.update_hud(streak=boot_streak)
+            if boot_enc or boot_unlocks:
+                with self.state._lock:
+                    if boot_enc:
+                        self.state.opening_encounter = boot_enc
+                    for ck_u in boot_unlocks:
+                        if ck_u not in self.state.unlocked_champs:
+                            self.state.unlocked_champs.append(ck_u)
+            for pname in boot_afks:
+                self.live_pool.apply_afk_event(pname, True)
+        if not events:
+            return
+        now = time.time()
+        for ev in events:
+            k = ev.kind
+            d = ev.data
+            if k == "match_start":
+                with self.state._lock:
+                    self.state.opening_encounter = ""
+                    self.state.unlocked_champs.clear()
+                self._recent_bot_buys.clear()
+                self.state.update_hud(streak=0, in_combat=False)
+                self.live_pool.apply_log_phase("planning")
+                self.emit_log("🏁 [Sự kiện TFT.log] Đã vào trận đấu mới — bắt đầu theo dõi sự kiện thời gian thực!")
+            elif k == "match_end":
+                self.state.update_hud(in_combat=False)
+                self.live_pool.apply_log_phase("planning")
+                if d.get("victory"):
+                    self.emit_log("🏆 [Sự kiện TFT.log] Chiến thắng TOP 1 — kết thúc trận đấu!")
+                else:
+                    self.emit_log("🏁 [Sự kiện TFT.log] Kết thúc trận đấu.")
+            elif k == "phase_change":
+                ph = str(d.get("phase") or "")
+                self.live_pool.apply_log_phase(ph)
+                if ph == "combat":
+                    self._combat_zero_streak = 0
+                    self.state.update_hud(in_combat=True)
+                elif ph == "planning":
+                    st_val = d.get("streak")
+                    self.state.update_hud(in_combat=False, streak=st_val if st_val is not None else None)
+                elif ph == "carousel":
+                    self.state.update_hud(in_combat=False)
+                    self.emit_log("🎠 [Sự kiện TFT.log] Bắt đầu vòng Đi Chợ — khóa Shop & chuyển sang điều hướng vòng tròn!")
+            elif k == "unit_purchase":
+                ck = str(d.get("champ_key") or "")
+                if ck:
+                    # Deduplicate bot's own recent BUY_SHOP; sync human manual purchases immediately (0 'unknown' bench units!)
+                    if (now - self._recent_bot_buys.get(ck, 0.0)) > 2.5:
+                        self.state.record_buy(ck)
+                        self.live_pool.record_midround_buy(ck)
+            elif k == "unit_star_up":
+                ck = str(d.get("champ_key") or "")
+                star = int(d.get("star") or 2)
+                if ck:
+                    self.state.confirm_star_up(ck, star)
+                    disp = self.db.champions[ck].name if ck in self.db.champions else ck.title()
+                    if star >= 3:
+                        self._remove_target_champ(ck)
+                        self.emit_log(f"⭐⭐⭐ [TFT.log] {disp} ĐÃ LÊN 3★ — tự động bỏ chọn mục tiêu!")
+                    else:
+                        self.emit_log(f"⭐⭐ [TFT.log] {disp} lên 2★!")
+            elif k == "combat_victory":
+                streak = int(d.get("streak") or 0)
+                self.state.update_hud(streak=streak)
+                if streak >= 3:
+                    self.emit_log(f"🔥 [Sự kiện TFT.log] Thắng giao tranh — Chuỗi thắng +{streak}!")
+            elif k == "encounter":
+                enc = str(d.get("encounter") or "")
+                if enc:
+                    with self.state._lock:
+                        self.state.opening_encounter = enc
+                    disp = self.db.champions[enc].name if enc in self.db.champions else enc.title()
+                    self.emit_log(f"🎭 [Khởi đầu Mùa 19] Sự kiện Encounter: {disp}")
+            elif k == "champ_unlock":
+                ck = str(d.get("champ_key") or "")
+                if ck:
+                    with self.state._lock:
+                        if ck not in self.state.unlocked_champs:
+                            self.state.unlocked_champs.append(ck)
+                    disp = self.db.champions[ck].name if ck in self.db.champions else ck.title()
+                    self.emit_log(f"🔓 [Mở khóa Mùa 19] Đã mở khóa tướng đặc biệt: {disp}")
+            elif k == "player_afk":
+                self.live_pool.apply_afk_event(str(d.get("player") or ""), bool(d.get("is_afk")))
+
     def _compute_active_phase(self) -> str:
         lp_phase = self.live_pool.phase
+        es_phase = self.event_stream.phase
         st_pair = parse_stage(self.state.stage)
-        # UE 5.7 TFT.log logs DraftDeparture (carousel end) but not DraftArrival; Stage 1-1 & X-4 are Carousel rounds!
-        if lp_phase == "carousel" or (st_pair is not None and (st_pair == (1, 1) or (st_pair[0] >= 2 and st_pair[1] == 4))):
+        # UE 5.7 real-time Carousel music/widget event OR Stage 1-1 / X-4 fallback
+        if lp_phase == "carousel" or es_phase == "carousel" or (st_pair is not None and (st_pair == (1, 1) or (st_pair[0] >= 2 and st_pair[1] == 4))):
             return "carousel"
-        if self.state.in_combat or lp_phase == "combat":
+        if self.state.in_combat or lp_phase == "combat" or es_phase == "combat":
             return "combat"
         return "planning"
 
@@ -823,7 +934,7 @@ class BotRunner(QObject):
                 time.sleep(0.18 if self.dnd_mode else 0.12)
                 continue
 
-            if is_any_mouse_button_held():
+            if is_any_mouse_button_held() or (self.event_stream.cursor_dragging and not self.controller.is_bot_dragging):
                 self._emit_status()
                 time.sleep(0.08)
                 continue
@@ -880,6 +991,7 @@ class BotRunner(QObject):
                     if (now - last_agent_step_ts) >= max(0.65, self.cfg.roll_delay_ms / 1000.0):
                         # Advance tick timestamp immediately to prevent busy-spin when nothing to do!
                         last_agent_step_ts = now
+                        self._process_log_events()
                         phase = self._compute_active_phase()
                         _targets_s, comp_snap = self._get_targets_snapshot()
 
@@ -979,6 +1091,7 @@ class BotRunner(QObject):
                                 if at == ActionType.BUY_SHOP:
                                     ck = str(chosen.params.get("champ_key") or "")
                                     if ck:
+                                        self._recent_bot_buys[ck] = time.time()
                                         info = self.live_pool.record_midround_buy(ck)
                                         if info["reached_3star"]:
                                             self._remove_target_champ(ck)
@@ -1071,6 +1184,7 @@ class BotRunner(QObject):
                                         continue
                                     bought_any = True
                                     xa_fail_streak = 0
+                                    self._recent_bot_buys[ck] = time.time()
                                     info = self.live_pool.record_midround_buy(ck)
                                     self.state.record_buy(ck)
                                     self.emit_log(
@@ -1157,6 +1271,7 @@ class BotRunner(QObject):
         while not self._stop_event.is_set():
             try:
                 targets_snap, comp_snap = self._get_targets_snapshot()
+                self._process_log_events()
                 updated = self.live_pool.poll(targets_snap)
                 win = self.roi.find_tft_window()
                 eff_win = self._make_effective_window(win)
@@ -1473,6 +1588,9 @@ class BotRunner(QObject):
                     self.live_pool.get_pool_info(ck) if ck else None
                     for ck in self._last_shop_keys
                 ]
+                summary["opening_encounter"] = self.state.opening_encounter
+                summary["streak"] = self.state.streak
+                summary["unlocked_champs"] = list(self.state.unlocked_champs)
                 self.pool_hud_signal.emit(summary)
 
             except Exception as exc:

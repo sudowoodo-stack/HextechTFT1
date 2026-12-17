@@ -43,6 +43,7 @@ class LobbyPlayer:
     contested_units: List[str] = field(default_factory=list)
     next_opp_prob: int = 0  # 0, 33, 50, 100
     comp_label: str = ""
+    placement: int = 0  # 1..8 from TFTEoGStats.json ffaStanding
 
 
 class TFTLivePoolTracker:
@@ -167,9 +168,9 @@ class TFTLivePoolTracker:
                 for line in chunk.splitlines():
                     if "ETFTPhaseType::PlanningDeparture" in line:
                         self.phase = "combat"
-                    elif "ETFTPhaseType::CombatDeparture" in line or "ETFTPhaseType::DraftDeparture" in line:
+                    elif "ETFTPhaseType::CombatDeparture" in line or "ETFTPhaseType::DraftDeparture" in line or "Stop music [MS_Music_Set19_Carousel]" in line:
                         self.phase = "planning"
-                    elif "ETFTPhaseType::DraftArrival" in line:
+                    elif "ETFTPhaseType::DraftArrival" in line or "Switched to music [MS_Music_Set19_Carousel]" in line or "Play started Sound[MS_Music_Set19_Carousel]" in line or "leaf-most node [WB_Carousel_FG" in line:
                         self.phase = "carousel"
 
                     m_mid = re.search(r"MatchId\[([A-Za-z0-9_-]{8,})\]", line)
@@ -190,6 +191,21 @@ class TFTLivePoolTracker:
                                 self.afk_players.discard(pname)
             except Exception:
                 pass
+
+    def apply_log_phase(self, phase: str) -> None:
+        if phase in ("planning", "combat", "carousel"):
+            with self._lock:
+                self.phase = phase
+
+    def apply_afk_event(self, player_name: str, is_afk: bool) -> None:
+        pname = (player_name or "").strip()
+        if not pname:
+            return
+        with self._lock:
+            if is_afk:
+                self.afk_players.add(pname)
+            else:
+                self.afk_players.discard(pname)
 
     def poll(self, target_champs: Optional[List[str]] = None) -> bool:
         """Poll TFT.log + TFTEoGStats.json; returns True if lobby state updated."""
@@ -348,6 +364,7 @@ class TFTLivePoolTracker:
                         power=power,
                         contested_units=contested,
                         comp_label=comp_match.title if comp_match else "",
+                        placement=int(p.get("ffaStanding") or p.get("placement") or 0),
                     )
                 )
 
