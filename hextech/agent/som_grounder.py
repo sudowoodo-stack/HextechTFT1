@@ -36,6 +36,9 @@ _CATEGORY_COLORS_BGR: Dict[str, Tuple[int, int, int]] = {
     "arena": (190, 190, 190),   # silver
 }
 
+BOARD_ROW_TORSO_OFFSETS_REF: Tuple[float, float, float, float] = (18.0, 14.0, 10.0, 6.0)
+BENCH_TORSO_OFFSET_REF: float = 8.0
+
 
 class SetOfMarksGrounder:
     """Maps symbolic TFT targets (shop[0..4], board[r,c], bench[0..8], item[0..9], aug/armory) to exact screen coords."""
@@ -141,9 +144,14 @@ class SetOfMarksGrounder:
 
     def resolve_unit_point(self, win: Dict[str, Any], zone: str, loc: Any, torso: bool = False) -> Optional[Tuple[int, int]]:
         pt: Optional[Tuple[int, int]] = None
+        off_ref: float = 14.0
         if zone == "board" and isinstance(loc, (list, tuple)) and len(loc) == 2:
             try:
-                pt = (win.get("board_hexes") or {}).get((int(loc[0]), int(loc[1])))
+                r_idx = int(loc[0])
+                c_idx = int(loc[1])
+                pt = (win.get("board_hexes") or {}).get((r_idx, c_idx))
+                if 0 <= r_idx < len(BOARD_ROW_TORSO_OFFSETS_REF):
+                    off_ref = BOARD_ROW_TORSO_OFFSETS_REF[r_idx]
             except (TypeError, ValueError):
                 pt = None
         elif zone == "bench":
@@ -154,11 +162,12 @@ class SetOfMarksGrounder:
                 return None
             if 0 <= idx < len(slots):
                 pt = slots[idx]
+                off_ref = BENCH_TORSO_OFFSET_REF
         if pt is None:
             return None
         if torso:
             sc = float(win.get("scale") or 1.0)
-            return int(pt[0]), int(round(pt[1] - 24.0 * sc))
+            return int(pt[0]), int(round(pt[1] - off_ref * sc))
         return int(pt[0]), int(pt[1])
 
     def item_centers(self, win: Dict[str, Any]) -> List[Tuple[int, int]]:
@@ -258,7 +267,9 @@ class SetOfMarksGrounder:
         elif at == ActionType.PICKUP_ORB:
             if p.get("tactician_xy"):
                 action.src_xy = (int(p["tactician_xy"][0]), int(p["tactician_xy"][1]))
-            if p.get("xy"):
+            if p.get("click_xy"):
+                action.dst_xy = (int(p["click_xy"][0]), int(p["click_xy"][1]))
+            elif p.get("xy"):
                 action.dst_xy = (int(p["xy"][0]), int(p["xy"][1]))
         elif at in (ActionType.SCOUT_NEXT_BOARD, ActionType.RETURN_HOME_BOARD):
             action.dst_xy = pt("arena_center")

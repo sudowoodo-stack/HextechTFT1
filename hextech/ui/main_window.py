@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from PySide6.QtCore import QEasingCurve, QEvent, QPropertyAnimation, Property, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QFont, QGuiApplication, QPainter, QPainterPath, QPen, QPixmap
@@ -340,6 +340,9 @@ class HextechMainWindow(QMainWindow):
         self._closing: bool = False
         self._comp_picker_syncing: bool = False
         self._active_comp_picker: Optional[MetaCompPickerDialog] = None
+        self._last_auto_btn_visual: Optional[Tuple] = None
+        self._last_xa_btn_visual: Optional[Tuple] = None
+        self._last_status_badge: Optional[str] = None
         self.sound = SoundManager(
             enabled=cfg.sound_enabled,
             dnd_muted=bool(cfg.dnd_mode and not (self._last_is_tft_fg or self._last_is_app_fg)),
@@ -476,7 +479,10 @@ class HextechMainWindow(QMainWindow):
     def changeEvent(self, ev) -> None:
         super().changeEvent(ev)
         if ev.type() == QEvent.Type.WindowStateChange and self.isMinimized() and self.cfg.dnd_mode:
-            self._on_foreground_changed(self.runner.roi.is_tft_foreground(), False)
+            is_tft_fg = self.runner.roi.is_tft_foreground()
+            self._on_foreground_changed(is_tft_fg, False)
+            if not is_tft_fg and self.hud_manager and hasattr(self.hud_manager, "set_foreground"):
+                self.hud_manager.set_foreground(False, False, immediate=True)
             if (
                 self.cfg.dnd_minimize_to_tray
                 and self.tray_icon is not None
@@ -1383,7 +1389,7 @@ class HextechMainWindow(QMainWindow):
         self._last_is_app_fg = bool(is_app_fg)
         self.sound.dnd_muted = bool(self.cfg.dnd_mode and not (self._last_is_tft_fg or self._last_is_app_fg))
         if self.hud_manager and hasattr(self.hud_manager, "set_foreground"):
-            self.hud_manager.set_foreground(self._last_is_tft_fg)
+            self.hud_manager.set_foreground(self._last_is_tft_fg, self._last_is_app_fg)
         self._sync_board_dialog_dnd()
         if self.floating_overlay and hasattr(self.floating_overlay, "set_foreground_state"):
             self.floating_overlay.set_foreground_state(
@@ -1393,6 +1399,9 @@ class HextechMainWindow(QMainWindow):
             )
 
     def _apply_safe_mode_ui(self, safe: bool) -> None:
+        self._last_auto_btn_visual = None
+        self._last_xa_btn_visual = None
+        self._last_status_badge = None
         if safe:
             self.ed_tag.setText("🛡️ SAFE CO-PILOT  •  CHỈ ĐỌC (0 INPUT)")
             self.ed_tag.setStyleSheet("font-size: 10px; font-weight: 900; color: #34D399; letter-spacing: 0.6px;")
@@ -1787,43 +1796,57 @@ class HextechMainWindow(QMainWindow):
                 self.floating_overlay.set_play_style_visual(ps_mode)
         g_str = str(st["gold"]) if st["gold"] is not None else "--"
         if st.get("safe_mode"):
-            self.status_lbl.setText(f"🛡️ SAFE CO-PILOT  •  VÀNG {g_str}  •  ECO {st['eco']}")
+            badge_txt = f"🛡️ SAFE CO-PILOT  •  VÀNG {g_str}  •  ECO {st['eco']}"
+            if badge_txt != self._last_status_badge:
+                self._last_status_badge = badge_txt
+                self.status_lbl.setText(badge_txt)
             self.row_shadow_hud.switch.setChecked(bool(st.get("shadow_hud", True)))
             if self.floating_overlay:
                 self.floating_overlay.update_status(st)
             return
         if st.get("lmb_held"):
-            self.status_lbl.setText(f"✋ NHƯỜNG CHUỘT • VÀNG {g_str}")
+            badge_txt = f"✋ NHƯỜNG CHUỘT • VÀNG {g_str}"
         elif st.get("xa"):
-            self.status_lbl.setText(f"🔥 XẢ VÀNG  •  VÀNG {g_str}  •  LV {st['level']}")
+            badge_txt = f"🔥 XẢ VÀNG  •  VÀNG {g_str}  •  LV {st['level']}"
         elif st.get("auto"):
-            self.status_lbl.setText(f"🟢 AUTO BẬT  •  VÀNG {g_str}  •  ECO {st['eco']}")
+            badge_txt = f"🟢 AUTO BẬT  •  VÀNG {g_str}  •  ECO {st['eco']}"
         else:
-            self.status_lbl.setText(f"VÀNG {g_str}  •  ECO {st['eco']}")
+            badge_txt = f"VÀNG {g_str}  •  ECO {st['eco']}"
+        if badge_txt != self._last_status_badge:
+            self._last_status_badge = badge_txt
+            self.status_lbl.setText(badge_txt)
 
-        if st.get("auto"):
-            self.btn_auto.setObjectName("danger_btn")
-            self.btn_auto.setText(f"  DỪNG AUTO  [{self.cfg.hotkey_auto.upper()}]")
-            self.btn_auto.setIcon(make_svg_icon("stop", "#FFFFFF", 14))
-        else:
-            self.btn_auto.setObjectName("primary_btn")
-            self.btn_auto.setText(f"  BẮT ĐẦU AUTO  [{self.cfg.hotkey_auto.upper()}]")
-            self.btn_auto.setIcon(make_svg_icon("play", "#061222", 15))
-        self.btn_auto.style().unpolish(self.btn_auto)
-        self.btn_auto.style().polish(self.btn_auto)
+        auto_on = bool(st.get("auto"))
+        auto_vis = (auto_on, self.cfg.hotkey_auto.upper())
+        if auto_vis != self._last_auto_btn_visual:
+            self._last_auto_btn_visual = auto_vis
+            if auto_on:
+                self.btn_auto.setObjectName("danger_btn")
+                self.btn_auto.setText(f"  DỪNG AUTO  [{auto_vis[1]}]")
+                self.btn_auto.setIcon(make_svg_icon("stop", "#FFFFFF", 14))
+            else:
+                self.btn_auto.setObjectName("primary_btn")
+                self.btn_auto.setText(f"  BẮT ĐẦU AUTO  [{auto_vis[1]}]")
+                self.btn_auto.setIcon(make_svg_icon("play", "#061222", 15))
+            self.btn_auto.style().unpolish(self.btn_auto)
+            self.btn_auto.style().polish(self.btn_auto)
 
-        if st.get("xa"):
-            self.btn_xa.setObjectName("amber_btn")
-            self.btn_xa.setStyleSheet("")
-            self.btn_xa.setText(f"  DỪNG XẢ  [{self.cfg.hotkey_xa.upper()}]")
-        else:
-            self.btn_xa.setObjectName("")
-            self.btn_xa.setStyleSheet(
-                "QPushButton { background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.16);"
-                " border-top: 1px solid rgba(255,255,255,0.28); border-radius: 13px; color: #F8FAFC; font-weight: 800; font-size: 12px; }"
-                "QPushButton:hover { background: rgba(56,189,248,0.20); border-color: rgba(56,189,248,0.65); }"
-            )
-            self.btn_xa.setText(f"  XẢ VÀNG  [{self.cfg.hotkey_xa.upper()}]")
+        xa_on = bool(st.get("xa"))
+        xa_vis = (xa_on, self.cfg.hotkey_xa.upper())
+        if xa_vis != self._last_xa_btn_visual:
+            self._last_xa_btn_visual = xa_vis
+            if xa_on:
+                self.btn_xa.setObjectName("amber_btn")
+                self.btn_xa.setStyleSheet("")
+                self.btn_xa.setText(f"  DỪNG XẢ  [{xa_vis[1]}]")
+            else:
+                self.btn_xa.setObjectName("")
+                self.btn_xa.setStyleSheet(
+                    "QPushButton { background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.16);"
+                    " border-top: 1px solid rgba(255,255,255,0.28); border-radius: 13px; color: #F8FAFC; font-weight: 800; font-size: 12px; }"
+                    "QPushButton:hover { background: rgba(56,189,248,0.20); border-color: rgba(56,189,248,0.65); }"
+                )
+                self.btn_xa.setText(f"  XẢ VÀNG  [{xa_vis[1]}]")
 
         self.row_auto_roll.switch.setChecked(bool(st.get("roll", False)))
         self.row_shadow_hud.switch.setChecked(bool(st.get("shadow_hud", True)))

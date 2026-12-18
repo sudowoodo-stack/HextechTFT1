@@ -21,7 +21,7 @@ from ..vision.capture import grab_region_bgr
 from ..vision.ocr import TFTOcrEngine
 from ..vision.scanners import BoardVisionScanner, ShopTemplateScanner
 from .actions import PLANNING_ONLY_ACTIONS, ActionInvariantValidator, ActionResult, ActionType, AgentAction
-from .som_grounder import SetOfMarksGrounder
+from .som_grounder import BENCH_TORSO_OFFSET_REF, BOARD_ROW_TORSO_OFFSETS_REF, SetOfMarksGrounder
 
 _CAMERA_AWAY_ALLOWED_ACTIONS = (
     ActionType.RETURN_HOME_BOARD,
@@ -100,6 +100,9 @@ class ClosedLoopExecutor:
         self._swap_cooldowns: Dict[Tuple[Tuple[int, int], Tuple[int, int]], float] = {}
         self._swap_champ_cooldowns: Dict[str, float] = {}
         self._remover_cooldowns: Dict[Tuple[str, Any], float] = {}
+        self._item_loc_fails: Dict[Tuple[str, Any], int] = {}
+        self._item_loc_cooldowns: Dict[Tuple[str, Any], float] = {}
+        self._item_loc_stage_key: str = ""
         self.history: List[ActionResult] = []
         self._fail_counts: Dict[str, int] = {}
         self._cooldowns: Dict[str, float] = {}
@@ -197,6 +200,9 @@ class ClosedLoopExecutor:
         self._swap_cooldowns.clear()
         self._swap_champ_cooldowns.clear()
         self._remover_cooldowns.clear()
+        self._item_loc_fails.clear()
+        self._item_loc_cooldowns.clear()
+        self._item_loc_stage_key = ""
         self._fail_counts.clear()
         self._cooldowns.clear()
         self.history.clear()
@@ -245,6 +251,73 @@ class ClosedLoopExecutor:
         for k in expired:
             del self._remover_cooldowns[k]
         return set(self._remover_cooldowns.keys())
+
+    @staticmethod
+    def _normalize_item_loc_key(zone: Any, loc: Any) -> Optional[Tuple[str, Any]]:
+        z = str(zone or "board")
+        if z == "board" and isinstance(loc, (list, tuple)) and len(loc) == 2:
+            try:
+                return ("board", (int(loc[0]), int(loc[1])))
+            except (TypeError, ValueError):
+                return None
+        if z == "bench" and loc is not None:
+            try:
+                return ("bench", int(loc))
+            except (TypeError, ValueError):
+                return ("bench", loc)
+        if loc is not None:
+            return (z, loc)
+        return None
+
+    @staticmethod
+    def _base_torso_offset_ref(zone: Any, loc: Any) -> float:
+        z = str(zone or "board")
+        if z == "board" and isinstance(loc, (list, tuple)) and len(loc) == 2:
+            try:
+                r_idx = int(loc[0])
+                if 0 <= r_idx < len(BOARD_ROW_TORSO_OFFSETS_REF):
+                    return float(BOARD_ROW_TORSO_OFFSETS_REF[r_idx])
+            except (TypeError, ValueError):
+                pass
+        elif z == "bench":
+            return float(BENCH_TORSO_OFFSET_REF)
+        return 14.0
+
+    def _sync_item_cooldown_stage(self) -> None:
+        st_cur = str(getattr(self.state, "stage", "") or "").strip()
+        if st_cur and st_cur != self._item_loc_stage_key:
+            if self._item_loc_stage_key:
+                self._item_loc_fails.clear()
+                self._item_loc_cooldowns.clear()
+            self._item_loc_stage_key = st_cur
+
+    def get_item_cooldown_locs(self, now: Optional[float] = None) -> Set[Tuple[str, Any]]:
+        """Return active non-expired (zone, loc_norm) item-equip cooldown targets (clears on stage change)."""
+        self._sync_item_cooldown_stage()
+        t = time.time() if now is None else now
+        expired = [k for k, exp in self._item_loc_cooldowns.items() if t >= exp]
+        for k in expired:
+            del self._item_loc_cooldowns[k]
+        return set(self._item_loc_cooldowns.keys())
+
+    def _record_item_loc_failure(self, loc_key: Optional[Tuple[str, Any]], now: Optional[float] = None) -> bool:
+        if loc_key is None:
+            return False
+        self._sync_item_cooldown_stage()
+        t = time.time() if now is None else now
+        cnt = self._item_loc_fails.get(loc_key, 0) + 1
+        if cnt >= 2:
+            self._item_loc_cooldowns[loc_key] = t + 18.0
+            self._item_loc_fails[loc_key] = 0
+            return True
+        self._item_loc_fails[loc_key] = cnt
+        return False
+
+    def _record_item_loc_success(self, loc_key: Optional[Tuple[str, Any]]) -> None:
+        if loc_key is None:
+            return
+        self._item_loc_fails.pop(loc_key, None)
+        self._item_loc_cooldowns.pop(loc_key, None)
 
     def sync_augment_round(self, stage: str, picked_count: int, modal_open: bool = False) -> set[int]:
         """Reset per-round rerolled augment slots whenever stage bucket (2-1/3-2/4-2) or picked_count changes."""
@@ -366,7 +439,24 @@ class ClosedLoopExecutor:
             action.dst_xy = (int(action.params["xy"][0]), int(action.params["xy"][1]))
         sig = action.signature
 
-        # 1) Anti-Loop Watchdog gate
+        # 1) Anti-Loop Watchdog & Target-Scoped Item Cooldown gate
+        item_loc_key: Optional[Tuple[str, Any]] = None
+        if action.action_type in (ActionType.EQUIP_ITEM, ActionType.CRAFT_BIS_PAIR):
+            self._sync_item_cooldown_stage()
+            item_loc_key = self._normalize_item_loc_key(
+                action.params.get("zone", "board"),
+                action.params.get("loc"),
+            )
+            if item_loc_key is not None and item_loc_key in self.get_item_cooldown_locs():
+                return self._record_history(
+                    ActionResult(
+                        action=action,
+                        status="cooldown",
+                        verified=False,
+                        detail=f"Tạm khóa 18s lắp đồ lên mục tiêu {item_loc_key} (sau 2 lần kéo trượt)",
+                        latency_ms=int((time.perf_counter() - t0) * 1000),
+                    )
+                )
         if self.is_in_cooldown(sig):
             eff_cd = self._effective_cooldown_s(sig)
             cd_txt = f"{eff_cd:.2f}s" if eff_cd < 1.0 else f"{eff_cd:.0f}s"
@@ -784,18 +874,25 @@ class ClosedLoopExecutor:
                             pre_reroll_avail = None
         orb_verify_rect: Optional[List[int]] = None
         pre_orb_img: Optional[np.ndarray] = None
-        if action.action_type == ActionType.PICKUP_ORB and self._grab_fn is not None and action.dst_xy and win.get("found"):
-            sc_orb = max(0.35, float(win.get("scale") or 1.0))
-            rad_orb = max(44, int(round(62.0 * sc_orb)))
-            ox_c, oy_c = int(action.dst_xy[0]), int(action.dst_xy[1])
-            wl_o, wt_o = int(win.get("left", 0)), int(win.get("top", 0))
-            wr_o = wl_o + int(win.get("width", 1920))
-            wb_o = wt_o + int(win.get("height", 1080))
-            rx0, ry0 = max(wl_o, ox_c - rad_orb), max(wt_o, oy_c - rad_orb)
-            rx1, ry1 = min(wr_o, ox_c + rad_orb), min(wb_o, oy_c + rad_orb)
-            if (rx1 - rx0) >= 28 and (ry1 - ry0) >= 28:
-                orb_verify_rect = [rx0, ry0, rx1 - rx0, ry1 - ry0]
-                pre_orb_img = self._grab_rect(orb_verify_rect)
+        if action.action_type == ActionType.PICKUP_ORB and self._grab_fn is not None and win.get("found"):
+            orb_anchor = (
+                (int(action.params["xy"][0]), int(action.params["xy"][1]))
+                if action.params.get("xy")
+                else action.dst_xy
+            )
+            if orb_anchor is not None:
+                sc_orb = max(0.35, float(win.get("scale") or 1.0))
+                rad_orb = max(44, int(round(62.0 * sc_orb)))
+                top_orb = max(72, int(round(105.0 * sc_orb)))
+                ox_c, oy_c = int(orb_anchor[0]), int(orb_anchor[1])
+                wl_o, wt_o = int(win.get("left", 0)), int(win.get("top", 0))
+                wr_o = wl_o + int(win.get("width", 1920))
+                wb_o = wt_o + int(win.get("height", 1080))
+                rx0, ry0 = max(wl_o, ox_c - rad_orb), max(wt_o, oy_c - top_orb)
+                rx1, ry1 = min(wr_o, ox_c + rad_orb), min(wb_o, oy_c + rad_orb)
+                if (rx1 - rx0) >= 28 and (ry1 - ry0) >= 28:
+                    orb_verify_rect = [rx0, ry0, rx1 - rx0, ry1 - ry0]
+                    pre_orb_img = self._grab_rect(orb_verify_rect)
 
         # Capture pre-action TFT.log cursor drag timestamp for zero-overhead drag verification
         pre_drag_ts: float = 0.0
@@ -805,8 +902,48 @@ class ClosedLoopExecutor:
         ):
             pre_drag_ts = float(getattr(self.event_stream, "last_drag_ts", 0.0) or 0.0)
 
+        # Row-aware torso offset + retry downward nudge (-10 ref px) + mid-craft Drag #1 fast-fail callback
+        item_torso_offset_ref: Optional[float] = None
+        verify_first_drag_fn: Optional[Callable[[], bool]] = None
+        drag1_aborted: List[bool] = [False]
+        if action.action_type in (ActionType.EQUIP_ITEM, ActionType.CRAFT_BIS_PAIR):
+            base_torso = self._base_torso_offset_ref(
+                action.params.get("zone", "board"),
+                action.params.get("loc"),
+            )
+            if item_loc_key is not None and self._item_loc_fails.get(item_loc_key, 0) >= 1:
+                item_torso_offset_ref = max(-4.0, base_torso - 10.0)
+                action.params["retry_y_nudge"] = round(item_torso_offset_ref - base_torso, 2)
+            else:
+                item_torso_offset_ref = base_torso
+            if (
+                action.action_type == ActionType.CRAFT_BIS_PAIR
+                and self._grab_fn is not None
+                and pre_item_slot_img is not None
+                and item_verify_rect is not None
+                and win.get("found")
+            ):
+                _pre_img_ref = pre_item_slot_img
+                _rect_ref = list(item_verify_rect)
+
+                def _verify_drag1() -> bool:
+                    post_1 = self._grab_rect(_rect_ref)
+                    if post_1 is None:
+                        return True
+                    ok_1 = self._img_diff_exceeds(_pre_img_ref, post_1, 8.0)
+                    if not ok_1:
+                        drag1_aborted[0] = True
+                    return ok_1
+
+                verify_first_drag_fn = _verify_drag1
+
         # 6) Dispatch symbolic action to TFTActionController
-        dispatched, dispatch_detail = self._dispatch(action, win)
+        dispatched, dispatch_detail = self._dispatch(
+            action,
+            win,
+            torso_offset_ref=item_torso_offset_ref,
+            verify_first_drag_fn=verify_first_drag_fn,
+        )
         if not dispatched:
             # M6: Reconcile partial CRAFT_BIS_PAIR if drag #1 succeeded before drag #2 aborted
             if action.action_type == ActionType.CRAFT_BIS_PAIR:
@@ -858,13 +995,19 @@ class ClosedLoopExecutor:
                         latency_ms=int((time.perf_counter() - t0) * 1000),
                     )
                 )
-            triggered = self.record_failure(sig)
+            loc_cd_trig = self._record_item_loc_failure(item_loc_key)
+            triggered = self.record_failure(sig) or loc_cd_trig
+            fail_detail = (
+                "Mảnh ghép #1 không trúng tướng (hủy sớm trước khi kéo mảnh #2)"
+                if drag1_aborted[0]
+                else (dispatch_detail or "Không thể gửi thao tác tới TFT")
+            )
             return self._record_history(
                 ActionResult(
                     action=action,
                     status="cooldown" if triggered else "failed_verify",
                     verified=False,
-                    detail=dispatch_detail or "Không thể gửi thao tác tới TFT",
+                    detail=fail_detail,
                     latency_ms=int((time.perf_counter() - t0) * 1000),
                 )
             )
@@ -912,8 +1055,10 @@ class ClosedLoopExecutor:
         triggered = False
         if verified:
             self.record_success(sig)
+            self._record_item_loc_success(item_loc_key)
         else:
-            triggered = self.record_failure(sig)
+            loc_cd_trig = self._record_item_loc_failure(item_loc_key)
+            triggered = self.record_failure(sig) or loc_cd_trig
 
         result = ActionResult(
             action=action,
@@ -937,7 +1082,13 @@ class ClosedLoopExecutor:
                 pass
         return self._record_history(result)
 
-    def _dispatch(self, action: AgentAction, win: Dict[str, Any]) -> Tuple[bool, str]:
+    def _dispatch(
+        self,
+        action: AgentAction,
+        win: Dict[str, Any],
+        torso_offset_ref: Optional[float] = None,
+        verify_first_drag_fn: Optional[Callable[[], bool]] = None,
+    ) -> Tuple[bool, str]:
         at = action.action_type
         p = action.params
         c = self.controller
@@ -1005,11 +1156,20 @@ class ClosedLoopExecutor:
                 return True, f"Lật cánh {swaps} cặp tướng"
             return False, "Không thể lật cánh đội hình"
         if at == ActionType.INSPECT_UNIT:
-            # Note: controller.inspect_unit_at applies -24*sc torso offset, so pass foot point (torso=False)!
+            # Note: controller.inspect_unit_at applies row-aware torso offset, so pass foot point (torso=False)!
             foot_xy = self.grounder.resolve_unit_point(win, str(p.get("zone", "board")), p.get("loc"), torso=False)
             if foot_xy is None:
                 return False, "Thiếu tọa độ tướng"
-            return c.inspect_unit_at(foot_xy), "Chuột phải soi thông tin tướng"
+            eff_ins_off = (
+                torso_offset_ref
+                if torso_offset_ref is not None
+                else self._base_torso_offset_ref(p.get("zone", "board"), p.get("loc"))
+            )
+            try:
+                ok_ins = c.inspect_unit_at(foot_xy, torso_offset_ref=eff_ins_off)
+            except TypeError:
+                ok_ins = c.inspect_unit_at(foot_xy)
+            return ok_ins, "Chuột phải soi thông tin tướng"
         if at == ActionType.CLOSE_INSPECT:
             return (c.close_inspect_panel(action.dst_xy) if action.dst_xy else False), "Đóng bảng Inspect"
         if at in (
@@ -1020,20 +1180,47 @@ class ClosedLoopExecutor:
         ):
             if not action.src_xy:
                 return False, "Thiếu tọa độ đồ"
-            # Note: controller.equip_item_to_unit adds -24*sc torso offset, so pass foot point!
+            # Note: controller.equip_item_to_unit applies row-aware torso offset, so pass foot point!
             foot_xy = self.grounder.resolve_unit_point(win, str(p.get("zone", "board")), p.get("loc"), torso=False)
             if foot_xy is None:
                 return False, "Thiếu tọa độ tướng"
-            return c.equip_item_to_unit(action.src_xy, foot_xy), f"Thao tác trang bị ({at.value})"
+            eff_eq_off = (
+                torso_offset_ref
+                if torso_offset_ref is not None
+                else self._base_torso_offset_ref(p.get("zone", "board"), p.get("loc"))
+            )
+            try:
+                ok_eq = c.equip_item_to_unit(action.src_xy, foot_xy, torso_offset_ref=eff_eq_off)
+            except TypeError:
+                ok_eq = c.equip_item_to_unit(action.src_xy, foot_xy)
+            return ok_eq, f"Thao tác trang bị ({at.value})"
         if at == ActionType.CRAFT_BIS_PAIR:
             foot_xy = self.grounder.resolve_unit_point(win, str(p.get("zone", "board")), p.get("loc"), torso=False)
             if foot_xy is None:
                 return False, "Thiếu tọa độ tướng"
             centers = self.grounder.item_centers(win)
-            return (
-                c.craft_item_pair_on_unit(int(p.get("slot_a", 0)), int(p.get("slot_b", 1)), centers, foot_xy),
-                "Ghép 2 mảnh đồ BIS (thứ tự giảm dần)",
+            eff_cr_off = (
+                torso_offset_ref
+                if torso_offset_ref is not None
+                else self._base_torso_offset_ref(p.get("zone", "board"), p.get("loc"))
             )
+            try:
+                ok_cr = c.craft_item_pair_on_unit(
+                    int(p.get("slot_a", 0)),
+                    int(p.get("slot_b", 1)),
+                    centers,
+                    foot_xy,
+                    verify_first_drag_fn=verify_first_drag_fn,
+                    torso_offset_ref=eff_cr_off,
+                )
+            except TypeError:
+                ok_cr = c.craft_item_pair_on_unit(
+                    int(p.get("slot_a", 0)),
+                    int(p.get("slot_b", 1)),
+                    centers,
+                    foot_xy,
+                )
+            return ok_cr, "Ghép 2 mảnh đồ BIS (thứ tự giảm dần)"
         if at == ActionType.OPEN_ANVIL:
             if not (action.src_xy and action.dst_xy):
                 return False, "Thiếu tọa độ gói trang bị"
@@ -1052,7 +1239,12 @@ class ClosedLoopExecutor:
         if at == ActionType.CAROUSEL_MOVE:
             return (c.carousel_move_to(action.dst_xy) if action.dst_xy else False), "Điều hướng Đi Chợ"
         if at == ActionType.PICKUP_ORB:
-            return (c.pickup_orb(action.dst_xy) if action.dst_xy else False), "Nhặt Hộp Báu Vật"
+            click_xy = (
+                (int(p["click_xy"][0]), int(p["click_xy"][1]))
+                if p.get("click_xy")
+                else action.dst_xy
+            )
+            return (c.pickup_orb(click_xy) if click_xy else False), "Nhặt Hộp Báu Vật"
         if at == ActionType.SCOUT_NEXT_BOARD:
             return c.scout_next_board(), "Chuyển camera soi nhà đối thủ"
         if at == ActionType.RETURN_HOME_BOARD:
@@ -1367,7 +1559,7 @@ class ClosedLoopExecutor:
                 if not sold_ok and valid_polls > 0 and action.dst_xy and win.get("shop_rect") and self.controller.can_act():
                     s_rect = win["shop_rect"]
                     sell_zone_xy = (int(s_rect[0] + s_rect[2] // 2), int(s_rect[1] + s_rect[3] // 2))
-                    drag_start_xy = (int(action.dst_xy[0]), int(action.dst_xy[1]) - int(20 * sc))
+                    drag_start_xy = (int(action.dst_xy[0]), int(round(action.dst_xy[1] - BENCH_TORSO_OFFSET_REF * sc)))
                     if self.controller.drag_ue5(drag_start_xy, sell_zone_xy):
                         time.sleep(0.120)
                         bc_img = self._grab_rect(win.get("bench_scan_rect"))
@@ -1406,7 +1598,8 @@ class ClosedLoopExecutor:
                 if not sold_ok and valid_polls > 0 and action.dst_xy and win.get("shop_rect") and self.controller.can_act():
                     s_rect = win["shop_rect"]
                     sell_zone_xy = (int(s_rect[0] + s_rect[2] // 2), int(s_rect[1] + s_rect[3] // 2))
-                    drag_start_xy = (int(action.dst_xy[0]), int(action.dst_xy[1]) - int(20 * sc))
+                    grab_row_ref = (16.0, 13.0, 10.0, 6.0)[rc[0]] if 0 <= rc[0] <= 3 else 14.0
+                    drag_start_xy = (int(action.dst_xy[0]), int(round(action.dst_xy[1] - grab_row_ref * sc)))
                     if self.controller.drag_ue5(drag_start_xy, sell_zone_xy):
                         time.sleep(0.120)
                         b_img = self._grab_rect(win.get("board_scan_rect"))
@@ -1847,14 +2040,19 @@ class ClosedLoopExecutor:
             self._reroll_fail_slots.clear()
             return True, f"Đã xác minh chọn Lõi {aug_name or aug_api}"
         elif at == ActionType.PICKUP_ORB:
+            orb_xy = (
+                (int(p["xy"][0]), int(p["xy"][1]))
+                if p.get("xy")
+                else action.dst_xy
+            )
             if (
                 self._grab_fn is not None
                 and orb_verify_rect is not None
-                and action.dst_xy is not None
+                and orb_xy is not None
                 and win.get("found")
             ):
                 sc_orb = max(0.35, float(win.get("scale") or 1.0))
-                ox_t, oy_t = int(action.dst_xy[0]), int(action.dst_xy[1])
+                ox_t, oy_t = int(orb_xy[0]), int(orb_xy[1])
                 walk_px = float(p.get("walk_dist_px") or 0.0)
                 if walk_px > 0.0:
                     max_walk_s = min(1.80, max(0.36, walk_px / max(180.0, 520.0 * sc_orb) + 0.30))
@@ -1873,12 +2071,42 @@ class ClosedLoopExecutor:
                     if post_orb is None:
                         continue
                     valid_polls += 1
-                    rem_orbs = self.board_scanner.detect_loot_orbs(
-                        post_orb,
-                        orb_verify_rect[0],
-                        orb_verify_rect[1],
-                        scale=sc_orb,
+                    g_bars_post = (
+                        self.board_scanner.detect_green_hp_bars(
+                            post_orb,
+                            orb_verify_rect[0],
+                            orb_verify_rect[1],
+                            scale=sc_orb,
+                        )
+                        if callable(getattr(self.board_scanner, "detect_green_hp_bars", None))
+                        else None
                     )
+                    tbars_post = (
+                        self.board_scanner.detect_tactician_bars(
+                            post_orb,
+                            orb_verify_rect[0],
+                            orb_verify_rect[1],
+                            scale=sc_orb,
+                        )
+                        if callable(getattr(self.board_scanner, "detect_tactician_bars", None))
+                        else None
+                    )
+                    try:
+                        rem_orbs = self.board_scanner.detect_loot_orbs(
+                            post_orb,
+                            orb_verify_rect[0],
+                            orb_verify_rect[1],
+                            scale=sc_orb,
+                            exclude_bars=g_bars_post,
+                            tactician_bars=tbars_post,
+                        )
+                    except TypeError:
+                        rem_orbs = self.board_scanner.detect_loot_orbs(
+                            post_orb,
+                            orb_verify_rect[0],
+                            orb_verify_rect[1],
+                            scale=sc_orb,
+                        )
                     still_there = any(
                         math.hypot(int(rx) - ox_t, int(ry) - oy_t) <= 38.0 * sc_orb
                         for rx, ry, _rc in rem_orbs

@@ -67,6 +67,11 @@ class FloatingLiquidOverlay(QWidget):
         self.dnd_mode: bool = bool(cfg.dnd_mode)
         self._suppressed_by_dnd: bool = False
         self._last_strip_sig: Optional[Tuple] = None
+        self._last_safe_visual: Optional[Tuple] = None
+        self._last_dnd_visual: Optional[bool] = None
+        self._last_ps_visual: Optional[str] = None
+        self._last_status_sig: Optional[Tuple] = None
+        self._last_aug_ind_sig: Optional[Tuple[bool, str]] = None
         self._icon_cache: Dict[str, QPixmap] = {}
         self.all_teams: List[MetaComp] = []
         self.target_champs: List[str] = []
@@ -134,9 +139,8 @@ class FloatingLiquidOverlay(QWidget):
     def showEvent(self, ev) -> None:
         super().showEvent(ev)
         hwnd = int(self.winId())
-        apply_win32_acrylic_blur(hwnd, no_activate=True)
         want_ct = self._should_click_through()
-        set_win32_click_through(hwnd, want_ct)
+        apply_win32_acrylic_blur(hwnd, no_activate=True, click_through=want_ct)
         self._click_through_active = want_ct
         live_auto = self._is_live_autoplay_active()
         self._hover_timer.setInterval(250 if (self.pinned and not live_auto) else 25)
@@ -721,6 +725,10 @@ class FloatingLiquidOverlay(QWidget):
         if not hasattr(self, "btn_aug"):
             return
         tier_s = str(best_tier or "").strip().upper()
+        sig = (bool(active), tier_s)
+        if sig == self._last_aug_ind_sig:
+            return
+        self._last_aug_ind_sig = sig
         if active:
             self.btn_aug.setText(f"⚡ LÕI ({tier_s})" if tier_s else "⚡ LÕI • LIVE")
             self.btn_aug.setStyleSheet(
@@ -749,10 +757,14 @@ class FloatingLiquidOverlay(QWidget):
         self.dnd_toggled_signal.emit(new_val)
 
     def set_dnd_visual(self, enabled: bool) -> None:
-        self.dnd_mode = bool(enabled)
+        val = bool(enabled)
+        self.dnd_mode = val
         if not hasattr(self, "btn_dnd"):
             return
-        if self.dnd_mode:
+        if self._last_dnd_visual is val:
+            return
+        self._last_dnd_visual = val
+        if val:
             self.btn_dnd.setText("🌙 DND")
             self.btn_dnd.setStyleSheet(
                 "QPushButton { background: rgba(99,102,241,0.28); color: #C7D2FE;"
@@ -808,6 +820,9 @@ class FloatingLiquidOverlay(QWidget):
             "fast9": "Fast 9",
         }
         norm = norm_map.get(raw, "auto")
+        if self._last_ps_visual == norm:
+            return
+        self._last_ps_visual = norm
         if norm == "auto":
             self.btn_style.setText("🎯 AUTO")
             self.btn_style.setStyleSheet(
@@ -853,48 +868,127 @@ class FloatingLiquidOverlay(QWidget):
         else:
             self.btn_flip.setText(f"⇄ ĐẢO ({self.cfg.hotkey_dao.upper()})")
         self.btn_scout.setText(f"🔭 SCOUT ({self.cfg.hotkey_scout.upper()})")
+        self._last_safe_visual = None
+        self._last_status_sig = None
 
     def set_safe_mode_visual(self, safe: bool) -> None:
-        if safe:
-            self.safe_badge.setText("🛡️ SAFE")
-            self.safe_badge.setStyleSheet(
-                "color: #6EE7B7; font-weight: 900; background: rgba(16,185,129,0.22);"
-                " border: 1px solid rgba(52,211,153,0.65); border-radius: 10px; padding: 2px 8px; font-size: 10px;"
-            )
-            for b in (self.btn_auto, self.btn_xa, self.btn_roll, self.btn_orb):
-                b.setVisible(False)
-            self.btn_flip.setText("⇄ LẬT HUD")
-            self.btn_agent.setText("🤖 SHADOW: BẬT" if self.runner.shadow_hud_enabled else "🤖 SHADOW")
-        else:
-            self.safe_badge.setText("⚠️ AUTO")
-            self.safe_badge.setStyleSheet(
-                "color: #FDE68A; font-weight: 900; background: rgba(245,158,11,0.22);"
-                " border: 1px solid rgba(251,191,36,0.65); border-radius: 10px; padding: 2px 8px; font-size: 10px;"
-            )
-            for b in (self.btn_auto, self.btn_xa, self.btn_roll, self.btn_orb):
-                b.setVisible(True)
-            self.btn_flip.setText(f"⇄ ĐẢO ({self.cfg.hotkey_dao.upper()})")
-            self.btn_agent.setText("🤖 AGENT: BẬT" if self.runner.agent_autoplay_enabled else "🤖 AGENT")
+        safe_b = bool(safe)
+        dao_hk = self.cfg.hotkey_dao.upper()
+        agent_on = bool(
+            getattr(self.runner, "shadow_hud_enabled", True)
+            if safe_b
+            else getattr(self.runner, "agent_autoplay_enabled", False)
+        )
+        sig = (safe_b, dao_hk, agent_on)
+        if sig == self._last_safe_visual:
+            return
+        prev_safe = self._last_safe_visual[0] if self._last_safe_visual is not None else None
+        prev_dao = self._last_safe_visual[1] if self._last_safe_visual is not None else None
+        self._last_safe_visual = sig
+        if prev_safe != safe_b:
+            if safe_b:
+                self.safe_badge.setText("🛡️ SAFE")
+                self.safe_badge.setStyleSheet(
+                    "color: #6EE7B7; font-weight: 900; background: rgba(16,185,129,0.22);"
+                    " border: 1px solid rgba(52,211,153,0.65); border-radius: 10px; padding: 2px 8px; font-size: 10px;"
+                )
+                for b in (self.btn_auto, self.btn_xa, self.btn_roll, self.btn_orb):
+                    b.setVisible(False)
+                self.btn_flip.setText("⇄ LẬT HUD")
+            else:
+                self.safe_badge.setText("⚠️ AUTO")
+                self.safe_badge.setStyleSheet(
+                    "color: #FDE68A; font-weight: 900; background: rgba(245,158,11,0.22);"
+                    " border: 1px solid rgba(251,191,36,0.65); border-radius: 10px; padding: 2px 8px; font-size: 10px;"
+                )
+                for b in (self.btn_auto, self.btn_xa, self.btn_roll, self.btn_orb):
+                    b.setVisible(True)
+                self.btn_flip.setText(f"⇄ ĐẢO ({dao_hk})")
+        elif not safe_b and prev_dao != dao_hk:
+            self.btn_flip.setText(f"⇄ ĐẢO ({dao_hk})")
+        agent_txt = (
+            ("🤖 SHADOW: BẬT" if agent_on else "🤖 SHADOW")
+            if safe_b
+            else ("🤖 AGENT: BẬT" if agent_on else "🤖 AGENT")
+        )
+        if self.btn_agent.text() != agent_txt:
+            self.btn_agent.setText(agent_txt)
 
     def update_status(self, st: dict) -> None:
         g = st.get("gold")
-        self.gold_lbl.setText(f"Vàng: {g if g is not None else '--'}")
-        if "safe_mode" in st:
-            self.set_safe_mode_visual(bool(st["safe_mode"]))
-        if "dnd_mode" in st:
-            self.set_dnd_visual(bool(st["dnd_mode"]))
-        if "play_style_override" in st:
-            self.set_play_style_visual(str(st.get("play_style_override") or "auto"))
-        self.btn_auto.setText(f"{'BẬT' if st.get('auto') else 'TẮT'} ({self.cfg.hotkey_auto.upper()})")
-        self.btn_xa.setText(f"{'DỪNG XẢ' if st.get('xa') else 'XẢ'} ({self.cfg.hotkey_xa.upper()})")
-        self.btn_roll.setText(f"{'ROLL: BẬT' if st.get('roll') else 'ROLL'} ({self.cfg.hotkey_roll.upper()})")
-        self.btn_orb.setText("NHẶT: BẬT" if st.get("orb") else "✨ NHẶT ĐỒ")
-        self.btn_qwen.setText("QWEN: BẬT" if st.get("qwen") else "🧠 QWEN")
-        self.btn_flex.setText("FLEX: BẬT" if st.get("flex") else "🎯 FLEX")
-        if st.get("safe_mode"):
-            self.btn_agent.setText("🤖 SHADOW: BẬT" if st.get("shadow_hud", True) else "🤖 SHADOW")
-        else:
-            self.btn_agent.setText("🤖 AGENT: BẬT" if st.get("agent_auto") else "🤖 AGENT")
+        has_safe = "safe_mode" in st
+        safe_v = bool(st["safe_mode"]) if has_safe else None
+        has_dnd = "dnd_mode" in st
+        dnd_v = bool(st["dnd_mode"]) if has_dnd else None
+        has_ps = "play_style_override" in st
+        ps_v = str(st.get("play_style_override") or "auto") if has_ps else None
+        auto_v = bool(st.get("auto"))
+        xa_v = bool(st.get("xa"))
+        roll_v = bool(st.get("roll"))
+        orb_v = bool(st.get("orb"))
+        qwen_v = bool(st.get("qwen"))
+        flex_v = bool(st.get("flex"))
+        shadow_v = bool(st.get("shadow_hud", True))
+        agent_auto_v = bool(st.get("agent_auto"))
+        hk_sig = (
+            self.cfg.hotkey_auto.upper(),
+            self.cfg.hotkey_xa.upper(),
+            self.cfg.hotkey_roll.upper(),
+            self.cfg.hotkey_dao.upper(),
+        )
+        sig = (
+            g,
+            has_safe,
+            safe_v,
+            has_dnd,
+            dnd_v,
+            has_ps,
+            ps_v,
+            auto_v,
+            xa_v,
+            roll_v,
+            orb_v,
+            qwen_v,
+            flex_v,
+            shadow_v,
+            agent_auto_v,
+            hk_sig,
+        )
+        if sig != self._last_status_sig:
+            self._last_status_sig = sig
+            gold_txt = f"Vàng: {g if g is not None else '--'}"
+            if self.gold_lbl.text() != gold_txt:
+                self.gold_lbl.setText(gold_txt)
+            if has_safe:
+                self.set_safe_mode_visual(bool(safe_v))
+            if has_dnd:
+                self.set_dnd_visual(bool(dnd_v))
+            if has_ps:
+                self.set_play_style_visual(str(ps_v))
+            auto_txt = f"{'BẬT' if auto_v else 'TẮT'} ({hk_sig[0]})"
+            if self.btn_auto.text() != auto_txt:
+                self.btn_auto.setText(auto_txt)
+            xa_txt = f"{'DỪNG XẢ' if xa_v else 'XẢ'} ({hk_sig[1]})"
+            if self.btn_xa.text() != xa_txt:
+                self.btn_xa.setText(xa_txt)
+            roll_txt = f"{'ROLL: BẬT' if roll_v else 'ROLL'} ({hk_sig[2]})"
+            if self.btn_roll.text() != roll_txt:
+                self.btn_roll.setText(roll_txt)
+            orb_txt = "NHẶT: BẬT" if orb_v else "✨ NHẶT ĐỒ"
+            if self.btn_orb.text() != orb_txt:
+                self.btn_orb.setText(orb_txt)
+            qwen_txt = "QWEN: BẬT" if qwen_v else "🧠 QWEN"
+            if self.btn_qwen.text() != qwen_txt:
+                self.btn_qwen.setText(qwen_txt)
+            flex_txt = "FLEX: BẬT" if flex_v else "🎯 FLEX"
+            if self.btn_flex.text() != flex_txt:
+                self.btn_flex.setText(flex_txt)
+            if bool(st.get("safe_mode")):
+                ag_txt = "🤖 SHADOW: BẬT" if shadow_v else "🤖 SHADOW"
+            else:
+                ag_txt = "🤖 AGENT: BẬT" if agent_auto_v else "🤖 AGENT"
+            if self.btn_agent.text() != ag_txt:
+                self.btn_agent.setText(ag_txt)
         self._set_click_through(self._should_click_through())
 
     def update_pool_summary(self, summary: dict) -> None:
@@ -904,10 +998,12 @@ class FloatingLiquidOverlay(QWidget):
         hit_pct = odds.get("hit_any_pct", 0.0)
         zeros = odds.get("zero_odds_champs") or []
         if not self.target_champs:
-            self.odds_lbl.setText("Tỉ lệ Roll (5 ô): chọn tướng để tính xác suất")
+            odds_txt = "Tỉ lệ Roll (5 ô): chọn tướng để tính xác suất"
         elif hit_pct <= 0.0 and zeros:
-            self.odds_lbl.setText(f"⚠️ Lv{self.runner.current_level}: 0% ra mục tiêu (nên lên cấp!)")
+            odds_txt = f"⚠️ Lv{self.runner.current_level}: 0% ra mục tiêu (nên lên cấp!)"
         else:
             win_pct = summary.get("overall_win_chance", 50.0)
-            self.odds_lbl.setText(f"Roll 5 ô: {hit_pct:.1f}% • Win: {win_pct:.0f}% • {summary.get('coach_action', '')[:44]}")
+            odds_txt = f"Roll 5 ô: {hit_pct:.1f}% • Win: {win_pct:.0f}% • {summary.get('coach_action', '')[:44]}"
+        if self.odds_lbl.text() != odds_txt:
+            self.odds_lbl.setText(odds_txt)
         self.refresh_target_strip()

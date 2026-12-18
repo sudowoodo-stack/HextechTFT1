@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
-from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtCore import QPointF, QRect, QRectF, Qt
 from PySide6.QtGui import QBrush, QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QPolygonF
 
 from ..ui.hud_overlays import _ClickThroughLayer
@@ -42,6 +42,7 @@ class ShadowAgentHUD(_ClickThroughLayer):
         self._phase: str = "planning"
         self._safe_mode: bool = True
         self._dpr: float = 1.0
+        self._last_render_sig: Optional[Tuple] = None
 
     def set_plan(
         self,
@@ -53,11 +54,14 @@ class ShadowAgentHUD(_ClickThroughLayer):
         foreground: bool = True,
     ) -> None:
         self._win = dict(win or {})
-        self._actions = list(actions[:4])
+        shown_actions = list(actions[:4])
+        self._actions = shown_actions
         self._phase = phase
         self._safe_mode = bool(safe_mode)
         if not force_show and (not self._win.get("found") or not foreground):
-            self.hide()
+            self._last_render_sig = None
+            if self.isVisible():
+                self.hide()
             return
         wl = int(self._win.get("left") or 0)
         wt = int(self._win.get("top") or 0)
@@ -65,12 +69,38 @@ class ShadowAgentHUD(_ClickThroughLayer):
         ph = max(400, int(self._win.get("height") or 900))
         if force_show:
             self._dpr = 1.0
-            self.setGeometry(wl, wt, pw, ph)
+            target_rect = QRect(wl, wt, pw, ph)
+            if self.geometry() != target_rect:
+                self.setGeometry(target_rect)
         else:
             self._dpr = self.set_physical_geometry(wl, wt, pw, ph)
-        if not self.isVisible():
+        act_sig = tuple(
+            (
+                a.signature,
+                a.action_type.value,
+                str(a.label or ""),
+                (int(a.src_xy[0]), int(a.src_xy[1])) if a.src_xy else None,
+                (int(a.dst_xy[0]), int(a.dst_xy[1])) if a.dst_xy else None,
+            )
+            for a in shown_actions
+        )
+        sig = (
+            wl,
+            wt,
+            pw,
+            ph,
+            round(float(self._win.get("scale") or 1.0), 3),
+            round(float(self._dpr or 1.0), 3),
+            str(phase),
+            bool(safe_mode),
+            act_sig,
+        )
+        was_vis = self.isVisible()
+        if not was_vis:
             self.show()
-        self.update()
+        if not was_vis or sig != self._last_render_sig:
+            self._last_render_sig = sig
+            self.update()
 
     @staticmethod
     def _draw_bezier_arrow(

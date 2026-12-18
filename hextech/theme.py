@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import sys
-from typing import Dict
+from typing import Dict, Optional
 
 if sys.platform == "win32":
     from ctypes import wintypes
@@ -292,6 +292,7 @@ _WDA_EXCLUDEFROMCAPTURE = 0x00000011
 _SWP_STYLE_FLAGS = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020  # NOSIZE|NOMOVE|NOZORDER|NOACTIVATE|FRAMECHANGED
 
 _USER32_CONFIGURED = False
+_AFFINITY_APPLIED_HWNDS: set[int] = set()
 
 
 def _get_configured_user32():
@@ -328,21 +329,42 @@ def _get_configured_user32():
         except Exception:
             pass
         try:
-            user32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
-            user32.SetWindowDisplayAffinity.restype = wintypes.BOOL
+            user32.GetWindowDisplayAffinity.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+            user32.GetWindowDisplayAffinity.restype = wintypes.BOOL
         except Exception:
             pass
         try:
-            user32.SetWindowCompositionAttribute.argtypes = [wintypes.HWND, ctypes.c_void_p]
-            user32.SetWindowCompositionAttribute.restype = wintypes.BOOL
+            user32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+            user32.SetWindowDisplayAffinity.restype = wintypes.BOOL
         except Exception:
             pass
         _USER32_CONFIGURED = True
     return user32
 
 
+def _ensure_exclude_from_capture(user32, hwnd_w, hwnd: int) -> None:
+    """Apply WDA_EXCLUDEFROMCAPTURE at most once per HWND (prevents Win11 DX12 MPO black flashes)."""
+    try:
+        cur_aff = wintypes.DWORD(0)
+        if user32.GetWindowDisplayAffinity(hwnd_w, ctypes.byref(cur_aff)):
+            if int(cur_aff.value) == _WDA_EXCLUDEFROMCAPTURE:
+                _AFFINITY_APPLIED_HWNDS.add(hwnd)
+                return
+        elif hwnd in _AFFINITY_APPLIED_HWNDS:
+            return
+    except Exception:
+        if hwnd in _AFFINITY_APPLIED_HWNDS:
+            return
+    if user32.SetWindowDisplayAffinity(hwnd_w, _WDA_EXCLUDEFROMCAPTURE):
+        _AFFINITY_APPLIED_HWNDS.add(hwnd)
+        if len(_AFFINITY_APPLIED_HWNDS) > 256:
+            dead = [h for h in list(_AFFINITY_APPLIED_HWNDS) if not user32.IsWindow(wintypes.HWND(h))]
+            for h in dead:
+                _AFFINITY_APPLIED_HWNDS.discard(h)
+
+
 def apply_win32_click_through(hwnd: int, exclude_from_capture: bool = True) -> None:
-    """Apply WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE, flush via SetWindowPos, and WDA_EXCLUDEFROMCAPTURE."""
+    """Apply WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW only on style diff + once-per-HWND WDA."""
     if sys.platform != "win32" or not hwnd:
         return
     try:
@@ -350,18 +372,21 @@ def apply_win32_click_through(hwnd: int, exclude_from_capture: bool = True) -> N
         hwnd_w = wintypes.HWND(hwnd)
         if not user32.IsWindow(hwnd_w):
             return
-        style = int(user32.GetWindowLongW(hwnd_w, _GWL_EXSTYLE))
-        new_style = style | _WS_EX_LAYERED | _WS_EX_TRANSPARENT | _WS_EX_NOACTIVATE | _WS_EX_TOOLWINDOW
-        user32.SetWindowLongW(hwnd_w, _GWL_EXSTYLE, wintypes.LONG(new_style & 0xFFFFFFFF))
-        user32.SetWindowPos(hwnd_w, wintypes.HWND(0), 0, 0, 0, 0, _SWP_STYLE_FLAGS)
+        cur_style = int(user32.GetWindowLongW(hwnd_w, _GWL_EXSTYLE)) & 0xFFFFFFFF
+        new_style = (
+            cur_style | _WS_EX_LAYERED | _WS_EX_TRANSPARENT | _WS_EX_NOACTIVATE | _WS_EX_TOOLWINDOW
+        ) & 0xFFFFFFFF
+        if new_style != cur_style:
+            user32.SetWindowLongW(hwnd_w, _GWL_EXSTYLE, wintypes.LONG(new_style))
+            user32.SetWindowPos(hwnd_w, wintypes.HWND(0), 0, 0, 0, 0, _SWP_STYLE_FLAGS)
         if exclude_from_capture:
-            user32.SetWindowDisplayAffinity(hwnd_w, _WDA_EXCLUDEFROMCAPTURE)
+            _ensure_exclude_from_capture(user32, hwnd_w, hwnd)
     except Exception:
         pass
 
 
 def set_win32_click_through(hwnd: int, enabled: bool, keep_no_activate: bool = True) -> None:
-    """Dynamically add/remove WS_EX_TRANSPARENT (+ WS_EX_NOACTIVATE) and flush via SetWindowPos(SWP_FRAMECHANGED)."""
+    """Dynamically add/remove WS_EX_TRANSPARENT (+ WS_EX_NOACTIVATE) and flush via SWP_FRAMECHANGED only on style diff."""
     if sys.platform != "win32" or not hwnd:
         return
     try:
@@ -369,15 +394,16 @@ def set_win32_click_through(hwnd: int, enabled: bool, keep_no_activate: bool = T
         hwnd_w = wintypes.HWND(hwnd)
         if not user32.IsWindow(hwnd_w):
             return
-        style = int(user32.GetWindowLongW(hwnd_w, _GWL_EXSTYLE))
+        cur_style = int(user32.GetWindowLongW(hwnd_w, _GWL_EXSTYLE)) & 0xFFFFFFFF
         if enabled:
-            new_style = style | _WS_EX_LAYERED | _WS_EX_TRANSPARENT | _WS_EX_NOACTIVATE
+            new_style = (cur_style | _WS_EX_LAYERED | _WS_EX_TRANSPARENT | _WS_EX_NOACTIVATE) & 0xFFFFFFFF
         elif keep_no_activate:
-            new_style = (style & ~_WS_EX_TRANSPARENT) | _WS_EX_NOACTIVATE
+            new_style = ((cur_style & ~_WS_EX_TRANSPARENT) | _WS_EX_NOACTIVATE) & 0xFFFFFFFF
         else:
-            new_style = style & ~(_WS_EX_TRANSPARENT | _WS_EX_NOACTIVATE)
-        user32.SetWindowLongW(hwnd_w, _GWL_EXSTYLE, wintypes.LONG(new_style & 0xFFFFFFFF))
-        user32.SetWindowPos(hwnd_w, wintypes.HWND(0), 0, 0, 0, 0, _SWP_STYLE_FLAGS)
+            new_style = (cur_style & ~(_WS_EX_TRANSPARENT | _WS_EX_NOACTIVATE)) & 0xFFFFFFFF
+        if new_style != cur_style:
+            user32.SetWindowLongW(hwnd_w, _GWL_EXSTYLE, wintypes.LONG(new_style))
+            user32.SetWindowPos(hwnd_w, wintypes.HWND(0), 0, 0, 0, 0, _SWP_STYLE_FLAGS)
     except Exception:
         pass
 
@@ -387,8 +413,15 @@ def apply_win32_acrylic_blur(
     accent_color: int = 0xC8140C07,
     exclude_from_capture: bool = True,
     no_activate: bool = False,
+    click_through: Optional[bool] = None,
 ) -> None:
-    """Enable Windows Acrylic / Blur Behind effect, optional WS_EX_NOACTIVATE, and exclude overlay from MSS capture."""
+    """Apply MPO-safe overlay Win32 flags (WS_EX_TOOLWINDOW, optional WS_EX_NOACTIVATE/click-through) + once-per-HWND WDA.
+
+    Note: Undocumented SetWindowCompositionAttribute(ACCENT_ENABLE_ACRYLICBLURBEHIND) is intentionally omitted
+    because combining DWM Acrylic backdrop with WDA_EXCLUDEFROMCAPTURE triggers Windows 11 DX12 MPO black flashes
+    behind UE 5.7; FloatingLiquidOverlay.paintEvent renders the crisp 91-94% opaque Liquid Glass gradient directly.
+    """
+    _ = accent_color
     if sys.platform != "win32" or not hwnd:
         return
     try:
@@ -396,31 +429,19 @@ def apply_win32_acrylic_blur(
         hwnd_w = wintypes.HWND(hwnd)
         if not user32.IsWindow(hwnd_w):
             return
-
-        class ACCENT_POLICY(ctypes.Structure):
-            _fields_ = [
-                ("AccentState", ctypes.c_int),
-                ("AccentFlags", ctypes.c_int),
-                ("GradientColor", ctypes.c_uint),
-                ("AnimationId", ctypes.c_int),
-            ]
-
-        class WINDOWCOMPOSITIONATTRIBDATA(ctypes.Structure):
-            _fields_ = [
-                ("Attribute", ctypes.c_int),
-                ("Data", ctypes.POINTER(ACCENT_POLICY)),
-                ("SizeOfData", ctypes.c_size_t),
-            ]
-
-        policy = ACCENT_POLICY(4, 2, accent_color, 0)  # ACCENT_ENABLE_ACRYLICBLURBEHIND
-        data = WINDOWCOMPOSITIONATTRIBDATA(19, ctypes.pointer(policy), ctypes.sizeof(policy))
-        user32.SetWindowCompositionAttribute(hwnd_w, ctypes.byref(data))
+        cur_style = int(user32.GetWindowLongW(hwnd_w, _GWL_EXSTYLE)) & 0xFFFFFFFF
+        new_style = cur_style | _WS_EX_TOOLWINDOW
         if no_activate:
-            style = int(user32.GetWindowLongW(hwnd_w, _GWL_EXSTYLE))
-            new_style = style | _WS_EX_NOACTIVATE
-            user32.SetWindowLongW(hwnd_w, _GWL_EXSTYLE, wintypes.LONG(new_style & 0xFFFFFFFF))
+            new_style |= _WS_EX_NOACTIVATE
+        if click_through is True:
+            new_style |= _WS_EX_LAYERED | _WS_EX_TRANSPARENT | _WS_EX_NOACTIVATE
+        elif click_through is False:
+            new_style &= ~_WS_EX_TRANSPARENT
+        new_style &= 0xFFFFFFFF
+        if new_style != cur_style:
+            user32.SetWindowLongW(hwnd_w, _GWL_EXSTYLE, wintypes.LONG(new_style))
             user32.SetWindowPos(hwnd_w, wintypes.HWND(0), 0, 0, 0, 0, _SWP_STYLE_FLAGS)
         if exclude_from_capture:
-            user32.SetWindowDisplayAffinity(hwnd_w, _WDA_EXCLUDEFROMCAPTURE)
+            _ensure_exclude_from_capture(user32, hwnd_w, hwnd)
     except Exception:
         pass

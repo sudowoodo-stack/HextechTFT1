@@ -80,6 +80,7 @@ class TFTLogEventStream:
         self.purchased_counts: Dict[str, int] = {}
         self._last_purchase_ts: Dict[Tuple[str, str], Tuple[bool, float]] = {}
         self.starred_3_champs: set[str] = set()
+        self.last_star_up_ts: float = 0.0
         self.augment_modal_open: bool = False
         self.augment_request_id: Optional[int] = None
         self._augment_request_ids: set[int] = set()
@@ -112,6 +113,7 @@ class TFTLogEventStream:
         self.purchased_counts.clear()
         self._last_purchase_ts.clear()
         self.starred_3_champs.clear()
+        self.last_star_up_ts = 0.0
         self.augment_modal_open = False
         self.augment_request_id = None
         self._augment_request_ids.clear()
@@ -306,6 +308,7 @@ class TFTLogEventStream:
             self.carousel_depart_ts = 0.0
             self.carousel_music_stopped_ts = 0.0
             self.encounter_zoom_until = 0.0
+            self.last_star_up_ts = 0.0
             self._combat_spell_seen.clear()
             if emit_events and was_in_match:
                 return [TFTGameEvent("match_end", ts_str, {"victory": is_victory_widget})]
@@ -450,6 +453,8 @@ class TFTLogEventStream:
         # 5) Exact Local 2★ & 3★ Star-Ups
         if "Audio.Event.VO.Unit.StarUp.3Star" in ln or "Audio.Event.VO.Unit.StarUp.2Star" in ln:
             star = 3 if "StarUp.3Star" in ln else 2
+            if emit_events:
+                self.last_star_up_ts = time.time()
             m_ac = _RE_ACTOR_CHAMP.search(ln)
             if m_ac:
                 actor_id = m_ac.group(1)

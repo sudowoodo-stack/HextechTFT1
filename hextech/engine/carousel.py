@@ -513,7 +513,7 @@ class CarouselNavigator:
     R_CAGE_LOCK = 1.12
     R_CAGE_EDGE = 1.24
     R_PROBE_INNER = 0.98
-    PROBE_CADENCE_S = 0.35
+    PROBE_CADENCE_S = 0.18
 
     def __init__(self) -> None:
         self.reset(stage_num=2, start_ts=0.0, live_players=None)
@@ -762,7 +762,7 @@ class CarouselNavigator:
                     self._prepositioned = True
                 return self._make_result(False, mode_override="caged_wait", override_wp=prepos_wp)
 
-            # State: CAGED_PROBE (0.35s probe cadence just inside the barrier wall; timestamp latched only on actual click dispatch in record_click!)
+            # State: CAGED_PROBE (0.18s probe cadence just inside the barrier wall; timestamp latched only on actual click dispatch in record_click!)
             probe_ang = _wrap_angle(self._spawn_ang + max(-0.26, min(0.26, delta_pred)))
             probe_wp = _polar_to_xy(probe_ang, self.R_PROBE_INNER, center_xy, ring_radii)
             if (now - self._last_probe_click_ts) >= self.PROBE_CADENCE_S:

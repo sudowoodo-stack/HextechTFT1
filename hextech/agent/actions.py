@@ -105,6 +105,10 @@ _VOLATILE_SIG_KEYS = {
     "orb_tier",
     "tactician_xy",
     "walk_dist_px",
+    "click_xy",
+    "near_unit",
+    "orb_attempt",
+    "retry_y_nudge",
     "lock_board_units",
     "golden_dragon",
     "can_buy_xp",
@@ -306,6 +310,13 @@ class ActionInvariantValidator:
             is_swap = dst_key in board
             if is_swap and bool(p.get("lock_board_units")):
                 return False, "Khóa tướng trên sân (No Scout No Pivot) — không thể thay thế tướng đang đứng trên sân!"
+            if is_swap:
+                dst_u_dep = board.get(dst_key)
+                if dst_u_dep is not None and (
+                    str(dst_u_dep.get("key") or "").strip().lower() in ("", "unknown")
+                    or dst_u_dep.get("identity_verified", True) is False
+                ):
+                    return False, f"Ô sân ({r},{c}) có tướng chưa xác minh danh tính — cấm thay thế!"
             golden_dragon = bool(p.get("golden_dragon"))
             used_slots = sum(ActionInvariantValidator._unit_slots(bu, golden_dragon) for bu in board.values())
             cand_unit = bench.get(b_idx)
@@ -342,6 +353,20 @@ class ActionInvariantValidator:
                 return False, f"Tọa độ hoán đổi hex không hợp lệ: ({sr},{sc}) -> ({dr},{dc})"
             if (sr, sc) == (dr, dc):
                 return False, f"Ô nguồn và ô đích trùng nhau: ({sr},{sc})"
+            if bool(board):
+                src_u = board.get(f"{sr},{sc}")
+                if (
+                    src_u is None
+                    or str(src_u.get("key") or "").strip().lower() in ("", "unknown")
+                    or src_u.get("identity_verified", True) is False
+                ):
+                    return False, f"Ô nguồn ({sr},{sc}) trống hoặc chưa xác minh danh tính — cấm hoán đổi!"
+                dst_u = board.get(f"{dr},{dc}")
+                if dst_u is not None and (
+                    str(dst_u.get("key") or "").strip().lower() in ("", "unknown")
+                    or dst_u.get("identity_verified", True) is False
+                ):
+                    return False, f"Ô đích ({dr},{dc}) có tướng chưa xác minh danh tính — cấm hoán đổi!"
         elif at == ActionType.MIRROR_BOARD:
             occ = p.get("occupied_hexes") or []
             has_valid = False
@@ -402,6 +427,9 @@ class ActionInvariantValidator:
                     u_anvil = ActionInvariantValidator._lookup_unit(board, bench, p.get("zone", "board"), p.get("loc"))
                     if u_anvil is None:
                         return False, f"Ô mục tiêu ({p.get('zone', 'board')}:{p.get('loc')}) trống — không thể dùng vật phẩm!"
+                    if str(p.get("zone", "board")) == "board" and bool(board):
+                        if str(u_anvil.get("key") or "") in ("", "unknown") or u_anvil.get("identity_verified", True) is False:
+                            return False, f"Tướng tại {p.get('loc')} chưa xác minh danh tính — chặn dùng vật phẩm mục tiêu!"
                     ik_anv = normalize_item_key(str(p.get("item_key") or ""))
                     if not ik_anv:
                         for i_it, it in enumerate(items):
@@ -435,7 +463,15 @@ class ActionInvariantValidator:
                 ik_eq = normalize_item_key(raw_ik_eq)
                 if is_non_equippable_special_item(raw_ik_eq) or is_non_equippable_special_item(ik_eq):
                     return False, f"Vật phẩm đặc biệt ({raw_ik_eq or ik_eq}) không thể lắp lên tướng!"
-                u = ActionInvariantValidator._lookup_unit(board, bench, p.get("zone", "board"), p.get("loc"))
+                zone_eq = str(p.get("zone", "board"))
+                u = ActionInvariantValidator._lookup_unit(board, bench, zone_eq, p.get("loc"))
+                if zone_eq == "board" and bool(board):
+                    if (
+                        u is None
+                        or str(u.get("key") or "").strip().lower() in ("", "unknown")
+                        or u.get("identity_verified", True) is False
+                    ):
+                        return False, f"Ô sân ({p.get('loc')}) trống hoặc chưa xác minh danh tính — cấm lắp đồ!"
                 if u:
                     u_items_norm = [
                         normalize_item_key(str(x))
@@ -473,7 +509,15 @@ class ActionInvariantValidator:
                     slot_keys[int(it.get("slot", i_it))] = normalize_item_key(str(it.get("key") or ""))
                 if slot_keys.get(sa) == "sparringgloves" and slot_keys.get(sb) == "sparringgloves":
                     ik_craft = "thiefsgloves"
-            u = ActionInvariantValidator._lookup_unit(board, bench, p.get("zone", "board"), p.get("loc"))
+            zone_cr = str(p.get("zone", "board"))
+            u = ActionInvariantValidator._lookup_unit(board, bench, zone_cr, p.get("loc"))
+            if zone_cr == "board" and bool(board):
+                if (
+                    u is None
+                    or str(u.get("key") or "").strip().lower() in ("", "unknown")
+                    or u.get("identity_verified", True) is False
+                ):
+                    return False, f"Ô sân ({p.get('loc')}) trống hoặc chưa xác minh danh tính — cấm ghép đồ!"
             if u:
                 u_items_norm = [
                     normalize_item_key(str(x))

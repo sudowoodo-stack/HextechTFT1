@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import re
 import sys
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 if sys.platform == "win32":
@@ -89,6 +90,10 @@ class _ClickThroughLayer(QWidget):
 
     def __init__(self) -> None:
         super().__init__(None)
+        self._last_phys_rect: Optional[Tuple[int, int, int, int]] = None
+        self._last_phys_ts: float = 0.0
+        self._last_phys_dpr: float = 1.0
+        self._last_logical_rect: Optional[QRect] = None
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
@@ -102,8 +107,18 @@ class _ClickThroughLayer(QWidget):
 
     def set_physical_geometry(self, left: int, top: int, width: int, height: int) -> float:
         """Convert Win32 physical pixels into target-screen Qt logical geometry (125%/150% DPI & multi-monitor safe)."""
-        cx = left + width // 2
-        cy = top + height // 2
+        phys_rect = (int(left), int(top), int(width), int(height))
+        now = time.monotonic()
+        if (
+            self._last_phys_rect == phys_rect
+            and self._last_logical_rect is not None
+            and (now - self._last_phys_ts) < 5.0
+            and self.geometry() == self._last_logical_rect
+        ):
+            return self._last_phys_dpr
+
+        cx = phys_rect[0] + phys_rect[2] // 2
+        cy = phys_rect[1] + phys_rect[3] // 2
         screens = QGuiApplication.screens()
 
         # Windows mixed-DPI multi-monitor path: resolve true physical monitor origin via Win32 EnumDisplayMonitors
@@ -187,9 +202,16 @@ class _ClickThroughLayer(QWidget):
                         ly = geo.y() + int(round((top - phys_t) / dpr))
                         lw = max(1, int(round(width / dpr)))
                         lh = max(1, int(round(height / dpr)))
-                        if self.windowHandle() is not None:
-                            self.windowHandle().setScreen(matched_scr)
-                        self.setGeometry(lx, ly, lw, lh)
+                        target_rect = QRect(lx, ly, lw, lh)
+                        wh = self.windowHandle()
+                        if wh is not None and wh.screen() is not matched_scr:
+                            wh.setScreen(matched_scr)
+                        if self.geometry() != target_rect:
+                            self.setGeometry(target_rect)
+                        self._last_phys_rect = phys_rect
+                        self._last_phys_ts = now
+                        self._last_phys_dpr = dpr
+                        self._last_logical_rect = target_rect
                         return dpr
 
         # Fallback Qt-only screen mapping (offscreen / headless / non-Windows / unmatched)
@@ -224,18 +246,31 @@ class _ClickThroughLayer(QWidget):
             ly = geo.y() + int(round((top - phys_t) / dpr))
             lw = max(1, int(round(width / dpr)))
             lh = max(1, int(round(height / dpr)))
-            if self.windowHandle() is not None:
-                self.windowHandle().setScreen(scr)
-            self.setGeometry(lx, ly, lw, lh)
+            target_rect = QRect(lx, ly, lw, lh)
+            wh = self.windowHandle()
+            if wh is not None and wh.screen() is not scr:
+                wh.setScreen(scr)
+            if self.geometry() != target_rect:
+                self.setGeometry(target_rect)
+            self._last_phys_rect = phys_rect
+            self._last_phys_ts = now
+            self._last_phys_dpr = dpr
+            self._last_logical_rect = target_rect
             return dpr
 
         dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
-        self.setGeometry(
+        target_rect = QRect(
             int(round(left / dpr)),
             int(round(top / dpr)),
             max(1, int(round(width / dpr))),
             max(1, int(round(height / dpr))),
         )
+        if self.geometry() != target_rect:
+            self.setGeometry(target_rect)
+        self._last_phys_rect = phys_rect
+        self._last_phys_ts = now
+        self._last_phys_dpr = dpr
+        self._last_logical_rect = target_rect
         return dpr
 
     def showEvent(self, ev) -> None:
@@ -257,17 +292,59 @@ class PoolWinOverlay(_ClickThroughLayer):
         super().__init__()
         self._data: Dict[str, Any] = {}
         self._dpr: float = 1.0
+        self._last_render_sig: Optional[Tuple] = None
 
     def update_snapshot(self, summary: Dict[str, Any]) -> None:
         self._data = summary
         win = summary.get("window") or {}
         if not win.get("found") or not summary.get("foreground", True):
-            self.hide()
+            self._last_render_sig = None
+            if self.isVisible():
+                self.hide()
             return
-        self._dpr = self.set_physical_geometry(int(win["left"]), int(win["top"]), int(win["width"]), int(win["height"]))
-        if not self.isVisible():
+        wl, wt, ww, wh = int(win["left"]), int(win["top"]), int(win["width"]), int(win["height"])
+        self._dpr = self.set_physical_geometry(wl, wt, ww, wh)
+        players = summary.get("players") or []
+        players_sig = tuple(
+            (
+                bool(getattr(pl, "is_me", False)),
+                bool(getattr(pl, "alive", False)),
+                int(getattr(pl, "hp", 0) or 0),
+                int(getattr(pl, "next_opp_prob", 0) or 0),
+                int(round(float(getattr(pl, "win_chance", 50.0) or 50.0))),
+                len(getattr(pl, "contested_units", None) or ()),
+                bool(getattr(pl, "is_afk", False)),
+            )
+            for pl in players[:8]
+        )
+        shop_slots = win.get("shop_slots") or []
+        shop_slots_sig = tuple((int(s[0]), int(s[1])) for s in shop_slots[:5] if len(s) >= 2)
+        shop_badges = summary.get("shop_badges") or []
+        badges_sig = tuple(
+            (int(info.get("remaining", 0)), int(info.get("own_copies", 0))) if info else None
+            for info in shop_badges[:5]
+        )
+        sig = (
+            wl,
+            wt,
+            ww,
+            wh,
+            round(float(win.get("scale") or 1.0), 3),
+            round(float(self._dpr or 1.0), 3),
+            round(float(summary.get("overall_win_chance", 50.0)), 1),
+            str(summary.get("coach_action") or ""),
+            str(summary.get("strength_label") or "Sân ổn"),
+            int(summary.get("streak") or 0),
+            players_sig,
+            shop_slots_sig,
+            badges_sig,
+        )
+        was_vis = self.isVisible()
+        if not was_vis:
             self.show()
-        self.update()
+        if not was_vis or sig != self._last_render_sig:
+            self._last_render_sig = sig
+            self.update()
 
     @staticmethod
     def _draw_pill_right(p: QPainter, x_right: float, y: float, text: str, bg: QColor, fg: QColor, border: QColor) -> float:
@@ -396,15 +473,30 @@ class BoardGridGhostOverlay(_ClickThroughLayer):
         self._hexes: Dict[Tuple[int, int], Tuple[int, int]] = {}
         self._ghost: Dict[Tuple[int, int], str] = {}
         self._dpr: float = 1.0
+        self._last_state_sig: Optional[Tuple] = None
 
     def set_state(self, win: Dict[str, Any], hexes: Dict[Tuple[int, int], Tuple[int, int]], ghost: Dict[Tuple[int, int], str]) -> None:
         self._win = win
         self._hexes = hexes
         self._ghost = ghost
-        if win.get("found"):
+        found = bool(win.get("found"))
+        if found:
             self._dpr = self.set_physical_geometry(
                 int(win["left"]), int(win["top"]), int(win["width"]), int(win["height"])
             )
+        sig = (
+            found,
+            int(win.get("left", 0)),
+            int(win.get("top", 0)),
+            int(win.get("width", 0)),
+            int(win.get("height", 0)),
+            round(float(self._dpr or 1.0), 3),
+            tuple(sorted(hexes.items())),
+            tuple(sorted(ghost.items())),
+        )
+        if self.isVisible() and sig == self._last_state_sig:
+            return
+        self._last_state_sig = sig
         self.update()
 
     def paintEvent(self, _ev) -> None:
@@ -444,23 +536,38 @@ class ItemCraftHUD(_ClickThroughLayer):
         self._dpr: float = 1.0
         self._win_scale: float = 1.0
         self.shadow_hud_active: bool = True
+        self._last_advice_sig: Optional[Tuple] = None
 
     def update_advice(self, win: Dict[str, Any], advice: List[Dict[str, Any]]) -> None:
-        self._advice = advice
         if not win.get("found") or not advice:
-            self.hide()
+            self._advice = advice
+            self._last_advice_sig = None
+            if self.isVisible():
+                self.hide()
             return
         sc = float(win.get("scale") or 1.0)
-        self._win_scale = sc
         w = int(310 * sc)
         h = int((28 + len(advice) * 28) * sc)
         y_off = 162 * sc if self.shadow_hud_active else 58 * sc
-        self._dpr = self.set_physical_geometry(
-            int(win["left"] + 16 * sc),
-            int(win["top"] + y_off),
-            w,
-            h,
+        px = int(win["left"] + 16 * sc)
+        py = int(win["top"] + y_off)
+        advice_sig = tuple(
+            (
+                str(a.get("tag") or "GỢI Ý").strip(),
+                str(a.get("champ_name") or "").strip(),
+                str(a.get("item_name") or a.get("reason") or a.get("text") or "").strip(),
+                tuple(str(c) for c in (a.get("components") or []) if c),
+            )
+            for a in advice
+            if isinstance(a, dict)
         )
+        sig = (px, py, w, h, round(sc, 3), advice_sig)
+        if self.isVisible() and sig == self._last_advice_sig:
+            return
+        self._advice = advice
+        self._win_scale = sc
+        self._dpr = self.set_physical_geometry(px, py, w, h)
+        self._last_advice_sig = sig
         if not self.isVisible():
             self.show()
         self.update()
@@ -1310,6 +1417,8 @@ class HUDManager:
         self._last_armory_tags: list = []
         self._is_tft_fg: bool = False
         self._dnd_mode: bool = bool(cfg.dnd_mode)
+        self._fg_pending_hide: bool = False
+        self._overlays_hidden_by_fg: bool = True
 
         self.pool_overlay = PoolWinOverlay()
         self.board_overlay = BoardGridGhostOverlay()
@@ -1319,6 +1428,11 @@ class HUDManager:
         self.augment_overlay = AugmentOverlay()
         self.armory_overlay = CardTagOverlay()
         self.shadow_hud = ShadowAgentHUD()
+
+        # 2-tick / 400ms debounce before hiding WDA overlays on transient TFT focus flicker (prevents DX12 MPO flashes)
+        self._fg_hide_timer = QTimer(self.pool_overlay)
+        self._fg_hide_timer.setSingleShot(True)
+        self._fg_hide_timer.timeout.connect(self._on_fg_hide_timeout)
 
         self.runner.pool_hud_signal.connect(self._on_pool_update)
         self.runner.item_hud_signal.connect(self._on_item_advice)
@@ -1344,23 +1458,50 @@ class HUDManager:
             if ov.isVisible():
                 ov.hide()
 
+    def _on_fg_hide_timeout(self) -> None:
+        self._fg_pending_hide = False
+        if not self._is_tft_fg:
+            self._overlays_hidden_by_fg = True
+            self._hide_all()
+
     def set_dnd_mode(self, enabled: bool) -> None:
         self._dnd_mode = bool(enabled)
         if not self._is_tft_fg:
+            if self._fg_hide_timer.isActive():
+                self._fg_hide_timer.stop()
+            self._fg_pending_hide = False
+            self._overlays_hidden_by_fg = True
             self._hide_all()
 
-    def set_foreground(self, is_fg: bool) -> None:
-        was_fg = self._is_tft_fg
-        self._is_tft_fg = bool(is_fg)
-        if not self._is_tft_fg:
+    def set_foreground(self, is_fg: bool, is_app_fg: bool = False, immediate: bool = False) -> None:
+        new_fg = bool(is_fg)
+        self._is_tft_fg = new_fg
+        if new_fg:
+            was_pending = self._fg_pending_hide
+            if self._fg_hide_timer.isActive():
+                self._fg_hide_timer.stop()
+            self._fg_pending_hide = False
+            if self._overlays_hidden_by_fg or was_pending:
+                self._overlays_hidden_by_fg = False
+                if self.board_grid_visible:
+                    self.refresh_board_grid()
+                if self.pool_enabled and self._last_aug_payload:
+                    self.augment_overlay.show_advice(self.runner.roi.last_window, self._last_aug_payload)
+                if self.pool_enabled and self._last_armory_tags:
+                    self.armory_overlay.show_tags(self.runner.roi.last_window, self._last_armory_tags)
+            return
+
+        # Transitioning to non-TFT foreground: hide immediately on explicit DND/minimize/app-fg or already hidden;
+        # otherwise wait 400ms (2 ticks) so transient UE 5.7/DWM focus flickers never hide+reshow WDA overlays.
+        if immediate or bool(is_app_fg) or self._overlays_hidden_by_fg:
+            if self._fg_hide_timer.isActive():
+                self._fg_hide_timer.stop()
+            self._fg_pending_hide = False
+            self._overlays_hidden_by_fg = True
             self._hide_all()
-        elif not was_fg:
-            if self.board_grid_visible:
-                self.refresh_board_grid()
-            if self.pool_enabled and self._last_aug_payload:
-                self.augment_overlay.show_advice(self.runner.roi.last_window, self._last_aug_payload)
-            if self.pool_enabled and self._last_armory_tags:
-                self.armory_overlay.show_tags(self.runner.roi.last_window, self._last_armory_tags)
+        elif not self._fg_hide_timer.isActive():
+            self._fg_pending_hide = True
+            self._fg_hide_timer.start(400)
 
     def set_shadow_hud_enabled(self, enabled: bool) -> None:
         self.shadow_hud_enabled = bool(enabled)
@@ -1414,7 +1555,8 @@ class HUDManager:
             is_fg = False
         self.set_foreground(is_fg)
         if not self._is_tft_fg_live():
-            self.pool_overlay.hide()
+            if not self._fg_pending_hide and self.pool_overlay.isVisible():
+                self.pool_overlay.hide()
             return
         if self.pool_enabled:
             self.pool_overlay.update_snapshot(summary)
@@ -1423,7 +1565,8 @@ class HUDManager:
 
     def _on_item_advice(self, advice: List[Dict[str, Any]]) -> None:
         if not self._is_tft_fg_live():
-            self.item_hud.hide()
+            if not self._fg_pending_hide and self.item_hud.isVisible():
+                self.item_hud.hide()
             return
         if self.pool_enabled:
             self.item_hud.shadow_hud_active = self.shadow_hud_enabled
@@ -1433,32 +1576,42 @@ class HUDManager:
         has_data = bool(payload.get("choices")) if isinstance(payload, dict) else bool(payload)
         self._last_aug_payload = payload if has_data else None
         if not self._is_tft_fg_live():
-            self.augment_overlay.hide()
+            if not self._fg_pending_hide and self.augment_overlay.isVisible():
+                self.augment_overlay.hide()
             return
         if self.pool_enabled and has_data:
             self.augment_overlay.show_advice(self.runner.roi.last_window, payload)
         else:
-            self.augment_overlay.hide()
+            if self.augment_overlay.isVisible():
+                self.augment_overlay.hide()
 
     def _on_armory_tags(self, tags: list) -> None:
         self._last_armory_tags = list(tags) if tags else []
         if not self._is_tft_fg_live():
-            self.armory_overlay.hide()
+            if not self._fg_pending_hide and self.armory_overlay.isVisible():
+                self.armory_overlay.hide()
             return
         if self.pool_enabled and tags:
             self.armory_overlay.show_tags(self.runner.roi.last_window, tags)
         else:
-            self.armory_overlay.hide()
+            if self.armory_overlay.isVisible():
+                self.armory_overlay.hide()
 
     def _on_scout_report(self, report: Dict[str, Any]) -> None:
         if not self._is_tft_fg_live():
-            self.scout_toast.hide()
+            if not self._fg_pending_hide and self.scout_toast.isVisible():
+                self.scout_toast.hide()
             return
         self.scout_toast.show_report(self.runner.roi.last_window, report)
 
     def _on_shadow_plan(self, payload: Dict[str, Any]) -> None:
-        if not self.shadow_hud_enabled or not self._is_tft_fg_live():
-            self.shadow_hud.hide()
+        if not self.shadow_hud_enabled:
+            if self.shadow_hud.isVisible():
+                self.shadow_hud.hide()
+            return
+        if not self._is_tft_fg_live():
+            if not self._fg_pending_hide and self.shadow_hud.isVisible():
+                self.shadow_hud.hide()
             return
         self.shadow_hud.set_plan(
             payload.get("window") or {},
@@ -1469,5 +1622,8 @@ class HUDManager:
         )
 
     def close_all(self) -> None:
+        if self._fg_hide_timer.isActive():
+            self._fg_hide_timer.stop()
+        self._fg_pending_hide = False
         for ov in self._all_overlays():
             ov.close()

@@ -10,6 +10,7 @@ import mss
 import numpy as np
 
 _tls = threading.local()
+_CAPTURE_LOCK = threading.RLock()
 
 
 def get_mss() -> mss.mss:
@@ -55,32 +56,27 @@ def grab_region_bgr(rect: Sequence[int], reject_black: bool = False) -> Optional
         return None
     for attempt in range(2):
         try:
-            sct = get_mss() if attempt == 0 else reset_mss()
-            v_mon = sct.monitors[0]
-            v_left = int(v_mon["left"])
-            v_top = int(v_mon["top"])
-            v_right = v_left + int(v_mon["width"])
-            v_bottom = v_top + int(v_mon["height"])
+            with _CAPTURE_LOCK:
+                sct = get_mss() if attempt == 0 else reset_mss()
+                v_mon = sct.monitors[0]
+                v_left = int(v_mon["left"])
+                v_top = int(v_mon["top"])
+                v_right = v_left + int(v_mon["width"])
+                v_bottom = v_top + int(v_mon["height"])
 
-            c_left = max(v_left, left)
-            c_top = max(v_top, top)
-            c_right = min(v_right, left + width)
-            c_bottom = min(v_bottom, top + height)
-            c_w = c_right - c_left
-            c_h = c_bottom - c_top
-            exceeds_vmon = (
-                left < v_left
-                or top < v_top
-                or (left + width) > v_right
-                or (top + height) > v_bottom
-            )
-            if c_w <= 0 or c_h <= 0 or (exceeds_vmon and attempt == 0):
-                if attempt == 0:
-                    continue
-                return None
+                c_left = max(v_left, left)
+                c_top = max(v_top, top)
+                c_right = min(v_right, left + width)
+                c_bottom = min(v_bottom, top + height)
+                c_w = c_right - c_left
+                c_h = c_bottom - c_top
+                if c_w <= 0 or c_h <= 0:
+                    if attempt == 0:
+                        continue
+                    return None
 
-            monitor = {"left": c_left, "top": c_top, "width": c_w, "height": c_h}
-            raw = sct.grab(monitor)
+                monitor = {"left": c_left, "top": c_top, "width": c_w, "height": c_h}
+                raw = sct.grab(monitor)
             arr = np.asarray(raw, dtype=np.uint8)
             if arr.size == 0 or arr.ndim != 3 or arr.shape[2] < 3:
                 if attempt == 0:

@@ -405,9 +405,10 @@ class TFTAutoROI:
 
         s = height / 1080.0
         cx = left + width / 2.0
-        row_y_ref = [438.0, 514.0, 594.0, 684.0]
-        row_dx_step = [114.0, 120.5, 130.0, 137.0]
-        row_x_offset = [-42.0, 22.0, -48.0, 26.0]
+        # Live-verified UE 5.7 blue-grid 1080p ref coordinates (fixes +56.1px X drift at (3,6) & +34.0px at (2,6))
+        row_y_ref = [446.8, 517.8, 593.7, 675.3]
+        row_dx_step = [115.1, 118.7, 123.2, 127.9]
+        row_x_offset = [-54.6, 3.0, -58.3, 3.1]
 
         hexes: Dict[Tuple[int, int], Tuple[int, int]] = {}
         for r in range(4):
@@ -423,10 +424,10 @@ class TFTAutoROI:
         """Compute 9 bench slot centers [(sx, sy), ...] (live-verified UE 5.7 Hor+ 1080p ref)."""
         s = height / 1080.0
         cx = left + width / 2.0
-        y = top + (788.0 + self.nudge_y) * s
-        step = 116.0 * s
+        y = top + (780.3 + self.nudge_y) * s
+        step = 116.3 * s
         return [
-            (int(round(cx + (i - 4.0) * step - 68.0 * s + self.nudge_x * s)), int(round(y)))
+            (int(round(cx + (i - 4.0) * step - 66.8 * s + self.nudge_x * s)), int(round(y)))
             for i in range(9)
         ]
 

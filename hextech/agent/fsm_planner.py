@@ -106,6 +106,86 @@ except ImportError:
             return max(cap, free_roll_cap)
         return cap
 
+try:
+    from ..engine.planners import is_item_role_allowed_for_champ
+except ImportError:
+    _FALLBACK_ARTIFACT_ROLES: Dict[str, str] = {
+        normalize_item_key(a["key"]): a["role"] for a in ORNN_ARTIFACTS
+    }
+
+    def is_item_role_allowed_for_champ(
+        champ_key: str,
+        item_key: str,
+        db: MetaTFTDatabase,
+        comp_item_plan: Optional[Any] = None,
+        target_comp: Optional[MetaComp] = None,
+    ) -> Tuple[bool, str]:
+        """Fallback role-fit guard matching Challenger item/role rules when planners helper is unavailable."""
+        ck = normalize_champ_key(str(champ_key or ""))
+        if not ck or ck == "unknown":
+            return False, "unknown_champ"
+        ik = normalize_item_key(str(item_key or ""))
+        if not ik:
+            return True, "empty_item"
+        if is_non_equippable_special_item(ik):
+            return False, "non_equippable"
+        base_ik = ItemCraftPlanner._base_bis_key(ik)
+        if target_comp is not None and getattr(target_comp, "items", None):
+            bis_raw = (target_comp.items or {}).get(ck) or []
+            bis_norm = {
+                ItemCraftPlanner._base_bis_key(normalize_item_key(str(x)))
+                for x in bis_raw
+                if normalize_item_key(str(x))
+            }
+            if base_ik in bis_norm or ik in bis_norm:
+                return True, "explicit_bis"
+        if comp_item_plan is not None:
+            raw_map: Any = None
+            if hasattr(comp_item_plan, "champ_bis") and isinstance(getattr(comp_item_plan, "champ_bis", None), dict):
+                raw_map = comp_item_plan.champ_bis
+            elif isinstance(comp_item_plan, dict):
+                raw_map = (
+                    comp_item_plan.get("champ_bis")
+                    or comp_item_plan.get("per_champ")
+                    or comp_item_plan.get("items")
+                    or comp_item_plan.get("allocations")
+                    or comp_item_plan
+                )
+            if isinstance(raw_map, dict):
+                entry = raw_map.get(ck)
+                raw_lst = (entry.get("items") or entry.get("bis")) if isinstance(entry, dict) else entry
+                if isinstance(raw_lst, (list, tuple, set)):
+                    plan_norm = {
+                        ItemCraftPlanner._base_bis_key(normalize_item_key(str(x)))
+                        for x in raw_lst
+                        if normalize_item_key(str(x))
+                    }
+                    if base_ik in plan_norm or ik in plan_norm:
+                        return True, "explicit_bis"
+        if "emblem" in ik:
+            incompat_fn = getattr(db, "champ_has_incompatible_trait", None)
+            if callable(incompat_fn) and incompat_fn(ck, ik):
+                return False, "emblem_incompatible"
+            return True, "emblem_compatible"
+        if ik in BASE_COMPONENTS_VI or ik in TACTICIAN_ITEMS or ik in ("thiefsgloves", "thiefsglovesradiant"):
+            return True, "flex_or_component"
+        i_role = ITEM_ROLE_MAP.get(base_ik) or _FALLBACK_ARTIFACT_ROLES.get(ik) or ""
+        ch = db.champions.get(ck) if db is not None else None
+        u_role = (ch.role if ch else "") or ""
+        if not i_role or i_role == "flex" or not u_role or i_role == u_role:
+            return True, "role_match"
+        if u_role == "tank":
+            return (i_role == "tank"), f"tank_vs_{i_role}"
+        if u_role == "bruiser":
+            return (i_role in ("bruiser", "ad", "tank")), f"bruiser_vs_{i_role}"
+        if u_role == "ad":
+            return (i_role == "ad"), f"ad_vs_{i_role}"
+        if u_role == "ap":
+            if is_frontline_champ(ck, db):
+                return (i_role in ("ap", "bruiser", "tank")), f"ap_bruiser_vs_{i_role}"
+            return (i_role == "ap"), f"ap_vs_{i_role}"
+        return True, "default"
+
 from ..vision.scanners import BoardVisionScanner
 from .actions import ActionInvariantValidator, ActionType, AgentAction
 from .som_grounder import SetOfMarksGrounder
@@ -358,6 +438,28 @@ class TacticalFSMPlanner:
         score += self._trait_synergy_delta(board_without, uk, comp_traits, directives=directives)
         return score
 
+    def _is_item_role_allowed(
+        self,
+        champ_key: str,
+        item_key: str,
+        comp_item_plan: Optional[Any] = None,
+        target_comp: Optional[MetaComp] = None,
+        allow_emergency_bruiser_on_tank: bool = False,
+    ) -> bool:
+        plan_arg = comp_item_plan if hasattr(comp_item_plan, "champ_bis") else None
+        try:
+            res = is_item_role_allowed_for_champ(
+                champ_key,
+                item_key,
+                self.db,
+                comp_item_plan=plan_arg,
+                target_comp=target_comp,
+                allow_emergency_bruiser_on_tank=allow_emergency_bruiser_on_tank,
+            )
+        except TypeError:
+            res = is_item_role_allowed_for_champ(champ_key, item_key, self.db)
+        return bool(res[0]) if isinstance(res, tuple) else bool(res)
+
     def _find_best_unit_for_item(
         self,
         board: Dict[str, Dict[str, Any]],
@@ -371,8 +473,12 @@ class TacticalFSMPlanner:
         max_fallback_star: int = 3,
         target_comp: Optional[MetaComp] = None,
         prefer_non_carry: bool = False,
+        item_cooldown_locs: Optional[Set[Tuple[str, Any]]] = None,
+        comp_item_plan: Optional[Any] = None,
+        allow_emergency_bruiser_on_tank: bool = False,
+        bypass_role_guard: bool = False,
     ) -> Optional[Tuple[int, int]]:
-        """Find the best board unit (rc) eligible to receive an item or 2-component craft."""
+        """Find the best verified board unit (rc) eligible to receive an item or 2-component craft."""
         if item_key and is_non_equippable_special_item(item_key):
             return None
         norm_ik = normalize_item_key(item_key) if item_key else ""
@@ -384,6 +490,7 @@ class TacticalFSMPlanner:
         prefer_low_value = bool(prefer_non_carry or is_tactician)
         item_role = (ITEM_ROLE_MAP.get(base_ik) or artifact_roles.get(norm_ik) or "") if norm_ik else ""
         want_ck = normalize_champ_key(champ_key) if champ_key else ""
+        item_cd = item_cooldown_locs or set()
 
         comp_items_norm: Dict[str, Set[str]] = {}
         if target_comp is not None and getattr(target_comp, "items", None):
@@ -395,11 +502,51 @@ class TacticalFSMPlanner:
                         for x in bis_i
                         if normalize_item_key(x)
                     }
+        plan_items_norm: Dict[str, Set[str]] = {}
+        if comp_item_plan is not None:
+            raw_plan_map: Any = None
+            if hasattr(comp_item_plan, "champ_bis") and isinstance(getattr(comp_item_plan, "champ_bis", None), dict):
+                raw_plan_map = comp_item_plan.champ_bis
+            elif isinstance(comp_item_plan, dict):
+                raw_plan_map = (
+                    comp_item_plan.get("champ_bis")
+                    or comp_item_plan.get("per_champ")
+                    or comp_item_plan.get("items")
+                    or comp_item_plan.get("allocations")
+                    or comp_item_plan
+                )
+            if isinstance(raw_plan_map, dict):
+                for ck_p, bis_p in raw_plan_map.items():
+                    nck_p = normalize_champ_key(str(ck_p))
+                    if not nck_p:
+                        continue
+                    raw_lst_p = (
+                        bis_p.get("items") or bis_p.get("bis")
+                        if isinstance(bis_p, dict)
+                        else bis_p
+                    )
+                    if isinstance(raw_lst_p, (list, tuple, set)):
+                        norm_p = {
+                            ItemCraftPlanner._base_bis_key(normalize_item_key(str(x)))
+                            for x in raw_lst_p
+                            if normalize_item_key(str(x))
+                        }
+                        if norm_p:
+                            plan_items_norm.setdefault(nck_p, set()).update(norm_p)
 
         incompat_fn = getattr(self.db, "champ_has_incompatible_trait", None)
         exact: List[Tuple[Tuple[int, int, int], Tuple[int, int]]] = []
         fallback: List[Tuple[Tuple[int, int, int, int, int], Tuple[int, int]]] = []
         for rc_str, u in board.items():
+            r_s, c_s = rc_str.split(",")
+            rc = (int(r_s), int(c_s))
+            uk = normalize_champ_key(u.get("key", ""))
+            # Hard-skip unverified & unknown board units AND target-scoped item cooldown hexes!
+            if not uk or uk == "unknown" or u.get("identity_verified", True) is False:
+                continue
+            if item_cd and (("board", rc) in item_cd or ("board", rc_str) in item_cd):
+                continue
+
             raw_items = u.get("items") or []
             norm_items = [normalize_item_key(x) for x in raw_items if normalize_item_key(x)]
             norm_bases = [ItemCraftPlanner._base_bis_key(x) for x in norm_items]
@@ -415,9 +562,6 @@ class TacticalFSMPlanner:
             if len(norm_items) >= 3 and not has_matching_loose:
                 continue
 
-            r_s, c_s = rc_str.split(",")
-            rc = (int(r_s), int(c_s))
-            uk = normalize_champ_key(u.get("key", ""))
             star = int(u.get("star", 1))
             cost = self._champ_cost(uk)
 
@@ -434,19 +578,31 @@ class TacticalFSMPlanner:
             if base_ik in ("bluebuff", "spearofshojin"):
                 other_mana = "spearofshojin" if base_ik == "bluebuff" else "bluebuff"
                 if other_mana in norm_bases:
-                    u_bis = comp_items_norm.get(uk, set())
+                    u_bis = comp_items_norm.get(uk, set()) | plan_items_norm.get(uk, set())
                     if not ("bluebuff" in u_bis and "spearofshojin" in u_bis):
                         continue
 
             # Tactician items / prefer_non_carry: NEVER place on Main Carry / Main Tank with explicit BIS!
             if prefer_low_value:
-                if uk in comp_items_norm:
+                if uk in comp_items_norm or uk in plan_items_norm:
                     continue
                 in_tgt_lv = 1 if uk in target_set else 0
                 fallback.append(((has_matching_loose, in_tgt_lv, -cost, -star, -len(norm_items)), rc))
                 continue
 
+            u_explicit_bis = comp_items_norm.get(uk, set()) | plan_items_norm.get(uk, set())
+            is_explicit_bis = bool(base_ik and (base_ik in u_explicit_bis or norm_ik in u_explicit_bis))
+
             if want_ck and uk == want_ck:
+                if item_key and not is_explicit_bis and not bypass_role_guard:
+                    if not self._is_item_role_allowed(
+                        uk,
+                        item_key,
+                        comp_item_plan=comp_item_plan,
+                        target_comp=target_comp,
+                        allow_emergency_bruiser_on_tank=allow_emergency_bruiser_on_tank,
+                    ):
+                        continue
                 exact.append(((has_matching_loose, star, cost), rc))
             else:
                 if non_target_holder_only:
@@ -454,6 +610,15 @@ class TacticalFSMPlanner:
                         continue
                 if star > max_fallback_star:
                     continue
+                if item_key and not bypass_role_guard:
+                    if not self._is_item_role_allowed(
+                        uk,
+                        item_key,
+                        comp_item_plan=comp_item_plan,
+                        target_comp=target_comp,
+                        allow_emergency_bruiser_on_tank=allow_emergency_bruiser_on_tank,
+                    ):
+                        continue
                 ch = self.db.champions.get(uk)
                 u_role = ch.role if ch else ""
                 role_match = 0
@@ -467,7 +632,7 @@ class TacticalFSMPlanner:
                     elif item_role == "ad" and u_role == "bruiser":
                         role_match = 1
                 in_tgt = 1 if uk in target_set else 0
-                fallback.append(((has_matching_loose, role_match, in_tgt, star, cost), rc))
+                fallback.append(((role_match, has_matching_loose, in_tgt, star, cost), rc))
         if prefer_low_value:
             if fallback:
                 fallback.sort(key=lambda x: x[0], reverse=True)
@@ -523,6 +688,10 @@ class TacticalFSMPlanner:
         free_roll_used_stage: str = "",
         round_mirrors_done: int = 0,
         swap_cooldowns: Optional[Set[Tuple[Tuple[int, int], Tuple[int, int]]]] = None,
+        unit_bars_xy: Optional[Sequence[Sequence[int]]] = None,
+        orb_fail_counts: Optional[Dict[Any, int]] = None,
+        item_cooldown_locs: Optional[Set[Tuple[str, Any]]] = None,
+        comp_item_plan: Optional[Any] = None,
     ) -> List[AgentAction]:
         state_dict = state.to_dict()
         stage = str(state_dict.get("stage") or "2-1")
@@ -695,8 +864,7 @@ class TacticalFSMPlanner:
                 orbit_kwargs["tactician_speed"] = float(ctx["tactician_speed"])
             if ctx.get("prev_orbit_dir") is not None:
                 orbit_kwargs["prev_orbit_dir"] = int(ctx["prev_orbit_dir"])
-            if ctx.get("latency_s") is not None:
-                orbit_kwargs["latency_s"] = float(ctx["latency_s"])
+            orbit_kwargs["latency_s"] = float(ctx.get("latency_s") or 0.14)
             try:
                 orbit_res = orbit_fn(tac, tgt, center, obs, **orbit_kwargs)
             except TypeError:
@@ -1334,17 +1502,82 @@ class TacticalFSMPlanner:
                 "blue": "Hộp Trang Bị",
                 "silver": "Hộp Báu Vật",
             }
+            board_hexes_map = win.get("board_hexes") or {}
+            occ_hex_pts: List[Tuple[int, int]] = []
+            for rc_str_o in board.keys():
+                try:
+                    ro, co = map(int, rc_str_o.split(","))
+                    hpt = board_hexes_map.get((ro, co))
+                    if hpt:
+                        occ_hex_pts.append((int(hpt[0]), int(hpt[1])))
+                except (TypeError, ValueError):
+                    continue
+            walk_target_fn = getattr(BoardVisionScanner, "compute_orb_walk_target", None)
+            sc_orb_p = max(0.35, float(win.get("scale") or 1.0))
+
             prev_pt: Optional[Tuple[int, int]] = (
                 (int(tactician_xy[0]), int(tactician_xy[1])) if tactician_xy is not None else None
             )
             for orb_idx, (ox, oy, otier) in enumerate(ordered_orbs):
+                fail_cnt = 0
+                if orb_fail_counts:
+                    fail_cnt = int(
+                        orb_fail_counts.get(
+                            (ox // 48, oy // 48),
+                            orb_fail_counts.get((ox, oy), 0),
+                        )
+                        or 0
+                    )
+                if callable(walk_target_fn):
+                    raw_cxy, raw_near = walk_target_fn(
+                        (ox, oy),
+                        prev_pt,
+                        unit_bars_xy,
+                        occ_hex_pts,
+                        win,
+                        attempt=fail_cnt,
+                    )
+                    click_xy = (int(round(raw_cxy[0])), int(round(raw_cxy[1])))
+                    near_unit = bool(raw_near)
+                else:
+                    near_rad = 62.0 * sc_orb_p
+                    near_unit = False
+                    for bar in (unit_bars_xy or []):
+                        if len(bar) >= 2 and math.hypot(ox - float(bar[0]), oy - (float(bar[1]) + 48.0 * sc_orb_p)) <= near_rad:
+                            near_unit = True
+                            break
+                    if not near_unit:
+                        for hx, hy in occ_hex_pts:
+                            if math.hypot(ox - hx, oy - hy) <= near_rad:
+                                near_unit = True
+                                break
+                    if near_unit or fail_cnt >= 1:
+                        if prev_pt is not None and math.hypot(ox - prev_pt[0], oy - prev_pt[1]) >= 12.0 * sc_orb_p:
+                            base_ang = math.atan2(oy - prev_pt[1], ox - prev_pt[0])
+                        else:
+                            base_ang = 0.0
+                        ang = base_ang + (fail_cnt * 1.31)
+                        overshoot = 64.0 * sc_orb_p
+                        cx_w = int(round(ox + math.cos(ang) * overshoot))
+                        cy_w = int(round(oy + math.sin(ang) * overshoot))
+                        orect = win.get("orb_scan_rect")
+                        if orect and len(orect) == 4:
+                            cx_w = max(int(orect[0]) + 16, min(int(orect[0]) + int(orect[2]) - 16, cx_w))
+                            cy_w = max(int(orect[1]) + 16, min(int(orect[1]) + int(orect[3]) - 16, cy_w))
+                        click_xy = (cx_w, cy_w)
+                    else:
+                        click_xy = (ox, oy)
+
                 orb_params: Dict[str, Any] = {
                     "xy": (ox, oy),
+                    "click_xy": click_xy,
+                    "near_unit": near_unit,
+                    "orb_attempt": fail_cnt,
                     "orb_idx": orb_idx,
                     "orb_tier": otier,
                 }
                 if prev_pt is not None:
-                    orb_params["walk_dist_px"] = int(round(math.hypot(ox - prev_pt[0], oy - prev_pt[1])))
+                    orb_params["walk_dist_px"] = int(round(math.hypot(click_xy[0] - prev_pt[0], click_xy[1] - prev_pt[1])))
                     if orb_idx == 0 and tactician_xy is not None:
                         orb_params["tactician_xy"] = (int(tactician_xy[0]), int(tactician_xy[1]))
                 t_name = tier_label_map.get(otier, "Hộp Báu Vật")
@@ -1357,7 +1590,7 @@ class TacticalFSMPlanner:
                         reason="Ưu tiên nhặt hết gói đồ/vàng rơi trên sàn trước khi ghép đồ & mua tướng",
                     )
                 )
-                prev_pt = (ox, oy)
+                prev_pt = click_xy
 
             # Helper: pick Main Carry (or strongest board target / Main Tank) for targeted consumables (Lucky Item Chest, Masterwork Upgrade)
             def _pick_board_consumable_target(require_craftable_item: bool = False) -> Optional[Tuple[Tuple[int, int], str]]:
@@ -1369,7 +1602,7 @@ class TacticalFSMPlanner:
                 best_cand: Optional[Tuple[Tuple[int, int, int, int, int, int], Tuple[int, int], str]] = None
                 for rc_str_c, u_c in board.items():
                     uk_c = normalize_champ_key(u_c.get("key", ""))
-                    if not uk_c or uk_c == "unknown":
+                    if not uk_c or uk_c == "unknown" or u_c.get("identity_verified", True) is False:
                         continue
                     u_it_c = [normalize_item_key(x) for x in (u_c.get("items") or []) if normalize_item_key(x)]
                     if require_craftable_item:
@@ -1612,7 +1845,7 @@ class TacticalFSMPlanner:
                     swap_in_cands: List[Tuple[float, int, int, int, int, Dict[str, Any], str, Dict[str, Any]]] = []
                     for _, b_idx, bench_u in bench_candidates:
                         bk = normalize_champ_key(bench_u.get("key", ""))
-                        if not bk or bk == "unknown":
+                        if not bk or bk == "unknown" or bench_u.get("identity_verified", True) is False:
                             continue
                         b_star = max(1, int(bench_u.get("star", 1)))
                         b_slots = self._unit_team_slots(bench_u, directives)
@@ -1634,7 +1867,7 @@ class TacticalFSMPlanner:
                             uk = normalize_champ_key(board_u.get("key", ""))
                             u_star = max(1, int(board_u.get("star", 1)))
                             u_items = board_u.get("items") or []
-                            if not uk or uk == "unknown" or u_star >= 3:
+                            if not uk or uk == "unknown" or board_u.get("identity_verified", True) is False or u_star >= 3:
                                 continue
                             u_slots = self._unit_team_slots(board_u, directives)
                             if used_board_slots - u_slots + b_slots > max_board:
@@ -2203,7 +2436,7 @@ class TacticalFSMPlanner:
                             )
                         )
 
-            # D7) Craft BIS Pairs & Equip Completed Items (C2 physical slots + H5 loose-component collision guard + Pandora discipline)
+            # D7) Craft BIS Pairs & Equip Completed Items (C2 physical slots + H5 loose-component collision guard + Pandora/role discipline)
             owned_board_champs = [u.get("key", "") for u in board.values()]
             try:
                 craft_advice = self.item_planner.get_item_craft_advice(
@@ -2216,20 +2449,36 @@ class TacticalFSMPlanner:
                     stage=stage,
                     board_units=board,
                     thief_gloves_priority=bool(getattr(directives, "thief_gloves_priority", False)),
+                    slam_all_items=bool(directives.slam_all_items),
+                    comp_item_plan=comp_item_plan,
                 )
             except TypeError:
-                craft_advice = self.item_planner.get_item_craft_advice(
-                    item_bench,
-                    target_comp,
-                    owned_board_champs,
-                    state.equipped_counts,
-                    pandora_items=eff_pandora,
-                    hp=hp,
-                    stage=stage,
-                )
+                try:
+                    craft_advice = self.item_planner.get_item_craft_advice(
+                        item_bench,
+                        target_comp,
+                        owned_board_champs,
+                        state.equipped_counts,
+                        pandora_items=eff_pandora,
+                        hp=hp,
+                        stage=stage,
+                        board_units=board,
+                        thief_gloves_priority=bool(getattr(directives, "thief_gloves_priority", False)),
+                        slam_all_items=bool(directives.slam_all_items),
+                    )
+                except TypeError:
+                    craft_advice = self.item_planner.get_item_craft_advice(
+                        item_bench,
+                        target_comp,
+                        owned_board_champs,
+                        state.equipped_counts,
+                        pandora_items=eff_pandora,
+                        hp=hp,
+                        stage=stage,
+                    )
             for adv in craft_advice:
                 adv_tag = str(adv.get("tag") or "")
-                if adv_tag == "PANDORA" or not adv.get("item_key"):
+                if adv_tag in ("PANDORA", "GIỮ MẢNH") or not adv.get("item_key"):
                     continue
                 if eff_pandora and adv_tag == "GIỮ MÁU" and hp > PANDORA_PANIC_HP:
                     continue
@@ -2237,23 +2486,30 @@ class TacticalFSMPlanner:
                     continue
 
                 is_temp_hold = adv_tag in ("GIỮ ĐỒ", "TẠM GIỮ")
-                if eff_pandora and is_temp_hold:
-                    # Never lock BIS of an unowned 4-5g carry onto another target_set unit under Pandora!
+                if is_temp_hold:
+                    # NEVER permanently slam unowned carry BIS onto a core comp unit / Tank!
                     # Only allow temporary holding on non-target 1★ fodder (or non-target <=2★ when Magnetic Remover is ready & HP <= 55).
                     allow_fb = True
                     non_target_fb_only = True
                     max_fb_star = 2 if (has_remover_bench and hp <= 55) else 1
+                elif adv_tag == "GHÉP BIS":
+                    # Never blanket-bypass exact recipient on "GHÉP BIS" at Stage 4+ — only fallback on <=25 HP panic!
+                    allow_fb = (hp <= 25)
+                    non_target_fb_only = False
+                    max_fb_star = 3
                 elif eff_pandora:
-                    allow_fb = (adv_tag == "LẮP ĐỒ") or (hp <= PANDORA_PANIC_HP) or directives.slam_all_items
+                    allow_fb = (adv_tag == "LẮP ĐỒ") or (hp <= PANDORA_PANIC_HP) or bool(directives.slam_all_items)
                     non_target_fb_only = False
                     max_fb_star = 3
                 else:
-                    allow_fb = is_temp_hold or (adv_tag == "LẮP ĐỒ") or (stage_num >= 4) or directives.slam_all_items
+                    allow_fb = (adv_tag == "LẮP ĐỒ") or (hp <= 25) or bool(directives.slam_all_items)
                     non_target_fb_only = False
                     max_fb_star = 3
 
                 adv_ik_norm = normalize_item_key(str(adv.get("item_key") or ""))
-                prefer_non_carry_adv = adv_ik_norm in TACTICIAN_ITEMS
+                prefer_non_carry_adv = bool(adv.get("prefer_non_carry")) or (adv_ik_norm in TACTICIAN_ITEMS)
+                allow_emerg_bruiser_adv = (hp <= 25 or stage_num >= 5)
+                bypass_role_adv = (adv_tag == "HẠ ĐO VÁN +2XP") or (bool(directives.slam_all_items) and adv_ik_norm in BASE_COMPONENTS_VI)
                 comps = adv.get("components") or []
                 if len(comps) == 2:
                     c1, c2 = normalize_item_key(comps[0]), normalize_item_key(comps[1])
@@ -2269,6 +2525,10 @@ class TacticalFSMPlanner:
                         max_fallback_star=max_fb_star,
                         target_comp=target_comp,
                         prefer_non_carry=prefer_non_carry_adv,
+                        item_cooldown_locs=item_cooldown_locs,
+                        comp_item_plan=comp_item_plan,
+                        allow_emergency_bruiser_on_tank=allow_emerg_bruiser_adv,
+                        bypass_role_guard=bypass_role_adv,
                     )
                     if target_rc is None:
                         continue
@@ -2346,6 +2606,10 @@ class TacticalFSMPlanner:
                         max_fallback_star=max_fb_star,
                         target_comp=target_comp,
                         prefer_non_carry=prefer_non_carry_adv,
+                        item_cooldown_locs=item_cooldown_locs,
+                        comp_item_plan=comp_item_plan,
+                        allow_emergency_bruiser_on_tank=allow_emerg_bruiser_adv,
+                        bypass_role_guard=bypass_role_adv,
                     )
                     if target_rc is None:
                         continue
@@ -2459,7 +2723,11 @@ class TacticalFSMPlanner:
                             allow_swap_spec = False
                         elif src_u.get("identity_verified", True) is False:
                             allow_swap_spec = False
-                        elif dst_u is not None and dst_u.get("identity_verified", True) is False and not is_viol:
+                        elif dst_u is not None and (
+                            dst_u.get("identity_verified", True) is False
+                            or not dst_key
+                            or dst_key == "unknown"
+                        ):
                             allow_swap_spec = False
                         elif not self._is_row_compatible(src_key, dst_rc[0], src_items_d8):
                             allow_swap_spec = False
@@ -2588,8 +2856,8 @@ class TacticalFSMPlanner:
                                 if dst_rank >= cur_rank:
                                     continue
                             else:
-                                # Don't blindly swap with an unverified hex unless rescuing a verified unit from a wrong row
-                                if dst_u.get("identity_verified", True) is False and not is_wrong_row:
+                                # NEVER swap onto an occupied unverified or unknown hex!
+                                if dst_u.get("identity_verified", True) is False or not dst_uk or dst_uk == "unknown":
                                     continue
                                 # Don't kick another unit out of its own desired hex
                                 if dst_uk and champ_to_desired_hex.get(dst_uk) == want_rc:

@@ -15,6 +15,12 @@ from PySide6.QtCore import QObject, Signal
 
 from ..agent import PLANNING_ONLY_ACTIONS, ActionType, AgentAction, ClosedLoopExecutor, SetOfMarksGrounder, TacticalFSMPlanner
 from ..config import BotConfig
+
+try:
+    from ..config import load_comp_item_plans, save_comp_item_plans
+except ImportError:
+    load_comp_item_plans = None  # type: ignore[assignment]
+    save_comp_item_plans = None  # type: ignore[assignment]
 from ..data.event_stream import TFTLogEventStream
 from ..data.game_constants import BASE_COMPONENTS_VI, CONSUMABLE_KEYS, normalize_champ_key, normalize_item_key, strip_accents
 from ..data.metatft_sync import MetaComp, MetaTFTDatabase
@@ -45,6 +51,11 @@ try:
     from .planners import is_frontline_champ
 except ImportError:
     is_frontline_champ = None  # type: ignore[assignment]
+
+try:
+    from .planners import CompItemPlan
+except ImportError:
+    CompItemPlan = None  # type: ignore[assignment,misc]
 
 try:
     from ..vision.scanners import AugmentModalScanner
@@ -232,18 +243,34 @@ class BotRunner(QObject):
         self._carousel_active_start_ts: float = 0.0
         self._carousel_active_stage_num: int = 0
         self._carousel_last_target_key: str = ""
+        self._carousel_scan_frame_idx: int = 0
+        self._carousel_est_latency_s: float = 0.16
+        self._carousel_last_scan_s: float = 0.0
+        self._carousel_prehovered: bool = False
+        self._carousel_last_nav_res: Optional[Dict[str, Any]] = None
+        self._carousel_scorer_ref: Any = None
+        self._carousel_scorer_params: List[inspect.Parameter] = []
+        self._carousel_scorer_has_varkw: bool = False
         self._auto_started_by_xa: bool = False
         self._lobby_exit_streak: int = 0
         self._round_timer_s: Optional[int] = None
+        self._round_timer_ts: float = 0.0
         self._overall_win_chance: float = 50.0
         self._pivots_used: int = 0
         self._last_fg_pair: Optional[Tuple[bool, bool]] = None
+        self._last_tft_fg_ts: float = 0.0
+        self._fg_loss_streak: int = 0
         self._tft_regained_fg_ts: float = 0.0
         self._latest_orbs_xy: List[Any] = []
         self._latest_tactician_xy: Optional[Tuple[int, int]] = None
+        self._latest_tactician_ts: float = 0.0
+        self._latest_unit_bars: List[Tuple[int, int, int, int]] = []
         self._last_orb_target_xy: Optional[Tuple[int, int]] = None
         self._orb_stage_key: str = ""
-        self._orb_prev_frame: List[Tuple[int, int]] = []
+        self._orb_prev_frame: List[Tuple[int, int, str, float, float, int]] = []
+        self._orb_vfx_suppress_until: float = 0.0
+        self._orb_fail_counts: Dict[Tuple[int, int], int] = {}
+        self._orb_pending_confirm: bool = False
         self._orb_click_counts: Dict[Tuple[int, int], int] = {}
         self._orb_suppress_until: Dict[Tuple[int, int], float] = {}
         self._orb_blacklist: List[Tuple[int, int]] = []
@@ -279,13 +306,20 @@ class BotRunner(QObject):
         self._user_clicked_aug_idx: Optional[int] = None
 
         self._carousel_lock = threading.RLock()
+        self._status_emit_lock = threading.Lock()
+        self._last_emitted_status: Optional[Dict[str, Any]] = None
+        self._last_status_emit_ts: float = 0.0
         self.target_champs: List[str] = []
         self.active_comp: Optional[MetaComp] = None
+        self.active_item_plan: Optional[Any] = None
+        self._active_item_plan_had_meta_items: bool = False
+        self._last_seen_human_drag_ts: float = 0.0
         self.current_gold: Optional[int] = None
         self.current_level: int = 1
         self.detected_board_hexes: List[Tuple[int, int]] = []
         self._last_shop_keys: List[Optional[str]] = [None] * 5
         self._registered_hotkeys: List[Any] = []
+        self._refresh_carousel_scorer_sig()
 
     def emit_log(self, msg: str) -> None:
         self.log_signal.emit(msg)
@@ -308,6 +342,10 @@ class BotRunner(QObject):
             self._carousel_last_mode = ""
             self._carousel_last_log_ts = 0.0
             self._carousel_last_target_key = ""
+            self._carousel_scan_frame_idx = 0
+            self._carousel_last_scan_s = 0.0
+            self._carousel_prehovered = False
+            self._carousel_last_nav_res = None
             self._carousel_active_start_ts = float(start_ts) if start_ts is not None else 0.0
             self._carousel_active_stage_num = int(stage_num) if stage_num is not None else 0
             if self.carousel_tracker is not None and callable(getattr(self.carousel_tracker, "reset", None)):
@@ -365,16 +403,29 @@ class BotRunner(QObject):
         with self._orb_lock:
             self._latest_orbs_xy = []
             self._latest_tactician_xy = None
+            self._latest_tactician_ts = 0.0
+            self._latest_unit_bars = []
             self._last_orb_target_xy = None
             self._orb_stage_key = ""
             self._orb_prev_frame = []
+            self._orb_vfx_suppress_until = 0.0
+            self._orb_fail_counts.clear()
+            self._orb_pending_confirm = False
             self._orb_click_counts.clear()
             self._orb_suppress_until.clear()
             self._orb_blacklist.clear()
         self._latest_agent_plan = []
         self._reset_carousel_runtime()
+        self._carousel_est_latency_s = 0.16
         self._lobby_exit_streak = 0
         self._round_timer_s = None
+        self._round_timer_ts = 0.0
+        self._last_seen_human_drag_ts = (
+            float(getattr(self.event_stream, "last_drag_ts", 0.0) or 0.0) if keep_log_stream else 0.0
+        )
+        with self._status_emit_lock:
+            self._last_emitted_status = None
+            self._last_status_emit_ts = 0.0
         self._overall_win_chance = 50.0
         self._pivots_used = 0
         self._round_swaps_done = 0
@@ -420,11 +471,144 @@ class BotRunner(QObject):
                 with self.state._lock:
                     self.state.target_champs = list(self.target_champs)
 
+    def _refresh_carousel_scorer_sig(self) -> None:
+        """Cache inspect.signature(self.item_planner.score_carousel_candidates) once (avoids per-frame introspection)."""
+        scorer = getattr(self.item_planner, "score_carousel_candidates", None)
+        if not callable(scorer):
+            self._carousel_scorer_ref = None
+            self._carousel_scorer_params = []
+            self._carousel_scorer_has_varkw = False
+            return
+        raw_fn = getattr(scorer, "__func__", scorer)
+        if raw_fn is self._carousel_scorer_ref and self._carousel_scorer_params:
+            return
+        try:
+            sig = inspect.signature(scorer)
+            params = list(sig.parameters.values())
+            self._carousel_scorer_ref = raw_fn
+            self._carousel_scorer_params = params
+            self._carousel_scorer_has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+        except (TypeError, ValueError):
+            self._carousel_scorer_ref = raw_fn
+            self._carousel_scorer_params = []
+            self._carousel_scorer_has_varkw = True
+
+    def _resolve_comp_item_plan(self, comp: Optional[MetaComp], persist: bool = True) -> Optional[Any]:
+        """Load persisted CompItemPlan for `comp` (reusing pinned non-empty champ_bis) or build & save a fresh one."""
+        if comp is None or CompItemPlan is None:
+            return None
+        strict_bis = bool(getattr(self.cfg, "strict_bis_crafting", True))
+        make_id_fn = getattr(CompItemPlan, "make_comp_id", None) or getattr(CompItemPlan, "comp_id_for", None)
+        cid_candidates: List[str] = []
+        if callable(make_id_fn):
+            try:
+                cid_m = str(make_id_fn(comp) or "").strip()
+                if cid_m:
+                    cid_candidates.append(cid_m)
+            except Exception:
+                pass
+        for raw_c in (
+            getattr(comp, "cluster_key", ""),
+            getattr(comp, "cluster_id", ""),
+            getattr(comp, "title", ""),
+        ):
+            s_c = str(raw_c or "").strip()
+            if s_c and s_c not in cid_candidates:
+                cid_candidates.append(s_c)
+        primary_cid = cid_candidates[0] if cid_candidates else ""
+
+        saved_plans: Dict[str, Any] = {}
+        if callable(load_comp_item_plans):
+            try:
+                loaded_all = load_comp_item_plans()
+                if isinstance(loaded_all, dict):
+                    saved_plans = dict(loaded_all)
+            except Exception:
+                saved_plans = {}
+
+        for cand_id in cid_candidates:
+            saved_raw = saved_plans.get(cand_id)
+            if saved_raw is None:
+                continue
+            loaded_plan: Optional[Any] = None
+            try:
+                if isinstance(saved_raw, CompItemPlan):
+                    loaded_plan = saved_raw
+                elif isinstance(saved_raw, dict):
+                    from_dict_fn = getattr(CompItemPlan, "from_dict", None)
+                    if callable(from_dict_fn):
+                        loaded_plan = from_dict_fn(saved_raw)
+                    else:
+                        loaded_plan = CompItemPlan(**saved_raw)
+            except Exception:
+                loaded_plan = None
+            if loaded_plan is not None and bool(getattr(loaded_plan, "champ_bis", None)):
+                if hasattr(loaded_plan, "strict_bis_only"):
+                    loaded_plan.strict_bis_only = strict_bis
+                return loaded_plan
+
+        from_meta_fn = getattr(CompItemPlan, "from_meta_comp", None)
+        if not callable(from_meta_fn):
+            return None
+        try:
+            built = from_meta_fn(comp, self.db, strict_bis_only=strict_bis)
+        except TypeError:
+            try:
+                built = from_meta_fn(comp, self.db)
+            except Exception:
+                return None
+        except Exception:
+            return None
+
+        save_cid = str(getattr(built, "comp_id", "") or primary_cid).strip()
+        if persist and save_cid and bool(getattr(built, "champ_bis", None)) and callable(save_comp_item_plans):
+            try:
+                to_dict_fn = getattr(built, "to_dict", None)
+                saved_plans[save_cid] = to_dict_fn() if callable(to_dict_fn) else built
+                save_comp_item_plans(saved_plans)
+            except Exception:
+                pass
+        return built
+
+    def _refresh_active_item_plan(self, comp: Optional[MetaComp], persist: bool = True) -> Optional[Any]:
+        plan = self._resolve_comp_item_plan(comp, persist=persist)
+        had_items = bool(comp is not None and getattr(comp, "items", None))
+        with self._targets_lock:
+            if comp is None:
+                self.active_item_plan = None
+                self._active_item_plan_had_meta_items = False
+            elif self.active_comp is comp:
+                self.active_item_plan = plan
+                self._active_item_plan_had_meta_items = had_items
+        return plan
+
+    def _get_active_item_plan_snapshot(self, comp_snap: Optional[MetaComp] = None) -> Optional[Any]:
+        with self._targets_lock:
+            comp_ref = comp_snap if comp_snap is not None else self.active_comp
+            plan = self.active_item_plan
+            had_meta = self._active_item_plan_had_meta_items
+            is_active = comp_ref is not None and self.active_comp is comp_ref
+        if (
+            is_active
+            and comp_ref is not None
+            and CompItemPlan is not None
+            and (
+                plan is None
+                or (bool(getattr(comp_ref, "items", None)) and not had_meta)
+            )
+        ):
+            plan = self._refresh_active_item_plan(comp_ref, persist=True)
+        return plan
+
     def set_targets(self, champs: List[str], comp: Optional[MetaComp] = None) -> None:
         clean = [normalize_champ_key(c) for c in champs if c]
+        item_plan = self._resolve_comp_item_plan(comp, persist=True) if comp is not None else None
+        had_meta_items = bool(comp is not None and getattr(comp, "items", None))
         with self._targets_lock:
             self.target_champs = clean
             self.active_comp = comp
+            self.active_item_plan = item_plan
+            self._active_item_plan_had_meta_items = had_meta_items
         with self.state._lock:
             self.state.target_champs = list(clean)
             self.state.target_comp_title = comp.title if comp else "Đội hình tự chọn"
@@ -517,10 +701,14 @@ class BotRunner(QObject):
     def apply_pivoted_comp(self, new_comp: MetaComp, reason: str = "") -> None:
         """Atomically apply a pivoted MetaComp (Augment or Auto-Flex), resetting stale positioning/override state."""
         cfg_changed = False
+        has_meta_items_now = bool(getattr(new_comp, "items", None))
+        init_item_plan = self._resolve_comp_item_plan(new_comp, persist=has_meta_items_now)
         with self._targets_lock:
             clean_champs = [normalize_champ_key(c) for c in (new_comp.champs or []) if c]
             self.active_comp = new_comp
             self.target_champs = clean_champs
+            self.active_item_plan = init_item_plan
+            self._active_item_plan_had_meta_items = has_meta_items_now
             if self.play_style_override != "auto" or getattr(self.cfg, "play_style_override", "auto") != "auto":
                 cfg_changed = True
             self.play_style_override = "auto"
@@ -540,7 +728,7 @@ class BotRunner(QObject):
                 self.cfg.save()
             except Exception:
                 pass
-        if not getattr(new_comp, "positioning", None):
+        if not getattr(new_comp, "positioning", None) or not getattr(new_comp, "items", None):
             def _bg_fetch_details(comp_obj: MetaComp = new_comp) -> None:
                 try:
                     self.db.fetch_comp_details(comp_obj)
@@ -549,6 +737,7 @@ class BotRunner(QObject):
                 with self._targets_lock:
                     still_active = self.active_comp is comp_obj
                 if still_active:
+                    self._refresh_active_item_plan(comp_obj, persist=True)
                     self.refresh_ghost_board()
 
             threading.Thread(target=_bg_fetch_details, daemon=True).start()
@@ -1181,13 +1370,13 @@ class BotRunner(QObject):
                                 red_bars = BoardVisionScanner.detect_red_hp_bars(frame, scan_rect[0], scan_rect[1], win["scale"])
                                 hexes = self._get_active_board_hexes(win)
                                 hex_items: Dict[Tuple[int, int], int] = {}
-                                for bx, by, bw, bh in red_bars:
-                                    mapped = BoardVisionScanner.map_bars_to_hexes([(bx, by, bw, bh)], hexes, win["scale"])
-                                    if mapped:
-                                        cnt = BoardVisionScanner.count_items_under_bar(
-                                            frame, bx - scan_rect[0], by - scan_rect[1], win["scale"]
-                                        )
-                                        hex_items[mapped[0]] = max(hex_items.get(mapped[0], 0), max(1, cnt))
+                                for rc_r, (bx, by, _bw, _bh) in self._map_bars_to_hexes_with_bars_safe(
+                                    red_bars, hexes, win["scale"]
+                                ):
+                                    cnt = BoardVisionScanner.count_items_under_bar(
+                                        frame, bx - scan_rect[0], by - scan_rect[1], win["scale"]
+                                    )
+                                    hex_items[rc_r] = max(hex_items.get(rc_r, 0), max(1, cnt))
                                 s_i, _, _ = BoardVisionScanner.compute_carry_side(hex_items)
                                 if s_i in side_votes:
                                     side_votes[s_i] += 1
@@ -1232,6 +1421,72 @@ class BotRunner(QObject):
         threading.Thread(target=_worker, daemon=True).start()
 
     # ---- Helpers ----
+    @staticmethod
+    def _map_bars_to_hexes_with_bars_safe(
+        bars: List[Tuple[int, int, int, int]],
+        board_hexes: Dict[Tuple[int, int], Tuple[int, int]],
+        scale: float,
+        item_counts: Optional[Any] = None,
+    ) -> List[Tuple[Tuple[int, int], Tuple[int, int, int, int]]]:
+        """Single-pass 1-to-1 bar->hex matching returning [(rc, (bx, by, bw, bh)), ...] with compat fallback."""
+        if not bars or not board_hexes:
+            return []
+        fn = getattr(BoardVisionScanner, "map_bars_to_hexes_with_bars", None)
+        if callable(fn):
+            try:
+                raw = fn(bars, board_hexes, scale, item_counts=item_counts)
+            except TypeError:
+                raw = fn(bars, board_hexes, scale)
+            items = list(raw.items()) if isinstance(raw, dict) else list(raw or [])
+            out: List[Tuple[Tuple[int, int], Tuple[int, int, int, int]]] = []
+            for a, b in items:
+                if isinstance(a, (tuple, list)) and len(a) == 4 and isinstance(b, (tuple, list)) and len(b) == 2:
+                    rc_p, bar_p = (int(b[0]), int(b[1])), (int(a[0]), int(a[1]), int(a[2]), int(a[3]))
+                else:
+                    rc_p, bar_p = (int(a[0]), int(a[1])), (int(b[0]), int(b[1]), int(b[2]), int(b[3]))
+                out.append((rc_p, bar_p))
+            return out
+        y_foot_offset = 74.0 * scale
+        max_dist = 78.0 * scale
+        cand_pairs: List[Tuple[float, int, Tuple[int, int]]] = []
+        for b_idx, (bx, by, _bw, _bh) in enumerate(bars):
+            foot_y = by + y_foot_offset
+            for rc_h, (hx, hy) in board_hexes.items():
+                d_h = math.hypot(bx - hx, foot_y - hy)
+                if d_h < max_dist:
+                    cand_pairs.append((d_h, b_idx, rc_h))
+        cand_pairs.sort(key=lambda t: t[0])
+        used_b: set[int] = set()
+        used_rc: set[Tuple[int, int]] = set()
+        out_fb: List[Tuple[Tuple[int, int], Tuple[int, int, int, int]]] = []
+        for _d_h, b_idx, rc_h in cand_pairs:
+            if b_idx in used_b or rc_h in used_rc:
+                continue
+            used_b.add(b_idx)
+            used_rc.add(rc_h)
+            out_fb.append((rc_h, bars[b_idx]))
+        return out_fb
+
+    def _check_human_manual_drag_invalidation(self) -> None:
+        """Invalidate cached board hex identities when TFT.log detects a human manual drag."""
+        es_drag_ts = float(getattr(self.event_stream, "last_drag_ts", 0.0) or 0.0)
+        if es_drag_ts <= self._last_seen_human_drag_ts:
+            return
+        if bool(getattr(self.controller, "is_bot_dragging", False)):
+            self._last_seen_human_drag_ts = es_drag_ts
+            return
+        bot_drag_end = float(getattr(self.controller, "last_bot_drag_end_ts", 0.0) or 0.0)
+        if abs(es_drag_ts - bot_drag_end) <= 1.2:
+            self._last_seen_human_drag_ts = es_drag_ts
+            return
+        self._last_seen_human_drag_ts = es_drag_ts
+        inv_fn = getattr(self.state, "invalidate_board_identities", None)
+        if callable(inv_fn):
+            try:
+                inv_fn(reason="human_drag")
+            except TypeError:
+                inv_fn()
+
     def _make_effective_window(self, win: Dict[str, Any]) -> Dict[str, Any]:
         """Return window dict with active manual/auto ROIs applied so Agent honors F7/F8/F11 calibration."""
         if self.cfg.auto_roi_standalone:
@@ -1273,6 +1528,7 @@ class BotRunner(QObject):
                 for pname in boot_afks:
                     self.live_pool.apply_afk_event(pname, True)
             if not events:
+                self._check_human_manual_drag_invalidation()
                 return
             now = time.time()
             for ev in events:
@@ -1286,6 +1542,8 @@ class BotRunner(QObject):
                     self.emit_log("🏁 [Sự kiện TFT.log] Đã vào trận đấu mới — bắt đầu theo dõi sự kiện thời gian thực!")
                 elif k == "match_end":
                     self._round_spell_champs.clear()
+                    self._round_timer_s = None
+                    self._round_timer_ts = 0.0
                     self.state.update_hud(in_combat=False)
                     self.live_pool.apply_log_phase("planning")
                     if d.get("victory"):
@@ -1302,6 +1560,8 @@ class BotRunner(QObject):
                 elif k == "phase_change":
                     ph = str(d.get("phase") or "")
                     prev_ph = str(d.get("prev") or "")
+                    self._round_timer_s = None
+                    self._round_timer_ts = 0.0
                     self.live_pool.apply_log_phase(ph)
                     if ph == "combat":
                         self._round_spell_champs.clear()
@@ -1310,6 +1570,11 @@ class BotRunner(QObject):
                     elif ph == "planning":
                         if prev_ph == "combat":
                             self._last_combat_exit_ts = now
+                            with self._orb_lock:
+                                self._orb_vfx_suppress_until = max(self._orb_vfx_suppress_until, now + 2.0)
+                                self._orb_prev_frame = []
+                                self._latest_orbs_xy = []
+                                self._orb_pending_confirm = False
                             if self._round_spell_champs and hasattr(self.live_pool, "identify_opponent_from_spells"):
                                 own_c = set(self.live_pool.get_own_board_keys()) | set(self._get_board_keys_snapshot())
                                 try:
@@ -1372,6 +1637,11 @@ class BotRunner(QObject):
                 elif k == "unit_star_up":
                     ck = str(d.get("champ_key") or "")
                     star = int(d.get("star") or 2)
+                    with self._orb_lock:
+                        self._orb_vfx_suppress_until = max(self._orb_vfx_suppress_until, now + 2.2)
+                        self._orb_prev_frame = []
+                        self._latest_orbs_xy = []
+                        self._orb_pending_confirm = False
                     if ck:
                         self.state.confirm_star_up(ck, star)
                         disp = self.db.champions[ck].name if ck in self.db.champions else ck.title()
@@ -1448,6 +1718,7 @@ class BotRunner(QObject):
                             self.state.add_augment(p_name or p_api, canonical_key=p_api)
                             self.emit_log(f"⚡ [Tự nhận diện Lõi đã chọn] {p_name or p_api}")
                     self._clear_augment_state(force_emit=True)
+            self._check_human_manual_drag_invalidation()
 
     def get_live_augment_context(self) -> Dict[str, Any]:
         """Return live AugmentContext, target comp, and latest modal payload for AugmentAdvisorDialog."""
@@ -1895,14 +2166,24 @@ class BotRunner(QObject):
         center_xy: Tuple[int, int],
         scale: float,
         eff_pandora: bool = False,
+        comp_item_plan: Optional[Any] = None,
+        owned_board_champs: Optional[List[str]] = None,
+        nav_state: str = "",
+        target_champs: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
-        """Invoke ItemCraftPlanner.score_carousel_candidates() defensively with legacy fallback."""
+        """Invoke ItemCraftPlanner.score_carousel_candidates() defensively with cached signature & legacy fallback."""
         scorer = getattr(self.item_planner, "score_carousel_candidates", None)
         if callable(scorer):
             try:
-                sig = inspect.signature(scorer)
-                params = list(sig.parameters.values())
-                has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+                self._refresh_carousel_scorer_sig()
+                params = self._carousel_scorer_params
+                has_varkw = self._carousel_scorer_has_varkw
+                live_board = (
+                    list(owned_board_champs)
+                    if owned_board_champs is not None
+                    else self._get_board_keys_snapshot()
+                )
+                targets_list = list(target_champs) if target_champs is not None else self._get_targets_snapshot()[0]
                 pool_vals: Dict[str, Any] = {
                     "candidates": tracked_items,
                     "items": tracked_items,
@@ -1922,11 +2203,14 @@ class BotRunner(QObject):
                     "tactician_xy": tac_xy,
                     "center_xy": center_xy,
                     "scale": scale,
-                    "owned_champs": self.live_pool.get_own_board_keys(),
-                    "owned_board_champs": self.live_pool.get_own_board_keys(),
+                    "owned_champs": live_board,
+                    "owned_board_champs": live_board,
                     "gold": int(self.state.gold or 0),
                     "hp": int(self.state.hp or 100),
                     "pandora_items": eff_pandora,
+                    "comp_item_plan": comp_item_plan,
+                    "nav_state": nav_state,
+                    "target_champs": targets_list,
                 }
                 if has_varkw:
                     res = scorer(
@@ -1941,6 +2225,12 @@ class BotRunner(QObject):
                         enemy_tacticians_xy=enemy_tacticians_xy,
                         scale=scale,
                         locked_track_id=self._carousel_locked_track_id,
+                        hp=int(self.state.hp or 100),
+                        pandora_items=eff_pandora,
+                        comp_item_plan=comp_item_plan,
+                        owned_board_champs=live_board,
+                        nav_state=nav_state,
+                        target_champs=targets_list,
                     )
                 else:
                     call_kwargs: Dict[str, Any] = {}
@@ -1988,7 +2278,7 @@ class BotRunner(QObject):
         comp_snap: Optional[MetaComp],
         arena_origin: Optional[Tuple[int, int]] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Run 8Hz Carousel vision -> ring tracker -> candidate scorer -> wave/barrier navigator (thread-safe!)."""
+        """Run 12.5Hz Carousel vision -> ring tracker -> candidate scorer -> wave/barrier navigator (thread-safe!)."""
         with self._carousel_lock:
             return self._scan_carousel_context_unlocked(win_bgr, eff_win, comp_snap, arena_origin=arena_origin)
 
@@ -2016,7 +2306,51 @@ class BotRunner(QObject):
             eff_start = es_start if es_start > 0.0 else (now - 12.0)
             self._reset_carousel_runtime(stage_num=stage_num, start_ts=eff_start)
 
-        # 1) Vision scan on arena crop (or full frame fallback)
+        frame_idx = self._carousel_scan_frame_idx
+        self._carousel_scan_frame_idx += 1
+
+        # Build track-guided predicted ROIs when >=6 active tracks exist (refresh full ring every 6th frame)
+        predicted_tracks: Optional[List[Dict[str, Any]]] = None
+        if self.carousel_tracker is not None and (frame_idx % 6 != 0):
+            pred_fn = getattr(self.carousel_tracker, "predict_tracks", None)
+            if callable(pred_fn):
+                try:
+                    cand_pt = pred_fn(now)
+                    if cand_pt and len(cand_pt) >= 6:
+                        predicted_tracks = list(cand_pt)
+                except Exception:
+                    predicted_tracks = None
+            else:
+                raw_tracks = getattr(self.carousel_tracker, "_tracks", None) or {}
+                active_tracks = [tr for tr in raw_tracks.values() if not getattr(tr, "is_static", False)]
+                if len(active_tracks) >= 6:
+                    cx_t, cy_t = getattr(self.carousel_tracker, "_center_xy", (0.0, 0.0))
+                    rx_t, ry_t = getattr(self.carousel_tracker, "_ring_radii", (245.0 * sc, 170.0 * sc))
+                    om_t = float(getattr(self.carousel_tracker, "omega", -0.33) or -0.33)
+                    last_upd = float(getattr(self.carousel_tracker, "_last_update_ts", now) or now)
+                    pred_list: List[Dict[str, Any]] = []
+                    for tr in active_tracks:
+                        # Audit L2: tr.theta is already extrapolated to last_upd inside tracker.update(); avoid double-extrapolating occlusion time!
+                        dt_p = max(0.0, min(0.5, now - last_upd))
+                        th_p = float(tr.theta) + om_t * dt_p
+                        rho_p = float(getattr(tr, "rho", 1.0) or 1.0)
+                        gx_p = cx_t + rx_t * rho_p * math.cos(th_p)
+                        gy_p = cy_t + ry_t * rho_p * math.sin(th_p)
+                        pred_list.append({
+                            "track_id": tr.track_id,
+                            "key": tr.best_key,
+                            "cost": tr.best_cost,
+                            "champ_cost": tr.best_cost,
+                            "xy": (int(round(gx_p)), int(round(gy_p))),
+                            "icon_xy": (int(round(gx_p)), int(round(gy_p - 58.0 * sc))),
+                            "theta": th_p,
+                            "rho": rho_p,
+                        })
+                    predicted_tracks = pred_list
+        scan_emblems = (frame_idx < 3) or ((frame_idx % 6) == 0)
+
+        # 1) Vision scan on arena crop (or full frame fallback) with safe TypeError compatibility
+        t_scan0 = time.perf_counter()
         try:
             scan = self.item_scanner.scan_carousel_ring(
                 win_bgr,
@@ -2024,9 +2358,21 @@ class BotRunner(QObject):
                 stage_num=stage_num,
                 arena_origin=arena_origin,
                 my_hp=int(self.state.hp or 100),
+                predicted_tracks=predicted_tracks,
+                scan_emblems=scan_emblems,
             )
         except TypeError:
-            scan = self.item_scanner.scan_carousel_ring(win_bgr, eff_win, stage_num=stage_num)
+            try:
+                scan = self.item_scanner.scan_carousel_ring(
+                    win_bgr,
+                    eff_win,
+                    stage_num=stage_num,
+                    arena_origin=arena_origin,
+                    my_hp=int(self.state.hp or 100),
+                )
+            except TypeError:
+                scan = self.item_scanner.scan_carousel_ring(win_bgr, eff_win, stage_num=stage_num)
+        self._carousel_last_scan_s = max(0.0, time.perf_counter() - t_scan0)
         if not isinstance(scan, dict):
             return None
 
@@ -2081,16 +2427,28 @@ class BotRunner(QObject):
                 except Exception:
                     barrier_energy = None
 
-        # 3) Score Carousel candidates (AugmentDirectives + owned copies + enemy steal risk + sticky track_id lock)
+        # 3) Score Carousel candidates (ALL non-consumable bench items + CompItemPlan + live board + nav_state + targets)
         st_snap = self.state.to_dict()
-        bench_comps = [
-            normalize_item_key(it.get("key", ""))
-            for it in (st_snap.get("item_bench") or [])
-            if normalize_item_key(it.get("key", "")) in BASE_COMPONENTS_VI
-        ]
+        bench_comps: List[str] = []
+        for it in (st_snap.get("item_bench") or []):
+            ik_c = normalize_item_key(str(it.get("key") or ""))
+            if (
+                not ik_c
+                or ik_c in CONSUMABLE_KEYS
+                or any(
+                    w in ik_c
+                    for w in ("anvil", "duplicator", "remover", "reforger", "tomeoftraits", "masterwork")
+                )
+            ):
+                continue
+            bench_comps.append(ik_c)
         eq_counts = self._get_equipped_counts_snapshot()
         directives = self._build_augment_directives(st_snap, equipped_counts=eq_counts)
         eff_pandora = bool(directives.pandora_items or self._pandora_items_detected)
+        targets_snap, _ = self._get_targets_snapshot()
+        item_plan_snap = self._get_active_item_plan_snapshot(comp_snap)
+        live_board_champs = self._get_board_keys_snapshot()
+        cur_nav_state_pre = str(getattr(self.carousel_nav, "nav_state", "") or "")
         owned_copies: Dict[str, int] = {}
         for u_dict in list((st_snap.get("board") or {}).values()) + list((st_snap.get("bench") or {}).values()):
             uk = normalize_champ_key(str(u_dict.get("key") or ""))
@@ -2111,6 +2469,10 @@ class BotRunner(QObject):
             center_xy=center_xy,
             scale=sc,
             eff_pandora=eff_pandora,
+            comp_item_plan=item_plan_snap,
+            owned_board_champs=live_board_champs,
+            nav_state=cur_nav_state_pre,
+            target_champs=targets_snap,
         )
         best_item = scored_items[0] if scored_items else None
         best_track_id = best_item.get("track_id", best_item.get("id")) if best_item else None
@@ -2165,6 +2527,7 @@ class BotRunner(QObject):
             except Exception:
                 nav_res = {}
 
+        self._carousel_last_nav_res = dict(nav_res) if isinstance(nav_res, dict) else None
         nav_state = str(nav_res.get("nav_state") or nav_res.get("state") or "")
         should_click = nav_res.get("should_click", True)
         if nav_state == "PICKED_DONE":
@@ -2237,6 +2600,9 @@ class BotRunner(QObject):
                 continue
             obstacles.append((ix, iy))
 
+        ctx_latency_s = round(max(0.08, min(0.35, float(self._carousel_est_latency_s))), 3)
+        t_rel_est_val = nav_res.get("t_rel_est")
+
         if mode_override in ("preposition", "probe") and override_wp is not None:
             return {
                 "tactician_xy": (int(round(tac_xy[0])), int(round(tac_xy[1]))) if tac_xy else None,
@@ -2254,6 +2620,8 @@ class BotRunner(QObject):
                 "should_click": True,
                 "mode_override": mode_override,
                 "override_wp": (int(round(override_wp[0])), int(round(override_wp[1]))),
+                "latency_s": ctx_latency_s,
+                "t_rel_est": t_rel_est_val,
                 "reason": str(
                     nav_res.get("reason")
                     or ("Canh mép rào chờ mở cửa" if mode_override == "preposition" else "Thử cổng rào chờ mở cửa")
@@ -2277,6 +2645,8 @@ class BotRunner(QObject):
             "prev_orbit_dir": self._carousel_prev_orbit_dir,
             "nav_state": nav_state or "FREE_NAV",
             "should_click": bool(should_click),
+            "latency_s": ctx_latency_s,
+            "t_rel_est": t_rel_est_val,
         }
 
     def _sync_swap_round_memory(self) -> None:
@@ -2294,12 +2664,74 @@ class BotRunner(QObject):
         st_cur = str(self.state.stage or "").strip()
         with self._orb_lock:
             if st_cur and st_cur != self._orb_stage_key:
+                was_nonempty = bool(self._orb_stage_key)
                 self._orb_stage_key = st_cur
                 self._orb_click_counts.clear()
+                self._orb_fail_counts.clear()
                 self._orb_suppress_until.clear()
                 self._orb_blacklist.clear()
+                self._orb_prev_frame = []
+                self._orb_pending_confirm = False
                 self._last_orb_target_xy = None
+                if was_nonempty:
+                    self._round_timer_s = None
+                    self._round_timer_ts = 0.0
         self._sync_swap_round_memory()
+
+    def _compute_orb_walk_target_safe(
+        self,
+        orb_xy: Tuple[int, int],
+        unit_bars: List[Tuple[int, int, int, int]],
+        tactician_xy: Optional[Tuple[int, int]],
+        scale: float,
+        attempt: int,
+        win: Dict[str, Any],
+    ) -> Tuple[int, int]:
+        """Invoke BoardVisionScanner.compute_orb_walk_target(...) safely with direct orb_xy fallback."""
+        fn = getattr(BoardVisionScanner, "compute_orb_walk_target", None)
+        if not callable(fn):
+            return orb_xy
+        board_hexes_map = win.get("board_hexes") or {}
+        occ_hex_pts: List[Tuple[int, int]] = []
+        with self.state._lock:
+            occ_rcs = list(self.state.board.keys())
+        if not occ_rcs and self.detected_board_hexes:
+            occ_rcs = list(self.detected_board_hexes)
+        for rc_o in occ_rcs:
+            hpt = board_hexes_map.get(rc_o)
+            if hpt and len(hpt) >= 2:
+                occ_hex_pts.append((int(hpt[0]), int(hpt[1])))
+        try:
+            res = fn(orb_xy, tactician_xy, unit_bars, occ_hex_pts, win, attempt=int(attempt))
+            if isinstance(res, (tuple, list)) and len(res) >= 2:
+                if isinstance(res[0], (tuple, list)) and len(res[0]) >= 2:
+                    return (int(round(res[0][0])), int(round(res[0][1])))
+                return (int(round(res[0])), int(round(res[1])))
+        except TypeError:
+            arena_rect = win.get("orb_scan_rect") or win.get("board_scan_rect")
+            opt_args: Dict[str, Any] = {
+                "unit_bars": unit_bars,
+                "unit_bars_xy": unit_bars,
+                "exclude_bars": unit_bars,
+                "tactician_xy": tactician_xy,
+                "tac_xy": tactician_xy,
+                "board_hexes_occ": occ_hex_pts,
+                "win": win,
+                "scale": scale,
+                "attempt": int(attempt),
+                "arena_rect": arena_rect,
+            }
+            try:
+                res2 = _call_compat(fn, (orb_xy,), {}, opt_args)
+                if isinstance(res2, (tuple, list)) and len(res2) >= 2:
+                    if isinstance(res2[0], (tuple, list)) and len(res2[0]) >= 2:
+                        return (int(round(res2[0][0])), int(round(res2[0][1])))
+                    return (int(round(res2[0])), int(round(res2[1])))
+            except Exception:
+                pass
+        except Exception:
+            pass
+        return orb_xy
 
     def _scan_live_orbs_now(
         self,
@@ -2309,7 +2741,7 @@ class BotRunner(QObject):
         sell_banner_active: bool = False,
         orb_crop_bgr: Optional[Any] = None,
     ) -> Tuple[List[Tuple[int, int, str]], Optional[Tuple[int, int]]]:
-        """Fast (<3ms) full-arena Prismatic/Gold/Blue/Silver orb + Tactician scan ordered along greedy nearest-neighbor tour."""
+        """Fast (<3ms) full-arena Prismatic/Gold/Blue/Silver orb + Tactician scan with 2-frame temporal confirmation & VFX suppression."""
         with self._orb_lock:
             self._sync_orb_round_memory()
             now = time.time()
@@ -2319,20 +2751,41 @@ class BotRunner(QObject):
                     or self._latest_armory_items
                     or now < self._anvil_opened_until
                 )
+            _ret_attr = getattr(self.event_stream, "is_carousel_returning", False)
+            is_car_ret = bool(_ret_attr() if callable(_ret_attr) else _ret_attr)
+            enc_zoom_active = now < float(getattr(self.event_stream, "encounter_zoom_until", 0.0) or 0.0)
+            star_up_ts_es = float(getattr(self.event_stream, "last_star_up_ts", 0.0) or 0.0)
+            star_up_vfx_active = star_up_ts_es > 0.0 and now < (star_up_ts_es + 2.2)
+            st_orb = str(self.state.stage or "").strip()
+            pvp_portal_window = bool(
+                self._round_timer_s is not None
+                and (now - self._round_timer_ts) < 3.5
+                and self._round_timer_s <= 3
+                and not (st_orb.startswith("1-") or st_orb.endswith("-7"))
+            )
             if (
                 phase != "planning"
                 or self.agent_executor.camera_away
                 or sell_banner_active
                 or bool(getattr(self.event_stream, "augment_modal_open", False))
                 or aug_or_armory_active
+                or now < self._orb_vfx_suppress_until
+                or star_up_vfx_active
+                or is_car_ret
+                or enc_zoom_active
+                or pvp_portal_window
             ):
+                self._orb_prev_frame = []
                 self._latest_orbs_xy = []
+                self._orb_pending_confirm = False
                 return [], None
 
             st_pair = parse_stage(self.state.stage)
             # Guard against end-of-Carousel fade frames where TFT.log emits planning 1-2s before home HUD returns (Stage 1-2 hides shop legitimately)
             if shop_hud_visible is False and st_pair != (1, 2):
+                self._orb_prev_frame = []
                 self._latest_orbs_xy = []
+                self._orb_pending_confirm = False
                 return [], None
 
             orb_rect = win.get("orb_scan_rect") or win["board_scan_rect"]
@@ -2341,35 +2794,114 @@ class BotRunner(QObject):
                 return [], None
 
             sc = float(win.get("scale") or 1.0)
+            # Fast combat check: abort orb scan immediately if live enemy red HP bars are visible outside PvE planning!
+            if not self._is_pve_planning_idle_monsters():
+                if len(BoardVisionScanner.detect_red_hp_bars(orb_bgr, orb_rect[0], orb_rect[1], sc)) >= 1:
+                    self._orb_prev_frame = []
+                    self._latest_orbs_xy = []
+                    self._orb_pending_confirm = False
+                    return [], None
+
             tbars = BoardVisionScanner.detect_tactician_bars(orb_bgr, orb_rect[0], orb_rect[1], sc)
             tac_xy = (int(tbars[0][0]), int(round(tbars[0][1] + 58.0 * sc))) if tbars else None
-            g_bars = BoardVisionScanner.detect_green_hp_bars(orb_bgr, orb_rect[0], orb_rect[1], sc)
-            raw_orbs = BoardVisionScanner.detect_loot_orbs(
-                orb_bgr,
-                orb_rect[0],
-                orb_rect[1],
-                sc,
-                exclude_bars=g_bars,
-                arena_cx=win.get("cx"),
-                arena_top=win.get("top"),
-                tactician_bars=tbars,
+            if tac_xy is not None:
+                self._latest_tactician_xy = tac_xy
+                self._latest_tactician_ts = now
+            elif self._latest_tactician_ts > 0.0 and (now - self._latest_tactician_ts) >= 1.5:
+                self._latest_tactician_xy = None
+            tac_fallback = (
+                self._latest_tactician_xy
+                if (self._latest_tactician_xy is not None and (now - self._latest_tactician_ts) < 1.5)
+                else None
             )
-            filtered: List[Tuple[int, int, str]] = []
+
+            g_bars = BoardVisionScanner.detect_green_hp_bars(orb_bgr, orb_rect[0], orb_rect[1], sc)
+            self._latest_unit_bars = list(g_bars)
+            try:
+                raw_orbs = BoardVisionScanner.detect_loot_orbs(
+                    orb_bgr,
+                    orb_rect[0],
+                    orb_rect[1],
+                    sc,
+                    exclude_bars=g_bars,
+                    arena_cx=win.get("cx"),
+                    arena_top=win.get("top"),
+                    tactician_bars=tbars,
+                    tactician_xy_fallback=tac_fallback,
+                )
+            except TypeError:
+                raw_orbs = BoardVisionScanner.detect_loot_orbs(
+                    orb_bgr,
+                    orb_rect[0],
+                    orb_rect[1],
+                    sc,
+                    exclude_bars=g_bars,
+                    arena_cx=win.get("cx"),
+                    arena_top=win.get("top"),
+                    tactician_bars=tbars,
+                )
+
+            cand_orbs: List[Tuple[int, int, str]] = []
             for ox, oy, otier in raw_orbs:
                 bkey = (int(ox) // 48, int(oy) // 48)
                 if now < self._orb_suppress_until.get(bkey, 0.0):
                     continue
                 if any(abs(int(ox) - bx) <= 55 and abs(int(oy) - by) <= 55 for bx, by in self._orb_blacklist):
                     continue
-                filtered.append((int(ox), int(oy), str(otier or "blue")))
+                cand_orbs.append((int(ox), int(oy), str(otier or "blue")))
+
+            # 2-Frame Temporal Confirmation: (ox, oy, tier, first_ts, last_ts, hits)
+            match_r = 18.0 * sc
+            prev_valid: List[Tuple[int, int, str, float, float, int]] = []
+            for ent in self._orb_prev_frame:
+                if isinstance(ent, tuple) and len(ent) == 6 and (now - float(ent[4])) <= 2.0:
+                    prev_valid.append(ent)
+
+            used_prev: set[int] = set()
+            next_prev: List[Tuple[int, int, str, float, float, int]] = []
+            confirmed: List[Tuple[int, int, str]] = []
+            has_pending = False
+
+            for ox, oy, otier in cand_orbs:
+                best_idx = -1
+                best_d = match_r + 1.0
+                for idx_p, (px, py, ptier, _fts, _lts, _hits) in enumerate(prev_valid):
+                    if idx_p in used_prev or ptier != otier:
+                        continue
+                    d_p = math.hypot(ox - px, oy - py)
+                    if d_p <= match_r and d_p < best_d:
+                        best_d = d_p
+                        best_idx = idx_p
+                if best_idx >= 0:
+                    used_prev.add(best_idx)
+                    _px, _py, ptier, first_ts, last_ts, hits = prev_valid[best_idx]
+                    if (now - last_ts) >= 0.16:
+                        hits += 1
+                        last_ts = now
+                    next_prev.append((ox, oy, ptier, first_ts, last_ts, hits))
+                    if hits >= 2:
+                        confirmed.append((ox, oy, otier))
+                    else:
+                        has_pending = True
+                else:
+                    next_prev.append((ox, oy, otier, now, now, 1))
+                    has_pending = True
+
+            for idx_p, ent in enumerate(prev_valid):
+                if idx_p not in used_prev:
+                    age_p = now - float(ent[4])
+                    if age_p <= 2.0 and (int(ent[5]) >= 2 or age_p < 0.16):
+                        next_prev.append(ent)
+
+            self._orb_prev_frame = next_prev
 
             ordered = BoardVisionScanner.order_orbs_nearest_neighbor(
-                filtered,
-                start_xy=tac_xy or self._last_orb_target_xy,
+                confirmed,
+                start_xy=tac_xy or tac_fallback or self._last_orb_target_xy,
                 max_orbs=6,
             )
-            self._latest_tactician_xy = tac_xy
             self._latest_orbs_xy = list(ordered)
+            self._orb_pending_confirm = bool(has_pending and not ordered)
             return ordered, tac_xy
 
     def _refresh_items_after_orb_pickup(self, win: Dict[str, Any], trigger_full_scan: bool = True) -> None:
@@ -2418,7 +2950,19 @@ class BotRunner(QObject):
         with self._orb_lock:
             orbs_snap = list(self._latest_orbs_xy)
             orb_blacklist_snap = list(self._orb_blacklist)
-            tac_xy_snap = self._latest_tactician_xy
+            tac_xy_snap = (
+                self._latest_tactician_xy
+                if (
+                    self._latest_tactician_xy is not None
+                    and (self._latest_tactician_ts <= 0.0 or (now - self._latest_tactician_ts) < 1.5)
+                )
+                else None
+            )
+            unit_bars_snap = list(self._latest_unit_bars)
+            orb_fail_counts_snap = dict(self._orb_fail_counts)
+        item_plan_snap = self._get_active_item_plan_snapshot(comp_snap)
+        item_cd_locs_fn = getattr(self.agent_executor, "get_item_cooldown_locs", None)
+        item_cd_locs = item_cd_locs_fn() if callable(item_cd_locs_fn) else set()
         aug_cards = list(aug_scan.get("cards") or [])[:3] or None
         aug_tiers: Optional[List[str]] = None
         aug_reroll_avail: Optional[List[bool]] = None
@@ -2461,6 +3005,10 @@ class BotRunner(QObject):
             play_style_override=self.play_style_override,
             pandora_items_override=self._pandora_items_detected,
             tactician_xy=tac_xy_snap,
+            unit_bars_xy=unit_bars_snap,
+            orb_fail_counts=orb_fail_counts_snap,
+            comp_item_plan=item_plan_snap,
+            item_cooldown_locs=item_cd_locs,
             swap_cooldown_champs=swap_cd_champs,
             swap_cooldowns=swap_cd_pairs,
             round_swaps_done=self._round_swaps_done,
@@ -2495,7 +3043,7 @@ class BotRunner(QObject):
         )
 
     def _emit_status(self) -> None:
-        self.status_signal.emit({
+        payload = {
             "gold": self.current_gold,
             "level": self.current_level,
             "eco": self.cfg.eco_threshold,
@@ -2511,7 +3059,17 @@ class BotRunner(QObject):
             "qwen": self.llm_advisor.enabled,
             "play_style_override": self.play_style_override,
             "lmb_held": is_left_mouse_held(),
-        })
+        }
+        now_st = time.time()
+        with self._status_emit_lock:
+            if (
+                self._last_emitted_status == payload
+                and (now_st - self._last_status_emit_ts) < 1.0
+            ):
+                return
+            self._last_emitted_status = dict(payload)
+            self._last_status_emit_ts = now_st
+        self.status_signal.emit(payload)
 
     # ---- Lifecycle ----
     def start(self) -> None:
@@ -2601,7 +3159,7 @@ class BotRunner(QObject):
                         continue
 
                     # ===================================================================
-                    # DECOUPLED 8 Hz CAROUSEL FAST LOOP (skips Gold/Level OCR & roll_delay_ms!)
+                    # DECOUPLED 12.5 Hz CAROUSEL FAST LOOP (skips Gold/Level OCR & roll_delay_ms!)
                     # ===================================================================
                     if cur_phase == "carousel":
                         loop_sleep_s = 0.015
@@ -2614,7 +3172,7 @@ class BotRunner(QObject):
                             and not bool(getattr(self.controller, "abort_requested", False))
                         ):
                             now = time.time()
-                            carousel_step_s = 0.125
+                            carousel_step_s = 0.080
                             if (now - last_carousel_step_ts) >= carousel_step_s:
                                 last_carousel_step_ts = now
                                 _targets_s, comp_snap = self._get_targets_snapshot()
@@ -2639,6 +3197,7 @@ class BotRunner(QObject):
                                         "foreground": True,
                                     })
 
+                                clicked_this_tick = False
                                 if planned:
                                     chosen = planned[0]
                                     if (
@@ -2662,8 +3221,8 @@ class BotRunner(QObject):
                                             wp_moved = math.hypot(
                                                 float(wp[0]) - float(self._carousel_last_wp[0]),
                                                 float(wp[1]) - float(self._carousel_last_wp[1]),
-                                            ) >= (18.0 * sc_c)
-                                        click_min_dt = 0.14 if mode == "grab" else 0.24
+                                            ) >= (12.0 * sc_c)
+                                        click_min_dt = 0.09 if mode == "grab" else 0.16
                                         gate_ok = (
                                             nav_state != "PICKED_DONE"
                                             and should_click
@@ -2675,6 +3234,7 @@ class BotRunner(QObject):
                                             )
                                         )
                                         if gate_ok:
+                                            clicked_this_tick = True
                                             self._action_in_flight = True
                                             try:
                                                 res = self.agent_executor.step(
@@ -2692,6 +3252,18 @@ class BotRunner(QObject):
                                                     self._carousel_clicked_since_tac = True
                                                     self._carousel_last_click_ts = click_now
                                                     self._carousel_last_wp = (int(wp[0]), int(wp[1]))
+                                                    meas_lat_s = max(
+                                                        0.06,
+                                                        min(
+                                                            0.45,
+                                                            float(self._carousel_last_scan_s)
+                                                            + (float(getattr(res, "latency_ms", 0.0) or 0.0) / 1000.0),
+                                                        ),
+                                                    )
+                                                    self._carousel_est_latency_s = max(
+                                                        0.08,
+                                                        min(0.35, 0.70 * self._carousel_est_latency_s + 0.30 * meas_lat_s),
+                                                    )
                                                     if self.carousel_nav is not None and callable(getattr(self.carousel_nav, "record_click", None)):
                                                         try:
                                                             self.carousel_nav.record_click(click_now, tac_xy=c_ctx.get("tactician_xy"))
@@ -2710,6 +3282,42 @@ class BotRunner(QObject):
                                                 if (err_now - self._carousel_last_log_ts) >= 1.0:
                                                     self._carousel_last_log_ts = err_now
                                                     self.emit_log(f"⚠️ [Chợ] {chosen.label}: {res.detail}")
+
+                                # Pre-hover cursor smoothly (no click!) toward override_wp (probe_wp) just before gate drop (once per Carousel!)
+                                if (
+                                    not clicked_this_tick
+                                    and not self._carousel_prehovered
+                                    and not self.safe_mode
+                                    and not bool(getattr(self.controller, "abort_requested", False))
+                                    and not self.controller.is_user_busy()
+                                    and self.controller.can_act()
+                                ):
+                                    with self._carousel_lock:
+                                        nav_snap_ph = dict(self._carousel_last_nav_res) if self._carousel_last_nav_res else {}
+                                        c_ctx_ph = dict(self._latest_carousel_ctx) if self._latest_carousel_ctx else {}
+                                    ph_state = str(c_ctx_ph.get("nav_state") or nav_snap_ph.get("nav_state") or "")
+                                    t_rel_ph = c_ctx_ph.get("t_rel_est")
+                                    if t_rel_ph is None:
+                                        t_rel_ph = nav_snap_ph.get("t_rel_est")
+                                    ph_wp = c_ctx_ph.get("override_wp") or nav_snap_ph.get("override_wp") or nav_snap_ph.get("preposition_wp")
+                                    sc_ph = max(0.5, float(eff_win.get("scale") or 1.0))
+                                    if (
+                                        ph_state in ("CAGED_WAIT", "CAGED_PROBE")
+                                        and t_rel_ph is not None
+                                        and ph_wp is not None
+                                        and 0.0 < (float(t_rel_ph) - now) <= 0.9
+                                    ):
+                                        cur_mx, cur_my = get_cursor_pos()
+                                        if math.hypot(float(ph_wp[0]) - cur_mx, float(ph_wp[1]) - cur_my) > (35.0 * sc_ph):
+                                            move_fn = getattr(self.controller, "move_to", None)
+                                            if callable(move_fn):
+                                                if move_fn(int(round(ph_wp[0])), int(round(ph_wp[1])), require_foreground=True):
+                                                    self._carousel_prehovered = True
+                                            else:
+                                                self._carousel_prehovered = True
+                                        else:
+                                            self._carousel_prehovered = True
+
                                 if (now - last_carousel_status_ts) >= 0.45:
                                     last_carousel_status_ts = now
                                     self._emit_status()
@@ -2848,12 +3456,17 @@ class BotRunner(QObject):
                                     )
 
                             # Zero-latency synchronous Loot Orb + Tactician scan so PICKUP_ORB (#1 prio 95) always runs FIRST!
-                            self._scan_live_orbs_now(
+                            orbs_now_a, _ = self._scan_live_orbs_now(
                                 win,
                                 phase,
                                 shop_hud_visible=shop_hud_visible,
                                 sell_banner_active=sell_banner_active,
                             )
+                            with self._orb_lock:
+                                orb_pending_a = bool(self._orb_pending_confirm and not orbs_now_a)
+                            if orb_pending_a:
+                                # Re-scan in 0.20s so real orbs confirm on Frame 2 (~200ms) while 1-frame VFX flashes drop!
+                                last_agent_step_ts = min(last_agent_step_ts, time.time() - step_interval + 0.20)
 
                             # Synchronous <1.5ms 10-slot Item-Bench scan right before planning so craft/equip NEVER sees stale slots!
                             with self._modal_lock:
@@ -2884,6 +3497,13 @@ class BotRunner(QObject):
                                 ActionType.USE_REFORGER,
                                 ActionType.OPEN_ANVIL,
                                 ActionType.PICK_ARMORY,
+                            )
+                            _item_cooldown_skip_actions = (
+                                ActionType.EQUIP_ITEM,
+                                ActionType.CRAFT_BIS_PAIR,
+                                ActionType.USE_MAGNETIC_REMOVER,
+                                ActionType.USE_REFORGER,
+                                ActionType.USE_DUPLICATOR,
                             )
                             aug_lock_active = bool(getattr(self.event_stream, "augment_modal_open", False))
                             if aug_lock_active and not any(
@@ -3000,16 +3620,21 @@ class BotRunner(QObject):
                                             bkey = (ox_i // 48, oy_i // 48)
                                             with self._orb_lock:
                                                 self._last_orb_target_xy = (ox_i, oy_i)
-                                                cnt_ok = self._orb_click_counts.get(bkey, 0) + 1
-                                                self._orb_click_counts[bkey] = cnt_ok
-                                                if cnt_ok >= 2:
-                                                    self._orb_blacklist.append((ox_i, oy_i))
-                                                    self._orb_suppress_until[bkey] = time.time() + 12.0
-                                                else:
-                                                    self._orb_suppress_until[bkey] = time.time() + 2.8
+                                                # Separate success suppress (1.2s ONLY) from 3-fail blacklist so stacked orbs never blacklist!
+                                                self._orb_fail_counts.pop(bkey, None)
+                                                self._orb_suppress_until[bkey] = time.time() + 1.2
                                                 self._latest_orbs_xy = [
                                                     pt for pt in self._latest_orbs_xy
                                                     if abs(int(pt[0]) - ox_i) > 48 or abs(int(pt[1]) - oy_i) > 48
+                                                ]
+                                                self._orb_prev_frame = [
+                                                    ent for ent in self._orb_prev_frame
+                                                    if not (
+                                                        isinstance(ent, tuple)
+                                                        and len(ent) >= 2
+                                                        and abs(int(ent[0]) - ox_i) <= 48
+                                                        and abs(int(ent[1]) - oy_i) <= 48
+                                                    )
                                                 ]
                                         # Immediately refresh item bench + gold OCR and fast-chain (80ms) into remaining orbs / BIS / Anvil!
                                         self._refresh_items_after_orb_pickup(win)
@@ -3127,9 +3752,11 @@ class BotRunner(QObject):
                                             ox_f, oy_f = int(xy_f[0]), int(xy_f[1])
                                             bkey_f = (ox_f // 48, oy_f // 48)
                                             with self._orb_lock:
-                                                cnt_f = self._orb_click_counts.get(bkey_f, 0) + 1
+                                                cnt_f = self._orb_fail_counts.get(bkey_f, 0) + 1
+                                                self._orb_fail_counts[bkey_f] = cnt_f
                                                 self._orb_click_counts[bkey_f] = cnt_f
-                                                if cnt_f >= 2 or res.status == "cooldown":
+                                                # Blacklist only at >=3 failures so attempts #1 & #2 try rotated walk-through angles!
+                                                if cnt_f >= 3:
                                                     self._orb_blacklist.append((ox_f, oy_f))
                                                     self._orb_suppress_until[bkey_f] = time.time() + 12.0
                                         last_agent_step_ts = time.time() - step_interval + 0.10
@@ -3149,6 +3776,8 @@ class BotRunner(QObject):
                                         time.sleep(0.18)
                                         self._refresh_items_after_orb_pickup(win)
                                     self.emit_log(f"⚠️ [Agent] {chosen.label}: {res.detail}")
+                                    if res.status == "cooldown" and chosen.action_type in _item_cooldown_skip_actions:
+                                        continue
                                     break
                                 elif res.status == "blocked_user_busy":
                                     if buy_credit_ck:
@@ -3175,20 +3804,44 @@ class BotRunner(QObject):
                                 xp_b2 = grab_region_bgr(win["xp_btn_rect"], reject_black=True)
                                 rl_b2 = grab_region_bgr(win["roll_btn_rect"], reject_black=True)
                                 sh_vis_b = ShopTemplateScanner.is_shop_hud_visible(xp_b2, rl_b2)
-                            orbs_b, _tac_b = self._scan_live_orbs_now(win, phase_b, shop_hud_visible=sh_vis_b)
+                            orbs_b, tac_b = self._scan_live_orbs_now(win, phase_b, shop_hud_visible=sh_vis_b)
                             if orbs_b:
                                 ox, oy, _col = orbs_b[0]
-                                if self.controller.pickup_orb((ox, oy)):
-                                    bkey_b = (ox // 48, oy // 48)
+                                bkey_b = (ox // 48, oy // 48)
+                                with self._orb_lock:
+                                    unit_bars_b = list(self._latest_unit_bars)
+                                    attempt_b = int(self._orb_fail_counts.get(bkey_b, 0))
+                                    tac_ref_b = tac_b or self._latest_tactician_xy
+                                click_xy = self._compute_orb_walk_target_safe(
+                                    (ox, oy),
+                                    unit_bars=unit_bars_b,
+                                    tactician_xy=tac_ref_b,
+                                    scale=float(win.get("scale") or 1.0),
+                                    attempt=attempt_b,
+                                    win=win,
+                                )
+                                if self.controller.pickup_orb(click_xy):
                                     with self._orb_lock:
                                         self._last_orb_target_xy = (ox, oy)
-                                        cnt_b = self._orb_click_counts.get(bkey_b, 0) + 1
-                                        self._orb_click_counts[bkey_b] = cnt_b
-                                        if cnt_b >= 2:
-                                            self._orb_blacklist.append((ox, oy))
+                                        self._orb_suppress_until[bkey_b] = time.time() + 1.2
+                                        new_cnt_b = attempt_b + 1
+                                        self._orb_fail_counts[bkey_b] = new_cnt_b
+                                        if new_cnt_b >= 3:
                                             self._orb_suppress_until[bkey_b] = time.time() + 12.0
-                                        else:
-                                            self._orb_suppress_until[bkey_b] = time.time() + 2.8
+                                            self._orb_blacklist.append((ox, oy))
+                                        self._latest_orbs_xy = [
+                                            pt for pt in self._latest_orbs_xy
+                                            if abs(int(pt[0]) - ox) > 48 or abs(int(pt[1]) - oy) > 48
+                                        ]
+                                        self._orb_prev_frame = [
+                                            ent for ent in self._orb_prev_frame
+                                            if not (
+                                                isinstance(ent, tuple)
+                                                and len(ent) >= 2
+                                                and abs(int(ent[0]) - ox) <= 48
+                                                and abs(int(ent[1]) - oy) <= 48
+                                            )
+                                        ]
                                     last_orb_ts = time.time()
                                     self._refresh_items_after_orb_pickup(win)
                                     last_hud_ocr_ts = 0.0
@@ -3359,9 +4012,21 @@ class BotRunner(QObject):
                     eff_win = self._make_effective_window(win)
                     is_fg = bool(win.get("found") and self.roi.is_tft_foreground())
                     is_app_fg = bool(self.roi.is_app_foreground())
+                    if is_fg:
+                        self._last_tft_fg_ts = time.time()
+                        self._fg_loss_streak = 0
+                    elif not is_app_fg and self._last_fg_pair and self._last_fg_pair[0]:
+                        # Debounce single-tick (True, _) -> (False, False) UE 5.7 focus flicker across 2 polls (400ms)
+                        self._fg_loss_streak += 1
+                    else:
+                        self._fg_loss_streak = 0
+
                     if (is_fg, is_app_fg) != self._last_fg_pair:
-                        self._last_fg_pair = (is_fg, is_app_fg)
-                        self.foreground_signal.emit(is_fg, is_app_fg)
+                        if not is_fg and not is_app_fg and self._last_fg_pair and self._last_fg_pair[0] and self._fg_loss_streak < 2:
+                            pass  # Wait 1 more fast 200ms poll before hiding overlays/FloatingLiquidOverlay
+                        else:
+                            self._last_fg_pair = (is_fg, is_app_fg)
+                            self.foreground_signal.emit(is_fg, is_app_fg)
 
                     # Check 3-star opponent warnings & sync live local HP/Augments from TFTEoGStats.json
                     players_snap = self.live_pool.get_players_snapshot()
@@ -3430,9 +4095,16 @@ class BotRunner(QObject):
                             self.state.update_hud(shop=curr_keys, capture_ts=cap_ts_shop)
 
                     # Scan item bench, HUD OCR, board/bench units & Armory when TFT window is foreground
+                    # Skip full-window capture during Carousel; throttle to 2.2s during Combat unless forced!
                     frame_bgr_cache = None
                     frame_bgr_cap_ts = 0.0
-                    if win.get("found") and is_fg and (self._force_item_scan or (now - last_item_scan) >= 1.2):
+                    full_scan_interval = 2.2 if cur_phase_lt == "combat" else 1.2
+                    if (
+                        win.get("found")
+                        and is_fg
+                        and cur_phase_lt != "carousel"
+                        and (self._force_item_scan or (now - last_item_scan) >= full_scan_interval)
+                    ):
                         forced_scan_req = self._force_item_scan
                         self._force_item_scan = False
                         last_item_scan = now
@@ -3448,6 +4120,7 @@ class BotRunner(QObject):
                                 return win_bgr[cy0 : cy0 + r[3], cx0 : cx0 + r[2]]
 
                             # Passive HUD OCR (Stage + Stage 1 Wide Top-Bar fallback, Timer, Gold, Level, XP -> Level cross-check)
+                            prev_stage_lt = str(self.state.stage or "").strip()
                             st_val = self.ocr.read_stage(_crop(win["stage_rect"]))
                             if st_val is None:
                                 hs = float(win.get("hud_scale") or win.get("scale") or 1.0)
@@ -3460,10 +4133,12 @@ class BotRunner(QObject):
                                 wide_crop = _crop(wide_st_rect)
                                 if wide_crop.size > 0:
                                     st_val = self.ocr.read_stage(wide_crop)
+                            t_val = None
                             if win.get("timer_rect"):
                                 t_val = self.ocr.read_round_timer(_crop(win["timer_rect"]))
                                 if t_val is not None:
                                     self._round_timer_s = t_val
+                                    self._round_timer_ts = cap_ts
                             cxp, mxp = self.ocr.read_xp(_crop(win["xp_rect"]))
                             g_val = None
                             l_val = None
@@ -3494,6 +4169,9 @@ class BotRunner(QObject):
                                 max_xp=mxp,
                                 capture_ts=cap_ts,
                             )
+                            if str(self.state.stage or "").strip() != prev_stage_lt and t_val is None:
+                                self._round_timer_s = None
+                                self._round_timer_ts = 0.0
                             if hasattr(self.event_stream, "set_current_stage"):
                                 self.event_stream.set_current_stage(self.state.stage)
                             if hasattr(self.live_pool, "set_current_stage"):
@@ -3584,11 +4262,13 @@ class BotRunner(QObject):
                                         self._pandora_prev_equipped_total = eq_total_now
 
                                     eff_pandora = bool(directives_now.pandora_items or self._pandora_items_detected)
+                                    live_board_keys_hud = self._get_board_keys_snapshot()
+                                    item_plan_hud = self._get_active_item_plan_snapshot(comp_snap)
                                     advice = _call_compat(
                                         self.item_planner.get_item_craft_advice,
                                         (items, comp_snap),
                                         {
-                                            "owned_board_champs": own_board_keys,
+                                            "owned_board_champs": live_board_keys_hud,
                                             "equipped_counts": eq_counts_snap,
                                         },
                                         {
@@ -3597,6 +4277,8 @@ class BotRunner(QObject):
                                             "stage": self.state.stage,
                                             "board_units": self.state.to_dict().get("board") or {},
                                             "thief_gloves_priority": bool(getattr(directives_now, "thief_gloves_priority", False)),
+                                            "slam_all_items": bool(getattr(directives_now, "slam_all_items", False)),
+                                            "comp_item_plan": item_plan_hud,
                                         },
                                     )
                                     self.item_hud_signal.emit(advice)
@@ -3647,15 +4329,29 @@ class BotRunner(QObject):
                                     # Hysteresis: >=1 red bar enters/holds combat (except idle PvE creeps in confirmed planning);
                                     # >=2 consecutive 0-bar ticks exit combat
                                     if (len(red_bars) >= 1 and not pve_planning) or self.live_pool.phase == "combat":
+                                        was_in_combat_e = bool(self.state.in_combat)
                                         self._combat_zero_streak = 0
                                         self.state.update_hud(in_combat=True)
+                                        if not was_in_combat_e:
+                                            self._round_timer_s = None
+                                            self._round_timer_ts = 0.0
                                     else:
                                         self._combat_zero_streak += 1
                                         if pve_planning or self._combat_zero_streak >= 2 or self.live_pool.phase == "planning":
                                             was_in_combat_v = bool(self.state.in_combat)
                                             self.state.update_hud(in_combat=False)
                                             if was_in_combat_v:
-                                                self._last_combat_exit_ts = time.time()
+                                                exit_now = time.time()
+                                                self._last_combat_exit_ts = exit_now
+                                                self._round_timer_s = None
+                                                self._round_timer_ts = 0.0
+                                                with self._orb_lock:
+                                                    self._orb_vfx_suppress_until = max(
+                                                        self._orb_vfx_suppress_until, exit_now + 2.0
+                                                    )
+                                                    self._orb_prev_frame = []
+                                                    self._latest_orbs_xy = []
+                                                    self._orb_pending_confirm = False
 
                                 bs_rect = win["board_scan_rect"]
                                 bs_crop = _crop(bs_rect)
@@ -3665,18 +4361,29 @@ class BotRunner(QObject):
                                 if bs_crop.size > 0:
                                     active_hexes = self._get_active_board_hexes(win)
                                     g_bars = BoardVisionScanner.detect_green_hp_bars(bs_crop, bs_rect[0], bs_rect[1], win["scale"])
-                                    occ_hexes = BoardVisionScanner.map_bars_to_hexes(g_bars, active_hexes, win["scale"])
-                                    for bx, by, bw, bh in g_bars:
-                                        mapped_rc = BoardVisionScanner.map_bars_to_hexes(
-                                            [(bx, by, bw, bh)], active_hexes, win["scale"]
+                                    bar_item_cnts: Dict[Tuple[int, int, int, int], int] = {
+                                        bar_g: int(
+                                            BoardVisionScanner.count_items_under_bar(
+                                                bs_crop, bar_g[0] - bs_rect[0], bar_g[1] - bs_rect[1], win["scale"]
+                                            )
                                         )
-                                        if mapped_rc:
-                                            cnt_it = BoardVisionScanner.count_items_under_bar(
-                                                bs_crop, bx - bs_rect[0], by - bs_rect[1], win["scale"]
+                                        for bar_g in g_bars
+                                    }
+                                    mapped_board = self._map_bars_to_hexes_with_bars_safe(
+                                        g_bars, active_hexes, win["scale"], item_counts=bar_item_cnts
+                                    )
+                                    for rc_b, bar_m in mapped_board:
+                                        occ_hexes.append(rc_b)
+                                        cnt_it = bar_item_cnts.get(bar_m)
+                                        if cnt_it is None:
+                                            cnt_it = int(
+                                                BoardVisionScanner.count_items_under_bar(
+                                                    bs_crop, bar_m[0] - bs_rect[0], bar_m[1] - bs_rect[1], win["scale"]
+                                                )
                                             )
-                                            hex_item_counts[mapped_rc[0]] = max(
-                                                hex_item_counts.get(mapped_rc[0], 0), int(cnt_it)
-                                            )
+                                        hex_item_counts[rc_b] = max(
+                                            hex_item_counts.get(rc_b, 0), int(cnt_it)
+                                        )
                                     if occ_hexes:
                                         self.detected_board_hexes = occ_hexes
                                         self.board_scan_signal.emit(occ_hexes)
@@ -3713,6 +4420,7 @@ class BotRunner(QObject):
                                         with self._orb_lock:
                                             self._orb_prev_frame = []
                                             self._latest_orbs_xy = []
+                                            self._orb_pending_confirm = False
 
                                 bcs_rect = win.get("bench_scan_rect")
                                 occ_bench: List[int] = []
@@ -3722,8 +4430,11 @@ class BotRunner(QObject):
                                         b_bars = BoardVisionScanner.detect_green_hp_bars(bcs_crop, bcs_rect[0], bcs_rect[1], win["scale"])
                                         occ_bench = BoardVisionScanner.map_bars_to_bench(b_bars, win["bench_slots"], win["scale"])
 
-                                # Sync live board & bench into TFTGameStateTracker (skip if bot started acting/dragging mid-scan!)
-                                if not (self._action_in_flight or self.controller.is_bot_dragging):
+                                # Sync live board & bench into TFTGameStateTracker (skip if bot started acting/dragging mid-scan or during 2.2s post-combat settle!)
+                                if (
+                                    not (self._action_in_flight or self.controller.is_bot_dragging)
+                                    and (time.time() - self._last_combat_exit_ts) >= 2.2
+                                ):
                                     eog_units: List[Dict[str, Any]] = []
                                     if not self.live_pool.is_match_finished:
                                         me_pl = next((pl for pl in players_snap if pl.is_me), None)
@@ -3951,7 +4662,12 @@ class BotRunner(QObject):
 
                 if not self.roi.last_window.get("found"):
                     time.sleep(0.75)
-                elif self.dnd_mode and not (self._last_fg_pair and self._last_fg_pair[0]):
+                elif (
+                    self.dnd_mode
+                    and not (self._last_fg_pair and self._last_fg_pair[0])
+                    and self._fg_loss_streak == 0
+                    and (time.time() - self._last_tft_fg_ts) >= 0.90
+                ):
                     time.sleep(0.60)
                 elif self.shadow_hud_enabled and self._compute_active_phase() == "carousel":
                     time.sleep(0.12)

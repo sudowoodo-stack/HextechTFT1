@@ -317,6 +317,15 @@ def _parse_rc_key(raw_key: Any) -> Optional[Tuple[int, int]]:
     return None
 
 
+def _is_unverified_unit(raw_v: Any) -> bool:
+    """Return True when a board unit explicitly carries identity_verified=False."""
+    if isinstance(raw_v, dict):
+        return raw_v.get("identity_verified") is False
+    if isinstance(raw_v, (str, BoardUnitSpec)):
+        return False
+    return getattr(raw_v, "identity_verified", True) is False
+
+
 def _has_choreographer_trait(traits: Iterable[str]) -> bool:
     for t in traits:
         tl = strip_accents(str(t)).lower()
@@ -365,16 +374,21 @@ def _select_disjoint_pairs(
     n_mixed: int,
     anchor_col: int = 6,
     lock_right_corner: bool = False,
+    blocked_hexes: Optional[Set[Tuple[int, int]]] = None,
 ) -> Optional[Tuple[List[Tuple[Tuple[int, int], Tuple[int, int]]], List[Tuple[Tuple[int, int], Tuple[int, int]]], List[Tuple[Tuple[int, int], Tuple[int, int]]]]]:
     """Backtracking selector for mutually non-adjacent odd-r hex pairs (<= 6 pairs deep, <0.05ms)."""
-    back_pool = list(_DUET_BACK_PAIRS_RIGHT if (lock_right_corner or anchor_col >= 4) else _DUET_BACK_PAIRS_LEFT)
+    blocked = blocked_hexes or set()
+    back_pool = [
+        p for p in (_DUET_BACK_PAIRS_RIGHT if (lock_right_corner or anchor_col >= 4) else _DUET_BACK_PAIRS_LEFT)
+        if p[0] not in blocked and p[1] not in blocked
+    ]
     if lock_right_corner:
         # Prioritize pairs containing (3, 6) first
         back_pool.sort(key=lambda p: (0 if (3, 6) in p else 1))
-    front_pool = list(_DUET_FRONT_PAIRS)
+    front_pool = [p for p in _DUET_FRONT_PAIRS if p[0] not in blocked and p[1] not in blocked]
     if n_front > 3:
-        front_pool.extend(_DUET_OVERFLOW_FRONT_PAIRS)
-    mixed_pool = list(_DUET_MIXED_PAIRS)
+        front_pool.extend(p for p in _DUET_OVERFLOW_FRONT_PAIRS if p[0] not in blocked and p[1] not in blocked)
+    mixed_pool = [p for p in _DUET_MIXED_PAIRS if p[0] not in blocked and p[1] not in blocked]
 
     chosen_all: List[Tuple[Tuple[int, int], Tuple[int, int]]] = []
     chosen_b: List[Tuple[Tuple[int, int], Tuple[int, int]]] = []
@@ -538,6 +552,8 @@ class PositioningEngine:
                     priority_score=u.priority_score,
                 )
             elif isinstance(u, dict):
+                if _is_unverified_unit(u):
+                    continue
                 ck = normalize_champ_key(u.get("key", ""))
                 if not ck or ck == "unknown":
                     continue
@@ -554,6 +570,8 @@ class PositioningEngine:
                     continue
                 sp = self.make_unit_spec(unit_id=f"{ck}#{idx}", champ_key=ck, star=1, items=(), current_rc=rc)
             else:
+                if _is_unverified_unit(u):
+                    continue
                 ck = normalize_champ_key(getattr(u, "key", ""))
                 if not ck or ck == "unknown":
                     continue
@@ -639,6 +657,8 @@ class PositioningEngine:
                 if ck and ck != "unknown":
                     out.append(self.make_unit_spec(unit_id=f"{ck}#{idx}", champ_key=ck))
             elif isinstance(item, dict):
+                if _is_unverified_unit(item):
+                    continue
                 ck = normalize_champ_key(item.get("key", ""))
                 if ck and ck != "unknown":
                     rc = _parse_rc_key(item.get("current_rc") or item.get("rc"))
@@ -648,6 +668,19 @@ class PositioningEngine:
                             champ_key=ck,
                             star=int(item.get("star") or item.get("tier") or 1),
                             items=item.get("items") or (),
+                            current_rc=rc,
+                        )
+                    )
+            elif not _is_unverified_unit(item):
+                ck = normalize_champ_key(getattr(item, "key", ""))
+                if ck and ck != "unknown":
+                    rc = _parse_rc_key(getattr(item, "current_rc", None))
+                    out.append(
+                        self.make_unit_spec(
+                            unit_id=f"{ck}#{idx}",
+                            champ_key=ck,
+                            star=int(getattr(item, "star", 1) or 1),
+                            items=getattr(item, "items", ()) or (),
                             current_rc=rc,
                         )
                     )
@@ -860,7 +893,7 @@ class PositioningEngine:
     ) -> PositioningPlan:
         """Solve Challenger Set 19 board positioning via unary + pairwise/global scoring + 2-opt refinement."""
         t0 = time.perf_counter()
-        # Extract any raw occupied 'unknown' board hexes so solver never targets an occupied unverified hex
+        # Extract any raw occupied 'unknown' or unverified (identity_verified=False) board hexes as immovable obstacles
         blocked_unknown_hexes: Set[Tuple[int, int]] = set()
         if isinstance(board_units, dict):
             for raw_k, raw_v in board_units.items():
@@ -869,7 +902,7 @@ class PositioningEngine:
                     continue
                 uk_raw = raw_v.get("key", "") if isinstance(raw_v, dict) else (raw_v if isinstance(raw_v, str) else getattr(raw_v, "key", ""))
                 uk_norm = normalize_champ_key(str(uk_raw or ""))
-                if not uk_norm or uk_norm == "unknown":
+                if not uk_norm or uk_norm == "unknown" or _is_unverified_unit(raw_v):
                     blocked_unknown_hexes.add(rc_u)
         specs = self._coerce_unit_specs(board_units, target_comp=target_comp)
         threat = self.analyze_lobby_threats(live_players=live_players, visual_enemy_side=visual_enemy_side)
@@ -1445,6 +1478,7 @@ class PositioningEngine:
                 anchor_col=anchor_col,
                 lock_right_corner=its_me_baby,
                 primary_carry_idx=primary_carry_idx,
+                blocked_hexes=blocked_unknown_hexes,
             )
 
         # Greedy priority fill for any unseeded units
@@ -1522,7 +1556,10 @@ class PositioningEngine:
                     best_rc = rc
 
             if best_rc is None:
-                best_rc = next(rc for rc in ALL_BOARD_HEXES if rc not in used_hexes)
+                best_rc = next(
+                    (rc for rc in ALL_BOARD_HEXES if rc not in used_hexes and rc not in blocked_unknown_hexes),
+                    next(rc for rc in ALL_BOARD_HEXES if rc not in used_hexes),
+                )
             placement[u_idx] = best_rc
             used_hexes.add(best_rc)
             if best_rc[0] == 0:
@@ -1683,6 +1720,7 @@ class PositioningEngine:
         anchor_col: int,
         lock_right_corner: bool,
         primary_carry_idx: int,
+        blocked_hexes: Optional[Set[Tuple[int, int]]] = None,
     ) -> None:
         """Seed Strange Duet onto mathematically exact mutually-non-adjacent odd-r hex pairs (adj_count == 1)."""
         front_idxs = [i for i, sp in enumerate(specs) if sp.is_frontline_archetype]
@@ -1717,6 +1755,7 @@ class PositioningEngine:
             n_mixed=n_mixed_pairs,
             anchor_col=anchor_col,
             lock_right_corner=lock_right_corner,
+            blocked_hexes=blocked_hexes,
         )
         if selected is None:
             return
@@ -1906,7 +1945,7 @@ class PositioningEngine:
         if _dir_flag(directives, "lock_board_units") or "lock_board_units" in (plan.active_rules or ()):
             return None
 
-        # 1. Build current board map {(r, c): BoardUnitSpec} + track occupied 'unknown' hexes
+        # 1. Build current board map {(r, c): BoardUnitSpec} (verified known units only) + track occupied unknown/unverified obstacle hexes
         cur_specs = self.build_unit_specs_from_board(current_board)
         cur_map: Dict[Tuple[int, int], BoardUnitSpec] = {
             sp.current_rc: sp for sp in cur_specs if sp.current_rc is not None

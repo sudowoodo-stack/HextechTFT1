@@ -26,6 +26,7 @@ DATASET_DIR = DATA_DIR / "datasets"
 
 CONFIG_FILE = DATA_DIR / "bot_config.json"
 BOARD_POS_FILE = DATA_DIR / "vitri_tuong.json"
+COMP_ITEM_PLANS_FILE = DATA_DIR / "comp_item_plans.json"
 CUSTOM_TEMPLATES_DIR = DATA_DIR / "custom_templates"
 
 
@@ -95,6 +96,7 @@ class BotConfig:
     show_pool_hud: bool = True
     auto_flex_comp: bool = False
     auto_orb_pickup: bool = False
+    strict_bis_crafting: bool = True
     qwen_enabled: bool = False
     sound_enabled: bool = True
     match_threshold: float = 0.72
@@ -234,6 +236,40 @@ def save_board_positions(pos: Dict[str, Tuple[int, int]], path: Path = BOARD_POS
     with _CONFIG_SAVE_LOCK:
         ensure_dirs()
         serializable = {str(k): [int(v[0]), int(v[1])] for k, v in pos.items()}
+        _atomic_write_json(path, serializable)
+
+
+def load_comp_item_plans(path: Path = COMP_ITEM_PLANS_FILE) -> Dict[str, Dict[str, Any]]:
+    """Thread-safely load persisted CompItemPlan blueprints keyed by comp_id."""
+    with _CONFIG_SAVE_LOCK:
+        ensure_dirs()
+        if not path.exists():
+            return {}
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return {}
+            out: Dict[str, Dict[str, Any]] = {}
+            for k, v in raw.items():
+                if isinstance(v, dict):
+                    out[str(k)] = dict(v)
+            return out
+        except Exception:
+            return {}
+
+
+def save_comp_item_plans(
+    plans: Dict[str, Dict[str, Any]],
+    path: Path = COMP_ITEM_PLANS_FILE,
+) -> None:
+    """Thread-safely and atomically persist CompItemPlan blueprints to disk."""
+    with _CONFIG_SAVE_LOCK:
+        ensure_dirs()
+        serializable: Dict[str, Dict[str, Any]] = {
+            str(k): dict(v)
+            for k, v in (plans or {}).items()
+            if isinstance(v, dict)
+        }
         _atomic_write_json(path, serializable)
 
 

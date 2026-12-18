@@ -2671,6 +2671,244 @@ def test_challenger_positioning_carousel_and_lag_mouse_suite(db: MetaTFTDatabase
     )
 
 
+def test_live_playtest_7_issues_regression_suite(db: MetaTFTDatabase) -> None:
+    """Section 14: End-to-end regression suite for all 7 live-playtest fixes (Orbs, Near-Unit Walk, BIS Blueprint, Role Guard, Identity Sync, Backline Hitbox/Cooldown, Carousel Speed/BIS & Black-Flash)."""
+    import math as _m
+    import random as _rnd
+    import tempfile
+    import time as _t
+    import cv2
+    import hextech.engine.controller as ctrl_mod
+    import hextech.theme as theme_mod
+    from hextech.agent.actions import ActionInvariantValidator, ActionType, AgentAction
+    from hextech.agent.closed_loop import ClosedLoopExecutor
+    from hextech.agent.fsm_planner import TacticalFSMPlanner
+    from hextech.agent.som_grounder import BENCH_TORSO_OFFSET_REF, BOARD_ROW_TORSO_OFFSETS_REF, SetOfMarksGrounder
+    from hextech.config import BotConfig, load_comp_item_plans, save_comp_item_plans
+    from hextech.engine.bot_runner import BotRunner
+    from hextech.engine.carousel import CarouselNavigator
+    from hextech.engine.controller import TFTActionController
+    from hextech.engine.game_state import TFTGameStateTracker
+    from hextech.engine.planners import (
+        AugmentDirectives,
+        CompItemPlan,
+        ItemCraftPlanner,
+        is_item_role_allowed_for_champ,
+    )
+    from hextech.engine.positioning import PositioningEngine
+    from hextech.vision.auto_roi import TFTAutoROI
+    from hextech.vision.scanners import BoardVisionScanner, ItemBenchScanner
+
+    # ---- Issue #1: Hollow Blue Portal Swirl & Hollow Blue Champion Rejected by detect_loot_orbs ----
+    roi = TFTAutoROI()
+    win = roi.compute_rois(0, 0, 1920, 1200)
+    win.update({"found": True, "left": 0, "top": 0, "width": 1920, "height": 1200})
+    sc = win["scale"]
+    orb_r = win["orb_scan_rect"]
+    arena = np.full((orb_r[3], orb_r[2], 3), (38, 44, 48), dtype=np.uint8)
+    # Draw hollow neon-blue portal ring (bright blue perimeter, dark gray interior -> disk_lum == 0)
+    cv2.ellipse(arena, (560, 220), (42, 32), 0, 0, 360, (255, 195, 30), thickness=6)
+    # Draw hollow blue champion outline below a green HP bar (contourArea > 1500*sc^2, low interior blue fill)
+    bar_x, bar_y = 420, 320
+    arena[bar_y - 3 : bar_y + 3, bar_x - 35 : bar_x + 35] = (65, 220, 60)
+    cv2.ellipse(arena, (bar_x, bar_y + 52), (28, 38), 0, 0, 360, (250, 185, 35), thickness=4)
+    orbs_fp = BoardVisionScanner.detect_loot_orbs(
+        arena, orb_r[0], orb_r[1], sc, exclude_bars=[(orb_r[0] + bar_x, orb_r[1] + bar_y, 70, 6)]
+    )
+    assert len(orbs_fp) == 0, f"Hollow portal swirl or blue champion leaked into detect_loot_orbs: {orbs_fp}"
+
+    # ---- Issue #2: Near-Unit Orb Walk-Through Overshoot Avoids Champion Inspect Capsule ----
+    orb_pt = (win["board_hexes"][(1, 3)][0] + 15, win["board_hexes"][(1, 3)][1] - 18)
+    bar_pt = (win["board_hexes"][(1, 3)][0], win["board_hexes"][(1, 3)][1] - int(round(75 * sc)), 70, 6)
+    tac_pt = (orb_pt[0] - 180, orb_pt[1])
+    click_wp, near_u = BoardVisionScanner.compute_orb_walk_target(
+        orb_pt, tac_pt, [bar_pt], [win["board_hexes"][(1, 3)]], win, attempt=0
+    )
+    assert near_u is True and click_wp != orb_pt, "Near-unit orb must overshoot past champion Inspect capsule!"
+    # Click waypoint must lie strictly OUTSIDE champion Inspect capsule (bx +- 52*sc, by - 10..+106*sc)
+    in_capsule = (
+        abs(click_wp[0] - bar_pt[0]) <= 52.0 * sc
+        and (bar_pt[1] - 10.0 * sc) <= click_wp[1] <= (bar_pt[1] + 106.0 * sc)
+    )
+    assert not in_capsule, f"compute_orb_walk_target landed inside champion Inspect capsule: {click_wp} vs {bar_pt}"
+    # Retry attempt=1 rotates away from attempt=0 click point
+    click_wp2, _ = BoardVisionScanner.compute_orb_walk_target(
+        orb_pt, tac_pt, [bar_pt], [win["board_hexes"][(1, 3)]], win, attempt=1
+    )
+    assert click_wp2 != click_wp, "Retry attempt=1 must pick an alternate walk-through angle!"
+
+    # ---- Issue #3 & #5: Persistent CompItemPlan, Component Reservation & Hard Tank-vs-Rabadon Role Guard ----
+    comp = next((c for c in db.comps if len(c.items) >= 2), db.comps[0])
+    plan_bis = CompItemPlan.from_meta_comp(comp, db, strict_bis_only=True)
+    with tempfile.TemporaryDirectory() as td:
+        pfile = Path(td) / "comp_item_plans.json"
+        save_comp_item_plans({plan_bis.comp_id: plan_bis.to_dict()}, path=pfile)
+        loaded = load_comp_item_plans(path=pfile)
+        assert plan_bis.comp_id in loaded
+        restored = CompItemPlan.from_dict(loaded[plan_bis.comp_id])
+        assert restored.champ_bis == plan_bis.champ_bis and restored.strict_bis_only is True
+
+    # Hard role guard: Tank MUST NEVER receive Rabadon's Deathcap / Infinity Edge unless explicit BIS
+    tank_ck = next((k for k, ch in db.champions.items() if ch.role == "tank"), "braum")
+    ap_ck = next((k for k, ch in db.champions.items() if ch.role == "ap" and ch.attack_range >= 3), "ahri")
+    ok_rab_tank, _ = is_item_role_allowed_for_champ(tank_ck, "rabadonsdeathcap", db)
+    ok_ie_tank, _ = is_item_role_allowed_for_champ(tank_ck, "infinityedge", db)
+    ok_warmog_ap, _ = is_item_role_allowed_for_champ(ap_ck, "warmogsarmor", db)
+    ok_rab_ap, _ = is_item_role_allowed_for_champ(ap_ck, "rabadonsdeathcap", db)
+    assert ok_rab_tank is False and ok_ie_tank is False, "Tank was allowed to receive AP/AD carry item!"
+    assert ok_warmog_ap is False and ok_rab_ap is True, "AP carry role guard broken!"
+
+    # Component reservation + Step 3 strict guard: with locked AP BIS needing rod+rod & tear+tear,
+    # holding [rod, tear, bfsword, recurvebow] on a Tank-only board MUST NOT slam Rabadon/Shojin onto Tank!
+    custom_plan = CompItemPlan(
+        comp_id="test_ap_lock",
+        comp_title="Test AP Lock",
+        champ_bis={ap_ck: ["rabadonsdeathcap", "bluebuff", "jeweledgauntlet"], tank_ck: ["warmogsarmor", "gargoylestoneplate"]},
+        champ_priority=[ap_ck, tank_ck],
+        strict_bis_only=True,
+    )
+    ip = ItemCraftPlanner(db)
+    adv_strict = ip.get_item_craft_advice(
+        item_bench=[
+            {"slot": 0, "key": "needlesslylargerod"},
+            {"slot": 1, "key": "needlesslylargerod"},
+            {"slot": 2, "key": "tearofthegoddess"},
+            {"slot": 3, "key": "bfsword"},
+        ],
+        target_comp=comp,
+        owned_board_champs=[tank_ck],
+        board_units={"0,3": {"key": tank_ck, "star": 2, "items": [], "identity_verified": True}},
+        stage="2-5",
+        hp=85,
+        comp_item_plan=custom_plan,
+        strict_bis_mode=True,
+    )
+    assert not any(
+        a.get("champ_key") == tank_ck and a.get("item_key") in ("rabadonsdeathcap", "spearofshojin", "deathblade")
+        for a in adv_strict
+    ), f"Strict BIS planner slammed carry item onto tank: {adv_strict}"
+
+    # ---- Issue #5: Row-Role Dominant sync_live_board_and_bench + No move_unit Laundering + Validator Guard ----
+    st_id = TFTGameStateTracker()
+    # Suppose EoG is 1-round stale (carry had 1 item, tank had 0), while vision sees 1 item on frontline (0,3) and 0 on backline (3,0)!
+    # Row-role MUST strictly beat item-count so Tank stays at (0,3) and Carry stays at (3,0) (NO Front<->Back inversion!).
+    st_id.set_board_unit(0, 3, "unknown", star=1)
+    st_id.set_board_unit(3, 0, "unknown", star=1)
+    st_id.sync_live_board_and_bench(
+        occupied_hexes=[(0, 3), (3, 0)],
+        eog_units=[
+            {"key": tank_ck, "tier": 2, "items": []},
+            {"key": ap_ck, "tier": 2, "items": ["rabadonsdeathcap"]},
+        ],
+        occupied_bench_slots=[],
+        frontline_keys={tank_ck},
+        hex_item_counts={(0, 3): 1, (3, 0): 0},
+        eog_mtime=_t.time() + 10.0,
+    )
+    assert st_id.board[(0, 3)].key == tank_ck and st_id.board[(3, 0)].key == ap_ck, (
+        f"Front<->Back inversion in sync_live_board_and_bench! got (0,3)={st_id.board[(0,3)].key}, (3,0)={st_id.board[(3,0)].key}"
+    )
+    # move_unit MUST NOT launder identity_verified=False into True
+    st_id.board[(0, 3)].identity_verified = False
+    st_id.move_unit(("board", (0, 3)), ("board", (0, 4)))
+    assert st_id.board[(0, 4)].identity_verified is False, "move_unit laundered identity_verified=False into True!"
+    # ActionInvariantValidator MUST block SWAP_BOARD_UNITS & EQUIP_ITEM on unverified board unit
+    v_swap = ActionInvariantValidator.validate(
+        AgentAction(ActionType.SWAP_BOARD_UNITS, params={"src_rc": [0, 4], "dst_rc": [0, 2]}),
+        "planning",
+        st_id.to_dict(),
+        5,
+    )
+    v_eq = ActionInvariantValidator.validate(
+        AgentAction(ActionType.EQUIP_ITEM, params={"slot_idx": 0, "item_key": "warmogsarmor", "zone": "board", "loc": [0, 4]}),
+        "planning",
+        {**st_id.to_dict(), "item_bench": [{"slot": 0, "key": "warmogsarmor"}]},
+        5,
+    )
+    assert v_swap[0] is False and v_eq[0] is False, "Validator failed to reject action on unverified board unit!"
+    # PositioningEngine MUST treat unverified unit as immovable obstacle
+    eng_p = PositioningEngine(db)
+    p_unv = eng_p.solve_board(st_id.to_dict()["board"])
+    assert (0, 4) not in p_unv.assignments, f"PositioningEngine planned over unverified hex (0,4): {p_unv.assignments}"
+
+    # ---- Issue #7: Row-Aware Torso Offsets, Mid-Craft Drag #1 Abort & 2-Fail 18s Target Cooldown ----
+    assert BOARD_ROW_TORSO_OFFSETS_REF == (18.0, 14.0, 10.0, 6.0) and BENCH_TORSO_OFFSET_REF == 8.0
+    som = SetOfMarksGrounder()
+    p_r0 = som.resolve_unit_point(win, "board", [0, 3], torso=True)
+    p_r3 = som.resolve_unit_point(win, "board", [3, 6], torso=True)
+    assert p_r0[1] == int(round(win["board_hexes"][(0, 3)][1] - 18.0 * sc))
+    assert p_r3[1] == int(round(win["board_hexes"][(3, 6)][1] - 6.0 * sc))
+    # Verify (3,6) no longer has the old +56px rightward drift (true 1200p x ≈ 1390, old was 1446)
+    assert 1375 <= win["board_hexes"][(3, 6)][0] <= 1405, f"Row 3 col 6 X off: {win['board_hexes'][(3, 6)]}"
+
+    # Mid-craft Drag #1 fast-fail: if Drag #1 fails verification, Drag #2 MUST NOT run!
+    ctrl_c = TFTActionController(roi, safe_mode=False, dnd_mode=False)
+    ctrl_c.roi.last_window = win
+    ctrl_c.can_act = lambda *a, **kw: True  # type: ignore[method-assign]
+    drag_calls = []
+    ctrl_c.equip_item_to_unit = lambda ixy, uxy, torso_offset_ref=None: (drag_calls.append((ixy, uxy, torso_offset_ref)), True)[1]  # type: ignore[method-assign]
+    orig_sl_c = ctrl_mod.time.sleep
+    try:
+        ctrl_mod.time.sleep = lambda _s: None
+        ok_craft = ctrl_c.craft_item_pair_on_unit(
+            0, 1, [(100, 100), (100, 160)], (1390, 750), verify_first_drag_fn=lambda: False, torso_offset_ref=6.0
+        )
+    finally:
+        ctrl_mod.time.sleep = orig_sl_c
+    assert ok_craft is False and len(drag_calls) == 1 and not ctrl_c.last_craft_consumed_slots, (
+        f"Mid-craft Drag #1 fast-fail failed: ok={ok_craft}, drags={len(drag_calls)}"
+    )
+
+    # Target-scoped 18s cooldown after 2 consecutive failures on same hex (even across rotating slot_a/slot_b!)
+    ex_cd = ClosedLoopExecutor(ctrl_c, som, st_id, shadow_only=False)
+    ex_cd._record_item_loc_failure(("board", (3, 6)))
+    assert ("board", (3, 6)) not in ex_cd.get_item_cooldown_locs(), "Should allow Retry #2 with downward nudge first!"
+    ex_cd._record_item_loc_failure(("board", (3, 6)))
+    assert ("board", (3, 6)) in ex_cd.get_item_cooldown_locs(), "2 consecutive fails must lock target hex for 18s!"
+
+    # ---- Issue #4: Net Missing-BIS Deficit Carousel Scoring + Fast Zero-Teleport Mouse + Track-Guided Scan ----
+    assert CarouselNavigator.PROBE_CADENCE_S <= 0.20
+    # With locked AP comp needing Rabadon (rod+rod), holding 1 rod on bench:
+    # A 1-cost carrying exact finishing Rod MUST crush a random 4-cost carrying dead Chain Vest!
+    c_scores = ip.score_carousel_candidates(
+        [
+            {"track_id": 1, "key": "chainvest", "xy": (960 + 200, 520), "champ_cost": 4},
+            {"track_id": 2, "key": "needlesslylargerod", "xy": (960 - 200, 520), "champ_cost": 1},
+        ],
+        target_comp=comp,
+        bench_components=["needlesslylargerod"],
+        equipped_counts={},
+        stage_num=3,
+        comp_item_plan=custom_plan,
+        owned_board_champs={ap_ck},
+        nav_state="FREE_NAV",
+    )
+    assert c_scores[0]["track_id"] == 2 and c_scores[0]["total_score"] > c_scores[1]["total_score"] + 50.0, (
+        f"Missing Carry #1 BIS Rod did not crush dead 4-cost Vest: {c_scores}"
+    )
+    # Fast zero-teleport Carousel glide duration (< 160ms for 250px, still >= 8 continuous steps!)
+    d_car = TFTActionController.compute_human_move_duration(250.0, scale=1.0, speed_mult=0.38, min_floor_s=0.045, rng=_rnd.Random(3))
+    assert 0.045 <= d_car <= 0.165, f"Carousel move duration out of fast-human bounds: {d_car:.3f}s"
+
+    # ---- Issue #6: Black-Flash Fixes (No Acrylic Blur + Status Deduplication + Safe Defaults) ----
+    import ast as _ast
+    import inspect
+    acr_tree = _ast.parse(inspect.getsource(theme_mod.apply_win32_acrylic_blur))
+    called_attrs = {n.attr for n in _ast.walk(acr_tree) if isinstance(n, _ast.Attribute)}
+    assert "SetWindowCompositionAttribute" not in called_attrs, "Undocumented Win11 MPO Acrylic blur still active!"
+    runner_bf = BotRunner(BotConfig(safe_copilot_mode=True, dnd_mode=True), db)
+    emitted_st = []
+    runner_bf.status_signal.connect(lambda d: emitted_st.append(d))
+    runner_bf._emit_status()
+    runner_bf._emit_status()
+    assert len(emitted_st) == 1, f"_emit_status() did not deduplicate identical payloads: emitted {len(emitted_st)}x"
+
+    print(
+        f"[PASS] Section 14 Live-Playtest 7-Issues Suite (0 hollow/blue orb FPs, near-unit overshoot, "
+        f"strict BIS/role lock, row-role sync, Row 3 hitbox + fast-fail, Carousel BIS + {d_car*1000:.0f}ms glide, 0 Acrylic MPO)"
+    )
+
+
 if __name__ == "__main__":
     if os.environ.get("QT_QPA_PLATFORM") == "offscreen" and Path(r"C:\Windows\Fonts").exists():
         os.environ.setdefault("QT_QPA_FONTDIR", r"C:\Windows\Fonts")
@@ -2689,5 +2927,6 @@ if __name__ == "__main__":
     test_six_round_challenger_audit_regressions(database)
     test_zero_teleport_human_mouse_motion()
     test_challenger_positioning_carousel_and_lag_mouse_suite(database)
+    test_live_playtest_7_issues_regression_suite(database)
     render_ui_snapshots(database)
     print("\nALL TESTS PASSED SUCCESSFULLY!")

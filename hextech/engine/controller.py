@@ -7,7 +7,7 @@ import math
 import random
 import threading
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import keyboard
 
@@ -332,6 +332,7 @@ class TFTActionController:
         speed_mult: float = 1.0,
         min_duration_s: float = 0.0,
         rng: Optional[random.Random] = None,
+        min_floor_s: float = 0.0,
     ) -> float:
         """Compute natural Fitts-law travel duration with organic fast/slow tempo variation (never robotic or instant)."""
         sc = max(0.5, float(scale or 1.0))
@@ -343,9 +344,14 @@ class TFTActionController:
         base_s = 0.115 + 0.00022 * norm_dist + 0.070 * math.log1p(norm_dist / 42.0)
         # Organic per-move fast/slow tempo variation
         tempo_jitter = r.uniform(0.80, 1.26)
-        sm = max(0.45, float(speed_mult))
+        if min_floor_s > 0.0:
+            sm = max(0.32, float(speed_mult))
+            floor_s = float(min_floor_s)
+        else:
+            sm = max(0.45, float(speed_mult))
+            floor_s = 0.11 * max(0.60, sm)
         dur = base_s * sm * tempo_jitter
-        dur = max(0.11 * max(0.60, sm), min(0.88, dur))
+        dur = max(floor_s, min(0.88, dur))
         if min_duration_s > 0.0:
             dur = max(dur, float(min_duration_s) * r.uniform(0.92, 1.18))
         return float(dur)
@@ -504,6 +510,7 @@ class TFTActionController:
         arc_scale: float = 1.0,
         allow_lmb_held: bool = False,
         require_foreground: bool = True,
+        min_floor_s: float = 0.0,
     ) -> Tuple[bool, bool, bool]:
         """Glide cursor smoothly from live position to target_xy (ZERO teleport) with variable fast/slow speed & human-wrench abort.
 
@@ -541,15 +548,17 @@ class TFTActionController:
                 speed_mult=speed_mult,
                 min_duration_s=min_duration_s,
                 rng=self._rng,
+                min_floor_s=min_floor_s,
             )
             if dist <= 3.0 * sc and min_duration_s <= 0.0:
                 self._move_cursor_sendinput(dst_x, dst_y, clamp=clamp, verify_exact=True)
                 return True, False, False
 
+            traj_min_dur = float(min_floor_s) if min_floor_s > 0.0 else 0.06
             traj = self.build_human_trajectory(
                 (start_x, start_y),
                 (dst_x, dst_y),
-                duration_s=max(duration_s, 0.06),
+                duration_s=max(duration_s, traj_min_dur),
                 scale=sc,
                 arc_scale=arc_scale,
                 rng=self._rng,
@@ -698,6 +707,7 @@ class TFTActionController:
         require_foreground: bool = True,
         speed_mult: float = 1.0,
         pre_settle_s: float = 0.055,
+        carousel_fast: bool = False,
     ) -> bool:
         with self._input_lock:
             if self.safe_mode or self.abort_requested:
@@ -714,16 +724,25 @@ class TFTActionController:
                 clamp=True,
                 speed_mult=speed_mult,
                 require_foreground=require_foreground,
+                min_floor_s=0.045 if carousel_fast else 0.0,
             )
             if not moved:
                 return False
             if pre_settle_s > 0.0:
-                time.sleep(
-                    self._rng.uniform(
-                        max(0.014, pre_settle_s * 0.72),
-                        max(0.022, pre_settle_s * 1.24),
+                if carousel_fast:
+                    time.sleep(
+                        self._rng.uniform(
+                            max(0.007, pre_settle_s * 0.70),
+                            max(0.013, pre_settle_s * 1.30),
+                        )
                     )
-                )
+                else:
+                    time.sleep(
+                        self._rng.uniform(
+                            max(0.014, pre_settle_s * 0.72),
+                            max(0.022, pre_settle_s * 1.24),
+                        )
+                    )
             if (
                 self.safe_mode
                 or self.abort_requested
@@ -740,8 +759,9 @@ class TFTActionController:
             if not _send_mouse_flag(MOUSEEVENTF_RIGHTDOWN):
                 return False
             self._mark_bot_input()
+            hold_floor = 0.018 if carousel_fast else 0.030
             try:
-                time.sleep(max(0.030, hold_s * self._rng.uniform(0.85, 1.22)))
+                time.sleep(max(hold_floor, hold_s * self._rng.uniform(0.85, 1.22)))
             finally:
                 _send_mouse_flag(MOUSEEVENTF_RIGHTUP)
                 self._mark_bot_input()
@@ -953,12 +973,42 @@ class TFTActionController:
     def toggle_shop_lock(self, lock_xy: Tuple[int, int]) -> bool:
         return self.left_click(lock_xy[0], lock_xy[1], hold_s=0.055, restore_cursor=True, speed_mult=1.05)
 
-    def sell_at_point(self, xy: Tuple[int, int]) -> bool:
+    def _infer_torso_offset_ref(self, unit_xy: Tuple[int, int], for_grab: bool = False) -> float:
+        """Infer perspective-aware vertical torso/grab offset (in 1080p ref px) from unit_xy[1] vs board rows & bench."""
+        row_offsets = (16.0, 13.0, 10.0, 6.0) if for_grab else (18.0, 14.0, 10.0, 6.0)
+        bench_offset = 8.0
+        win = self.roi.last_window or {}
+        board_hexes = win.get("board_hexes") or {}
+        bench_slots = win.get("bench_slots") or []
+        uy = float(unit_xy[1])
+        cands: List[Tuple[float, float]] = []
+        if board_hexes:
+            for r in range(4):
+                ys = [float(board_hexes[(r, c)][1]) for c in range(7) if (r, c) in board_hexes]
+                if ys:
+                    row_y = sum(ys) / len(ys)
+                    cands.append((abs(uy - row_y), row_offsets[r]))
+        if bench_slots:
+            b_ys = [float(pt[1]) for pt in bench_slots if pt and len(pt) >= 2]
+            if b_ys:
+                bench_y = sum(b_ys) / len(b_ys)
+                cands.append((abs(uy - bench_y), bench_offset))
+        if not cands:
+            return 14.0
+        cands.sort(key=lambda item: item[0])
+        return float(cands[0][1])
+
+    def sell_at_point(self, xy: Tuple[int, int], torso_offset_ref: Optional[float] = None) -> bool:
         with self._input_lock:
             if self.abort_requested or not self.can_act():
                 return False
             sc = float(self.roi.last_window.get("scale") or 1.0)
-            torso_xy = (int(xy[0]), int(round(xy[1] - 24 * sc)))
+            off_ref = (
+                float(torso_offset_ref)
+                if torso_offset_ref is not None
+                else self._infer_torso_offset_ref(xy, for_grab=False)
+            )
+            torso_xy = (int(xy[0]), int(round(xy[1] - off_ref * sc)))
             target_xy = self.roi.clamp_point(torso_xy[0], torso_xy[1])
             moved, _, _ = self._smooth_move_to(
                 target_xy,
@@ -986,24 +1036,36 @@ class TFTActionController:
 
     def deploy_bench_to_board(self, bench_xy: Tuple[int, int], hex_xy: Tuple[int, int]) -> bool:
         sc = float(self.roi.last_window.get("scale") or 1.0)
-        grab_xy = (int(bench_xy[0]), int(round(bench_xy[1] - 20.0 * sc)))
+        off_ref = self._infer_torso_offset_ref(bench_xy, for_grab=True)
+        grab_xy = (int(bench_xy[0]), int(round(bench_xy[1] - off_ref * sc)))
         return self.drag_ue5(grab_xy, hex_xy, duration_s=0.30, arrival_hold_s=0.090, speed_mult=1.02)
 
     def bench_from_board(self, hex_xy: Tuple[int, int], bench_xy: Tuple[int, int]) -> bool:
         sc = float(self.roi.last_window.get("scale") or 1.0)
-        grab_xy = (int(hex_xy[0]), int(round(hex_xy[1] - 20.0 * sc)))
+        off_ref = self._infer_torso_offset_ref(hex_xy, for_grab=True)
+        grab_xy = (int(hex_xy[0]), int(round(hex_xy[1] - off_ref * sc)))
         return self.drag_ue5(grab_xy, bench_xy, duration_s=0.30, arrival_hold_s=0.090, speed_mult=1.02)
 
     def swap_board_units(self, src_xy: Tuple[int, int], dst_xy: Tuple[int, int]) -> bool:
         sc = float(self.roi.last_window.get("scale") or 1.0)
-        grab_xy = (int(src_xy[0]), int(round(src_xy[1] - 20.0 * sc)))
+        off_ref = self._infer_torso_offset_ref(src_xy, for_grab=True)
+        grab_xy = (int(src_xy[0]), int(round(src_xy[1] - off_ref * sc)))
         return self.drag_ue5(grab_xy, dst_xy, duration_s=0.32, arrival_hold_s=0.095, speed_mult=1.04)
 
-    def equip_item_to_unit(self, item_xy: Tuple[int, int], unit_xy: Tuple[int, int]) -> bool:
-        """Drag item/consumable (Remover, Reforger, Duplicator, Component, Completed) onto unit torso."""
-        # Aim slightly above hex foot center (~24px * scale) to hit 3D unit body reliably
+    def equip_item_to_unit(
+        self,
+        item_xy: Tuple[int, int],
+        unit_xy: Tuple[int, int],
+        torso_offset_ref: Optional[float] = None,
+    ) -> bool:
+        """Drag item/consumable (Remover, Reforger, Duplicator, Component, Completed) onto row-aware unit torso."""
         sc = float(self.roi.last_window.get("scale") or 1.0)
-        torso_xy = (unit_xy[0], int(round(unit_xy[1] - 24 * sc)))
+        off_ref = (
+            float(torso_offset_ref)
+            if torso_offset_ref is not None
+            else self._infer_torso_offset_ref(unit_xy, for_grab=False)
+        )
+        torso_xy = (int(unit_xy[0]), int(round(unit_xy[1] - off_ref * sc)))
         return self.drag_ue5(item_xy, torso_xy, duration_s=0.29, arrival_hold_s=0.085, speed_mult=1.02)
 
     def craft_item_pair_on_unit(
@@ -1012,21 +1074,41 @@ class TFTActionController:
         slot_b_idx: int,
         item_centers: List[Tuple[int, int]],
         unit_xy: Tuple[int, int],
+        verify_first_drag_fn: Optional[Callable[[], bool]] = None,
+        torso_offset_ref: Optional[float] = None,
     ) -> bool:
-        """Drag 2 components in DESCENDING slot index order so remaining item slots never shift!"""
+        """Drag 2 components in DESCENDING slot index order with optional mid-craft Drag #1 fast-fail check!"""
         with self._input_lock:
             self.last_craft_consumed_slots = []
             hi, lo = max(slot_a_idx, slot_b_idx), min(slot_a_idx, slot_b_idx)
             if hi >= len(item_centers) or lo < 0 or hi == lo:
                 return False
-            ok1 = self.equip_item_to_unit(item_centers[hi], unit_xy)
+            try:
+                ok1 = self.equip_item_to_unit(item_centers[hi], unit_xy, torso_offset_ref=torso_offset_ref)
+            except TypeError:
+                ok1 = self.equip_item_to_unit(item_centers[hi], unit_xy)
             if not ok1:
                 return False
             self.last_craft_consumed_slots.append(hi)
-            time.sleep(self._rng.uniform(0.20, 0.28))
+            if callable(verify_first_drag_fn):
+                time.sleep(0.10)
+                try:
+                    first_ok = bool(verify_first_drag_fn())
+                except Exception:
+                    first_ok = True
+                if not first_ok:
+                    if self.last_craft_consumed_slots and self.last_craft_consumed_slots[-1] == hi:
+                        self.last_craft_consumed_slots.pop()
+                    return False
+                time.sleep(self._rng.uniform(0.10, 0.18))
+            else:
+                time.sleep(self._rng.uniform(0.20, 0.28))
             if not self.can_act():
                 return False
-            ok2 = self.equip_item_to_unit(item_centers[lo], unit_xy)
+            try:
+                ok2 = self.equip_item_to_unit(item_centers[lo], unit_xy, torso_offset_ref=torso_offset_ref)
+            except TypeError:
+                ok2 = self.equip_item_to_unit(item_centers[lo], unit_xy)
             if ok2:
                 self.last_craft_consumed_slots.append(lo)
             return ok2
@@ -1044,9 +1126,19 @@ class TFTActionController:
     def reroll_augment(self, reroll_xy: Tuple[int, int]) -> bool:
         return self.left_click(reroll_xy[0], reroll_xy[1], hold_s=0.055, speed_mult=1.02)
 
-    def inspect_unit_at(self, unit_xy: Tuple[int, int]) -> bool:
+    def inspect_unit_at(self, unit_xy: Tuple[int, int], torso_offset_ref: Optional[float] = None) -> bool:
         sc = float(self.roi.last_window.get("scale") or 1.0)
-        return self.right_click(unit_xy[0], int(round(unit_xy[1] - 24 * sc)), hold_s=0.055, speed_mult=0.95)
+        off_ref = (
+            float(torso_offset_ref)
+            if torso_offset_ref is not None
+            else self._infer_torso_offset_ref(unit_xy, for_grab=False)
+        )
+        return self.right_click(
+            int(unit_xy[0]),
+            int(round(unit_xy[1] - off_ref * sc)),
+            hold_s=0.055,
+            speed_mult=0.95,
+        )
 
     def close_inspect_panel(self, blank_top_left_xy: Tuple[int, int]) -> bool:
         """Left-click neutral top-left sky area to dismiss Inspect without moving Tactician."""
@@ -1056,9 +1148,10 @@ class TFTActionController:
         return self.right_click(
             wp_xy[0],
             wp_xy[1],
-            hold_s=0.036,
-            pre_settle_s=0.025,
-            speed_mult=0.58,
+            hold_s=0.022,
+            pre_settle_s=0.010,
+            speed_mult=0.38,
+            carousel_fast=True,
         )
 
     def pickup_orb(self, xy: Tuple[int, int]) -> bool:
