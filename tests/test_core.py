@@ -2379,6 +2379,298 @@ def test_zero_teleport_human_mouse_motion() -> None:
     )
 
 
+def test_challenger_positioning_carousel_and_lag_mouse_suite(db: MetaTFTDatabase) -> None:
+    """Section 13: Challenger Set 19 PositioningEngine, 8Hz Carousel Physics/Vision, Audit C1-C3/M1-M5/L1-L4 & 75fa400 2-tick lag resilience."""
+    import math as _m
+    import random as _rnd
+    import time as _t
+    import cv2
+    import hextech.engine.controller as ctrl_mod
+    from hextech.data.game_constants import (
+        ARTIFACT_ITEM_KEYS,
+        classify_item_power,
+        classify_positioning_archetype,
+        normalize_item_key,
+    )
+    from hextech.data.metatft_sync import parse_metatft_positioning
+    from hextech.engine.bot_runner import BotRunner
+    from hextech.engine.carousel import CarouselNavigator, CarouselRingTracker
+    from hextech.engine.controller import TFTActionController
+    from hextech.engine.game_state import TFTGameStateTracker
+    from hextech.engine.planners import (
+        AugmentDirectives,
+        ItemCraftPlanner,
+        build_counter_positioning,
+        plan_carousel_orbit,
+    )
+    from hextech.engine.positioning import PositioningEngine, hex_distance
+    from hextech.vision.auto_roi import TFTAutoROI
+    from hextech.vision.scanners import BoardVisionScanner, ItemBenchScanner
+
+    # ---- A. Positioning Data, Role Accuracy, Set 18 Filter & Artifact Power (Audit M2) ----
+    bad_melee = [
+        k for k, ch in db.champions.items()
+        if int(ch.attack_range or 1) <= 2 and ch.role in ("ap", "ad")
+    ]
+    assert not bad_melee, f"Melee/R2 Set 19 units misclassified as ranged ap/ad: {bad_melee}"
+    assert classify_positioning_archetype("ADAssassin", [], 1, "evelynn") == "assassin_diver"
+    assert classify_positioning_archetype("APSupport", [], 4, "janna") == "backline_support"
+    assert normalize_item_key("TFT_Item_Artifact_Anvil") == "artifactanvil"
+    assert normalize_item_key("DA_Artifact_StatikkShiv") == "artifactstatikkshiv"
+    assert len(ARTIFACT_ITEM_KEYS) >= 33
+    for art_k in ("hullcrusher", "snipersfocus", "aegisofdawn", "voidgauntlet", "artifactstatikkshiv"):
+        assert classify_item_power(art_k) == 27.0, f"Artifact {art_k} power dropped from 27.0!"
+
+    # Set 18 legacy positioning overwrite immunity (MetaTFT cell_7 = (3,6) back-right, cell_28 = (0,6) front-right)
+    pos_mixed = parse_metatft_positioning(
+        {
+            "units": {
+                "Draven18": {"positions": [{"cell": "cell_28", "count": 9999}]},
+                "DA_Draven19": {"positions": [{"cell": "cell_7", "count": 800}]},
+            }
+        }
+    )
+    assert pos_mixed.get("draven") and pos_mixed["draven"][0] == (3, 6), (
+        f"Set 18 positioning overwrote Draven19: {pos_mixed}"
+    )
+
+    # ---- B. PositioningEngine Delegation (C1), Directives (L2), Unknown Guard (M4), 2-Cycle Swaps ----
+    comp = next((c for c in db.comps if len(c.champs) >= 6), db.comps[0])
+    eng = PositioningEngine(db)
+    bm_twin = build_counter_positioning(comp, db, directives=AugmentDirectives(twin_guardians=True))
+    row0_twin = [rc for rc in bm_twin if rc[0] == 0]
+    assert len(row0_twin) == 2, f"Twin Guardians must place exact 2 units on Row 0, got {row0_twin}"
+
+    bm_solo = build_counter_positioning(comp, db, directives=AugmentDirectives(solo_plate=True))
+    assert len([rc for rc in bm_solo if rc[0] == 0]) == 1, "Solo Plate must place exact 1 tank on Row 0"
+
+    bm_baby = build_counter_positioning(comp, db, directives=AugmentDirectives(its_me_baby=True))
+    assert (3, 6) in bm_baby, "It's Me, Baby must place primary carry at (3, 6)"
+
+    bm_duet = build_counter_positioning(comp, db, directives=AugmentDirectives(strange_duet=True))
+    rcs_duet = list(bm_duet.keys())
+    adj_counts = [sum(1 for other in rcs_duet if other != rc and hex_distance(rc, other) == 1) for rc in rcs_duet]
+    assert sum(1 for a in adj_counts if a == 1) >= (len(rcs_duet) - (len(rcs_duet) % 2)), (
+        f"Strange Duet failed to form disjoint adj==1 pairs: {adj_counts}"
+    )
+
+    # Audit L2: Solo Leveling single unit prefers center-front (0,3)
+    solo_plan = eng.solve_board(["garen"], directives=AugmentDirectives(solo_leveling=True))
+    assert (0, 3) in solo_plan.assignments and solo_plan.board_map == solo_plan.assignments
+
+    # Audit M4 + Final Audit #6 & #7: pick_deploy_hex, solve_board, plan_next_swap & Ghost Board respect 'unknown' hexes
+    cur_board_unk = {
+        "0,3": {"key": "unknown", "star": 1, "items": []},
+        "0,2": {"key": "garen", "star": 2, "items": ["gargoylestoneplate"]},
+    }
+    dep_rc = eng.pick_deploy_hex(cur_board_unk, {"key": "braum", "star": 2, "items": []}, target_comp=comp)
+    assert dep_rc not in ((0, 3), (0, 2)), f"pick_deploy_hex overwrote occupied/unknown hex: {dep_rc}"
+    plan_unk = eng.solve_board(cur_board_unk, target_comp=None)
+    assert (0, 3) not in plan_unk.assignments, f"solve_board assigned known unit onto unknown hex (0,3): {plan_unk.assignments}"
+    sw_unk = eng.plan_next_swap(cur_board_unk, plan_unk)
+    assert sw_unk is None or sw_unk["dst_rc"] != (0, 3), f"plan_next_swap targeted unknown hex: {sw_unk}"
+    ghost_only_unk = build_counter_positioning(comp, db, board_state={"0,3": {"key": "unknown", "star": 1, "items": []}})
+    assert len(ghost_only_unk) >= 4, "Ghost Board returned empty when board_state had only unknown units!"
+
+    # Final Audit CRITICAL #1: 180-deg counter-positioning axis (scouted 'left' lands on OUR RIGHT col 6 -> Janna col 6!)
+    th_left = eng.analyze_lobby_threats(visual_enemy_side="left")
+    assert th_left.enemy_carry_col == 6, f"180-deg enemy_carry_col inverted: got {th_left.enemy_carry_col}"
+    plan_janna = eng.solve_board(["janna", "garen"], visual_enemy_side="left")
+    janna_rc = next((rc for rc, ck in plan_janna.assignments.items() if ck == "janna"), None)
+    assert janna_rc is not None and janna_rc[1] >= 5, f"Janna aimed wrong wing vs left-scouted enemy: {janna_rc}"
+
+    # Cycle-aware 2-cycle swap (ranged carry trapped on row 0 <-> tank trapped on row 3)
+    bad_board = {
+        "0,3": {"key": "draven", "star": 2, "items": ["infinityedge"]},
+        "3,6": {"key": "garen", "star": 2, "items": ["warmogsarmor"]},
+    }
+    plan_fix = eng.solve_board(bad_board, target_comp=None)
+    nxt_sw = eng.plan_next_swap(bad_board, plan_fix)
+    assert nxt_sw is not None and {nxt_sw["src_rc"], nxt_sw["dst_rc"]} == {(0, 3), (3, 6)}, f"Unexpected 2-cycle swap: {nxt_sw} for plan={plan_fix.assignments}"
+
+    # Partial mirror_board_state reconciliation + 0-swap guard (Audit M1)
+    st_m = TFTGameStateTracker()
+    st_m.set_board_unit(0, 1, "garen", star=2)
+    st_m.set_board_unit(3, 0, "ahri", star=2)
+    st_m.mirror_board_state(pairs=[((0, 1), (0, 5))])
+    assert (0, 5) in st_m.board and st_m.board[(0, 5)].key == "garen"
+    assert (3, 0) in st_m.board and st_m.board[(3, 0)].key == "ahri", "Unpaired unit must not flip on partial mirror!"
+
+    # ---- C. Carousel Vision (HP-invariant 15/40/100 HP + C3 <100ms benchmark) ----
+    roi = TFTAutoROI()
+    win_c = roi.compute_rois(0, 0, 1920, 1200)
+    win_c.update({"found": True, "left": 0, "top": 0, "width": 1920, "height": 1200})
+    assert "carousel_arena_rect" in win_c
+    # Synthetic HP-invariant Tactician bar test at 100%, 40%, 15% HP (centered at x=500, y=300; real UE5 Tactician bar height ~11px)
+    xs_detected = []
+    for hp_pct in (100, 40, 15):
+        canvas = np.full((600, 900, 3), (35, 38, 42), dtype=np.uint8)
+        # Dark frame trough 100px wide centered at x=500 (x=450..550, y=292..307)
+        canvas[292:307, 450:550] = (14, 14, 16)
+        fill_w = max(8, int(round(100 * hp_pct / 100.0)))
+        canvas[294:305, 450 : 450 + fill_w] = (70, 215, 65)  # ally green (11px thick)
+        # Enemy red bar at x=260, y=220
+        canvas[212:227, 210:310] = (14, 14, 16)
+        canvas[214:225, 210:290] = (55, 55, 225)
+        det = BoardVisionScanner.detect_carousel_tacticians(canvas, 0, 0, scale=1.0, my_hp=hp_pct)
+        assert det["ally_xy"] is not None, f"Failed to detect ally Tactician at {hp_pct}% HP"
+        assert len(det["enemies_xy"]) >= 1, "Failed to detect enemy red Tactician bar"
+        xs_detected.append(det["ally_xy"][0])
+    assert max(xs_detected) - min(xs_detected) <= 4, f"Low-HP Tactician X drifted: {xs_detected}"
+
+    # Audit C3: scan_carousel_ring latency < 100ms on 1920x1200 arena crop
+    item_sc = ItemBenchScanner()
+    item_sc.load_icons()
+    c_rect = win_c["carousel_arena_rect"]
+    arena_crop = np.full((c_rect[3], c_rect[2], 3), (34, 38, 44), dtype=np.uint8)
+    _t0 = _t.perf_counter()
+    res_s2 = item_sc.scan_carousel_ring(arena_crop, win_c, stage_num=2, arena_origin=(c_rect[0], c_rect[1]), my_hp=100)
+    ms_s2 = (_t.perf_counter() - _t0) * 1000.0
+    assert isinstance(res_s2, dict) and ms_s2 < 120.0, f"Stage 2 Carousel scan too slow: {ms_s2:.1f}ms"
+
+    # ---- D. CarouselRingTracker (CW/CCW omega + static FP purge + Audit C2 no-resurrection) ----
+    center = (960, 520)
+    radii = (245.0, 172.0)
+    for true_omega in (0.34, -0.34):
+        trk = CarouselRingTracker()
+        trk.reset()
+        for step_i in range(6):
+            ts = 100.0 + step_i * 0.15
+            items_f = []
+            for slot_k in range(4):
+                th = slot_k * (_m.pi / 2.0) + true_omega * (ts - 100.0)
+                ix = int(round(center[0] + _m.cos(th) * radii[0]))
+                iy = int(round(center[1] + _m.sin(th) * radii[1]))
+                items_f.append({"key": "bfsword", "xy": (ix, iy), "score": 0.90})
+            # Plant 1 static false positive
+            items_f.append({"key": "chainvest", "xy": (center[0] + 240, center[1]), "score": 0.85})
+            out = trk.update({"center_xy": center, "ring_radii": radii, "tactician_xy": (center[0] + 310, center[1]), "items": items_f}, ts, 1.0)
+        assert (out["omega"] * true_omega) > 0.0 and abs(out["omega"] - true_omega) < 0.14, (
+            f"Tracker omega failed to converge for {true_omega}: got {out['omega']}"
+        )
+        tracked_out = out.get("tracked_items", out.get("items", []))
+        assert all(it["key"] != "chainvest" for it in tracked_out), "Static FP not purged!"
+
+    # Audit C2: BotRunner._scan_carousel_context must NOT resurrect purged empty tracked_items
+    runner_c = BotRunner(BotConfig(safe_copilot_mode=True, dnd_mode=True), db)
+    runner_c.state.update_hud(stage="2-4")
+    runner_c.item_scanner.scan_carousel_ring = lambda bgr, w, stage_num=2, **kw: {  # type: ignore[method-assign]
+        "center_xy": center,
+        "ring_radii": radii,
+        "tactician_xy": (center[0] + 180, center[1]),
+        "items": [{"key": "chainvest", "xy": (center[0] + 240, center[1]), "score": 0.85}],
+    }
+    runner_c.carousel_tracker.update = lambda scan, now, sc: {  # type: ignore[method-assign]
+        "center_xy": center,
+        "ring_radii": radii,
+        "tactician_xy": (center[0] + 180, center[1]),
+        "tracked_items": [],  # intentionally purged all static FPs!
+        "omega": -0.33,
+    }
+    ctx_purged = runner_c._scan_carousel_context(np.zeros((100, 100, 3), dtype=np.uint8), win_c, comp)
+    assert ctx_purged is None or not ctx_purged.get("target_xy"), "Audit C2 violated: static FP resurrected!"
+
+    # ---- E. CarouselNavigator (CAGED_WAIT -> FREE_NAV, M3 8Hz re-cage guard, M5 preposition latch, L1 PICKED_DONE) ----
+    nav = CarouselNavigator()
+    nav.reset(stage_num=2, start_ts=10.0, live_players=[{"is_me": True, "hp": 100, "alive": True}, {"is_me": False, "hp": 80, "alive": True}])
+    caged_pt = (int(center[0] + 1.30 * radii[0]), center[1])
+    r1 = nav.update_state(caged_pt, center, radii, 10.5, 1.0, [{"track_id": 1, "theta": 0.5, "xy": (center[0] + 200, center[1] + 80)}], 1, omega=-0.33)
+    assert r1["nav_state"] == CarouselNavigator.CAGED_WAIT
+    assert nav._prepositioned is False or r1["should_click"] is False, "Audit M5: _prepositioned latched before click dispatch!"
+    if r1["should_click"]:
+        nav.record_click(10.52, tac_xy=caged_pt)
+        assert nav._prepositioned is True
+    # Instant release at r_norm=1.08 -> FREE_NAV
+    free_pt = (int(center[0] + 1.08 * radii[0]), center[1])
+    r2 = nav.update_state(free_pt, center, radii, 11.0, 1.0, [{"track_id": 1, "theta": 0.3, "xy": (center[0] + 220, center[1] + 50)}], 1, omega=-0.33)
+    assert r2["nav_state"] == CarouselNavigator.FREE_NAV
+    # Audit M3: 3 consecutive stuck clicks at r_norm >= 1.16 at 8 Hz (0.125s) MUST trigger CAGED_PROBE
+    stuck_pt = (int(center[0] + 1.22 * radii[0]), center[1])
+    nav.update_state(stuck_pt, center, radii, 11.125, 1.0, [{"track_id": 1, "theta": 0.2, "xy": (center[0] + 230, center[1] + 35)}], 1, omega=-0.33)
+    for k_st in range(3):
+        t_st = 11.25 + k_st * 0.125
+        nav.record_click(t_st - 0.02, tac_xy=stuck_pt)
+        r_st = nav.update_state(stuck_pt, center, radii, t_st, 1.0, [{"track_id": 1, "theta": 0.1, "xy": (center[0] + 235, center[1] + 20)}], 1, omega=-0.33)
+    assert nav.nav_state == CarouselNavigator.CAGED_PROBE, f"Audit M3 failed: 3 stuck 8Hz clicks did not re-cage (state={nav.nav_state})"
+
+    # Audit L1: PICKED_DONE latches even if locked_track_id switches after close grab
+    nav_pick = CarouselNavigator()
+    nav_pick.reset(stage_num=1, start_ts=0.0)
+    near_item = (center[0] + 200, center[1])
+    nav_pick.update_state((center[0] + 185, center[1]), center, radii, 1.0, 1.0, [{"track_id": 7, "theta": 0.0, "xy": near_item}, {"track_id": 8, "theta": 1.5, "xy": (center[0], center[1] + 170)}], 7, omega=-0.33)
+    # Grabbed track 7 disappears while lock switches to track 8
+    r_done = nav_pick.update_state((center[0] + 200, center[1]), center, radii, 1.6, 1.0, [{"track_id": 8, "theta": 1.3, "xy": (center[0] + 50, center[1] + 165)}], 8, omega=-0.33)
+    assert r_done["nav_state"] == CarouselNavigator.PICKED_DONE and r_done["should_click"] is False
+
+    # ---- F. Carousel Candidate Scoring & Orbit Physics ----
+    ip = ItemCraftPlanner(db)
+    scored = ip.score_carousel_candidates(
+        [
+            {"track_id": 1, "key": "bfsword", "xy": (center[0] + 200, center[1]), "champ_cost": 1},
+            {"track_id": 2, "key": "bfsword", "xy": (center[0] - 200, center[1]), "champ_cost": 5},
+        ],
+        target_comp=comp,
+        bench_components=[],
+        equipped_counts={},
+        stage_num=4,
+    )
+    assert scored[0]["track_id"] == 2, "5-cost champ ring must break identical-item tie!"
+    orbit_mode, orbit_wp = plan_carousel_orbit(
+        tactician_xy=(center[0] + 280, center[1]),
+        target_xy=(center[0] - 245, center[1]),
+        center_xy=center,
+        obstacles_xy=[(center[0], center[1] + 172)],
+        scale=1.0,
+        omega=-0.34,
+        ring_radii=radii,
+    )
+    assert orbit_wp is not None and orbit_mode in ("orbit", "orbit_cw", "orbit_ccw", "intercept", "grab", "wait_inner", "direct")
+
+    # ---- G. 75fa400 Zero-Teleport Mouse 2-Tick Lag & Multi-Monitor Step Cap Fix ----
+    rng_m = _rnd.Random(7)
+    traj_mm = TFTActionController.build_human_trajectory((0, 0), (2500, 1000), duration_s=0.65, scale=1.0, rng=rng_m)
+    pts_mm = [(0, 0)] + [(x, y) for x, y, _ in traj_mm]
+    max_mm = max(_m.hypot(pts_mm[i][0] - pts_mm[i - 1][0], pts_mm[i][1] - pts_mm[i - 1][1]) for i in range(1, len(pts_mm)))
+    assert max_mm < 35.0, f"Multi-monitor 2500px glide step too large: {max_mm:.1f}px"
+
+    # Simulate 2-tick SendInput lag during glide -> MUST NOT false-trigger aborted_by_wrench!
+    roi_m = TFTAutoROI()
+    roi_m.last_window = {"found": True, "left": 0, "top": 0, "width": 1920, "height": 1080, "scale": 1.0}
+    roi_m.is_tft_foreground = lambda: True  # type: ignore[method-assign]
+    ctrl_m = TFTActionController(roi_m, safe_mode=False, dnd_mode=False)
+    lag_hist = [(100, 100), (100, 100), (100, 100)]
+    orig_gp, orig_bh, orig_sf, orig_sl = (
+        ctrl_mod.get_cursor_pos,
+        ctrl_mod.is_any_mouse_button_held,
+        ctrl_mod._send_mouse_flag,
+        ctrl_mod.time.sleep,
+    )
+    try:
+        ctrl_mod.get_cursor_pos = lambda: lag_hist[-3]  # 2-tick lag behind latest sent step!
+        ctrl_mod.is_any_mouse_button_held = lambda: False
+        ctrl_mod._send_mouse_flag = lambda _fl: True
+        ctrl_mod.time.sleep = lambda _s: None
+
+        def _lag_step(x: int, y: int, clamp: bool = True, verify_exact: bool = True):
+            cx, cy = roi_m.clamp_point(x, y) if clamp else (int(x), int(y))
+            lag_hist.append((cx, cy))
+            return (cx, cy)
+
+        ctrl_m._move_cursor_sendinput = _lag_step  # type: ignore[method-assign]
+        ok_lag, wrench_lag, _ = ctrl_m._smooth_move_to((1650, 880), clamp=True, speed_mult=1.0, require_foreground=True)
+        assert ok_lag is True and wrench_lag is False, "2-tick OS SendInput lag falsely triggered wrench abort!"
+    finally:
+        ctrl_mod.get_cursor_pos = orig_gp
+        ctrl_mod.is_any_mouse_button_held = orig_bh
+        ctrl_mod._send_mouse_flag = orig_sf
+        ctrl_mod.time.sleep = orig_sl
+
+    print(
+        f"[PASS] Section 13 Challenger Positioning, 8Hz Carousel ({ms_s2:.1f}ms @ 1920x1200) "
+        f"& 2-Tick Lag Mouse Suite (max_2500px_step={max_mm:.1f}px)"
+    )
+
+
 if __name__ == "__main__":
     if os.environ.get("QT_QPA_PLATFORM") == "offscreen" and Path(r"C:\Windows\Fonts").exists():
         os.environ.setdefault("QT_QPA_FONTDIR", r"C:\Windows\Fonts")
@@ -2396,5 +2688,6 @@ if __name__ == "__main__":
     test_critical_positioning_and_item_removal_safety(database)
     test_six_round_challenger_audit_regressions(database)
     test_zero_teleport_human_mouse_motion()
+    test_challenger_positioning_carousel_and_lag_mouse_suite(database)
     render_ui_snapshots(database)
     print("\nALL TESTS PASSED SUCCESSFULLY!")

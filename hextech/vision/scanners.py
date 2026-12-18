@@ -13,8 +13,10 @@ import numpy as np
 from ..config import CUSTOM_TEMPLATES_DIR, ICONS_CHAMP_DIR, ICONS_ITEM_DIR
 from ..data.game_constants import (
     BASE_COMPONENTS_VI,
+    CONSUMABLE_KEYS,
     ITEM_ROLE_MAP,
     ITEM_VI_NAMES,
+    ORNN_ARTIFACTS,
     normalize_champ_key,
     normalize_item_key,
     strip_accents,
@@ -439,6 +441,190 @@ class BoardVisionScanner:
         return bars
 
     @staticmethod
+    def _scan_carousel_tactician_mask(
+        mask: np.ndarray,
+        v_chan: np.ndarray,
+        origin_x: int,
+        origin_y: int,
+        scale: float,
+        win_right: Optional[int],
+        my_hp: Optional[int],
+        is_ally: bool,
+    ) -> List[Dict[str, Any]]:
+        """Extract HP-invariant Tactician candidates via dark-frame trough reconstruction (1..100 HP)."""
+        ih, iw = v_chan.shape[:2]
+        s = max(0.35, float(scale or 1.0))
+        k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (max(3, int(5 * s)), 1))
+        closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k_close)
+        contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        min_h = max(5, int(7 * s))
+        max_h = max(min_h + 1, max(12, int(22 * s)))
+        min_w = max(3, int(4 * s))
+        max_w = max(min_w + 1, int(145 * s))
+        w_nom = 104.0 * s
+        max_scan_dx = max(int(round(136.0 * s)), min_w + 1)
+        pad_y = max(1, int(round(2.0 * s)))
+        max_gap = max(1, int(round(1.5 * s)))
+
+        raw_cands: List[Dict[str, Any]] = []
+        for cnt in contours:
+            x, y, w, h = cv2.boundingRect(cnt)
+            if not (min_h <= h <= max_h and min_w <= w <= max_w):
+                continue
+            fill = cv2.contourArea(cnt) / max(1.0, float(w * h))
+            if fill < 0.45:
+                continue
+            if win_right is not None and (origin_x + x) > (win_right - 185.0 * s):
+                continue
+
+            # Dark Frame Trough Reconstruction: recover full bar width even at 1..20 HP
+            mid_y0 = y + max(1, h // 4)
+            mid_y1 = max(mid_y0 + 1, y + h - max(1, h // 4))
+            scan_start = x + w
+            scan_end = min(iw, x + max_scan_dx)
+            trough_right = scan_start
+            if scan_start < scan_end:
+                strip_v = v_chan[mid_y0:mid_y1, scan_start:scan_end]
+                if strip_v.size > 0:
+                    col_meds = np.median(strip_v, axis=0)
+                    gap = 0
+                    last_dark = -1
+                    for ci, med_v in enumerate(col_meds.tolist()):
+                        if med_v < 95.0:
+                            last_dark = ci
+                            gap = 0
+                        else:
+                            gap += 1
+                            if gap > max_gap:
+                                break
+                    if last_dark >= 0:
+                        trough_right = scan_start + last_dark + 1
+
+            raw_frame_w = float(trough_right - x)
+            clipped_right = trough_right >= (iw - 2)
+            if w < 0.72 * w_nom and raw_frame_w < 0.68 * w_nom and not clipped_right:
+                # Tiny colored blob with no empty dark HP trough to its right -> reject arena VFX/grass
+                continue
+            if raw_frame_w > 1.15 * w_nom:
+                # Trough scan bled into dark arena background -> clamp cleanly to nominal frame width
+                frame_w = max(float(w), w_nom)
+            elif raw_frame_w < 0.75 * w_nom and clipped_right:
+                frame_w = w_nom
+            else:
+                frame_w = max(float(w), raw_frame_w)
+
+            # Validate dark top/bottom frame borders (mean V < 105)
+            bx1 = min(iw, max(x + w, int(round(x + frame_w))))
+            top_rows = v_chan[max(0, y - pad_y) : y, x:bx1]
+            bot_rows = v_chan[y + h : min(ih, y + h + pad_y), x:bx1]
+            top_dark = bool(top_rows.size > 0 and float(top_rows.mean(axis=1).min()) < 105.0)
+            bot_dark = bool(bot_rows.size > 0 and float(bot_rows.mean(axis=1).min()) < 105.0)
+            if y >= 1 and (y + h) < ih:
+                if not (top_dark and bot_dark):
+                    continue
+            elif not (top_dark or bot_dark):
+                continue
+
+            # Candidate scoring: shape fit + level-medallion contrast (+1.5) + my_hp fill-ratio (+2.0)
+            frame_fit = max(0.0, 1.0 - abs(frame_w - w_nom) / (0.45 * w_nom))
+            h_fit = max(0.0, 1.0 - abs(float(h) - 12.0 * s) / (10.0 * s))
+            score = 1.0 + float(fill) + 1.2 * frame_fit + 0.5 * h_fit
+
+            med_x0 = max(0, x - int(round(24.0 * s)))
+            med_x1 = max(0, x - max(1, int(round(2.0 * s))))
+            med_y0 = max(0, y - int(round(4.0 * s)))
+            med_y1 = min(ih, y + h + int(round(4.0 * s)))
+            if (med_x1 - med_x0) >= max(4, int(5 * s)) and (med_y1 - med_y0) >= max(4, int(5 * s)):
+                med_v = v_chan[med_y0:med_y1, med_x0:med_x1]
+                v_span = float(np.percentile(med_v, 95) - np.percentile(med_v, 15))
+                v_low = float(np.percentile(med_v, 20))
+                if v_low < 115.0 and v_span >= 45.0:
+                    score += 1.5 * min(1.0, (v_span - 35.0) / 50.0)
+
+            if is_ally and my_hp is not None and my_hp > 0:
+                exp_ratio = max(0.01, min(1.0, float(my_hp) / 100.0))
+                obs_ratio = max(0.01, min(1.0, float(w) / max(1.0, frame_w)))
+                hp_err = abs(obs_ratio - exp_ratio)
+                if hp_err <= 0.22:
+                    score += 2.0 * (1.0 - hp_err / 0.24)
+                elif hp_err > 0.45:
+                    score -= 0.6
+
+            foot_xy = (
+                int(round(origin_x + x + 0.5 * frame_w)),
+                int(round(origin_y + y + 0.5 * h + 62.0 * s)),
+            )
+            raw_cands.append({
+                "xy": foot_xy,
+                "bar_rect": (int(x), int(y), int(w), int(h)),
+                "score": round(float(score), 3),
+            })
+
+        # Deduplicate split bars within 28*s px, keeping highest score
+        raw_cands.sort(key=lambda c: float(c["score"]), reverse=True)
+        dedup_r2 = (28.0 * s) ** 2
+        kept: List[Dict[str, Any]] = []
+        for cand in raw_cands:
+            cx, cy = cand["xy"]
+            if any(((cx - kx) ** 2 + (cy - ky) ** 2) < dedup_r2 for kx, ky in (k["xy"] for k in kept)):
+                continue
+            kept.append(cand)
+        return kept
+
+    @staticmethod
+    def detect_carousel_tacticians(
+        arena_bgr: np.ndarray,
+        origin_x: int = 0,
+        origin_y: int = 0,
+        scale: float = 1.0,
+        my_hp: Optional[int] = None,
+        colorblind_fallback: bool = False,
+        win_right: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Full-res (ds=1.0) HP-invariant Carousel Tactician detector (ally green/yellow + enemy red, 1..100 HP)."""
+        empty_res: Dict[str, Any] = {"ally_candidates": [], "ally_xy": None, "enemies_xy": []}
+        if arena_bgr is None or arena_bgr.size == 0:
+            return empty_res
+        hsv = cv2.cvtColor(arena_bgr, cv2.COLOR_BGR2HSV)
+        v_chan = hsv[:, :, 2]
+
+        # 1) Ally Green mask (H 40..82, S>=95, V>=95)
+        green_mask = cv2.inRange(
+            hsv,
+            np.array([40, 95, 95], dtype=np.uint8),
+            np.array([82, 255, 255], dtype=np.uint8),
+        )
+        ally_cands = BoardVisionScanner._scan_carousel_tactician_mask(
+            green_mask, v_chan, origin_x, origin_y, scale, win_right, my_hp, is_ally=True
+        )
+
+        # Optional Colorblind Yellow fallback (H 18..36, S>=130, V>=160)
+        if colorblind_fallback and not ally_cands:
+            yellow_mask = cv2.inRange(
+                hsv,
+                np.array([18, 130, 160], dtype=np.uint8),
+                np.array([36, 255, 255], dtype=np.uint8),
+            )
+            ally_cands = BoardVisionScanner._scan_carousel_tactician_mask(
+                yellow_mask, v_chan, origin_x, origin_y, scale, win_right, my_hp, is_ally=True
+            )
+
+        # 2) Enemy Red mask (H 0..8 | 172..180, S>=130, V>=100)
+        red_m1 = cv2.inRange(hsv, np.array([0, 130, 100], dtype=np.uint8), np.array([8, 255, 255], dtype=np.uint8))
+        red_m2 = cv2.inRange(hsv, np.array([172, 130, 100], dtype=np.uint8), np.array([180, 255, 255], dtype=np.uint8))
+        red_mask = cv2.bitwise_or(red_m1, red_m2)
+        enemy_cands = BoardVisionScanner._scan_carousel_tactician_mask(
+            red_mask, v_chan, origin_x, origin_y, scale, win_right, my_hp=None, is_ally=False
+        )
+
+        return {
+            "ally_candidates": ally_cands,
+            "ally_xy": ally_cands[0]["xy"] if ally_cands else None,
+            "enemies_xy": [e["xy"] for e in enemy_cands],
+        }
+
+    @staticmethod
     def detect_tactician_bar(
         img_bgr: np.ndarray,
         origin_x: int = 0,
@@ -849,13 +1035,13 @@ class BoardVisionScanner:
                     yr_norm = (sy - top_win) / sc
                     if abs(dx_norm) > max_dx_base:
                         continue
-                    # Exclude 4 non-playable stone corner pillars/pedestals & left encounter totem pillar
+                    # Exclude 4 non-playable stone corner pillars/pedestals & left encounter/augment totem pillar base
                     if (
                         (dx_norm < -395.0 and yr_norm < 208.0)
                         or (dx_norm > 310.0 and yr_norm < 228.0)
                         or (dx_norm < -450.0 and yr_norm > 565.0)
                         or (dx_norm > 455.0 and yr_norm > 620.0)
-                        or (-495.0 <= dx_norm <= -435.0 and 220.0 <= yr_norm <= 380.0)
+                        or (-495.0 <= dx_norm <= -425.0 and 220.0 <= yr_norm <= 415.0)
                     ):
                         continue
 
@@ -985,19 +1171,45 @@ class ItemBenchScanner:
         "radiantluckyitemchest",
     })
 
+    _CAROUSEL_EXCLUDED_KEYS = frozenset(
+        set(CONSUMABLE_KEYS)
+        | {
+            "goldenitemremover",
+            "scissorsalvager",
+            "luckyitemchest",
+            "radiantluckyitemchest",
+            "artifactanvil",
+            "tftemblemchangeme",
+        }
+    )
+    _CAROUSEL_EXCLUDED_SUBSTRS = (
+        "prismaticquest",
+        "selector",
+        "uniquecontract",
+        "uniqueitem",
+        "dangerousitem",
+        "heavenlyprayer",
+    )
+    _ARTIFACT_KEYS = frozenset(
+        normalize_item_key(a["key"]) for a in ORNN_ARTIFACTS if a.get("key")
+    )
+
     def __init__(self) -> None:
         self._templates: Dict[str, np.ndarray] = {}
+        self._carousel_raw_templates: Dict[str, np.ndarray] = {}
         self._radiant_templates: Dict[str, np.ndarray] = {}
         self._artifact_keys: set[str] = set()
         self._carousel_cache: Dict[Tuple[str, int], Tuple[np.ndarray, np.ndarray]] = {}
+        self._carousel_vec_cache: Dict[str, np.ndarray] = {}
 
     def load_icons(self) -> int:
         if not ICONS_ITEM_DIR.exists():
             return 0
         new_templates: Dict[str, np.ndarray] = {}
+        new_raw_templates: Dict[str, np.ndarray] = {}
         new_radiant: Dict[str, np.ndarray] = {}
         new_artifacts: set[str] = set()
-        artifact_pending: List[Tuple[str, str, np.ndarray]] = []
+        artifact_pending: List[Tuple[str, str, np.ndarray, np.ndarray]] = []
 
         for p in sorted(ICONS_ITEM_DIR.glob("*.png")):
             stem_l = p.stem.lower()
@@ -1024,23 +1236,27 @@ class ItemBenchScanner:
                 stripped = stem_l[len("artifact") :]
                 ik = normalize_item_key(stripped)
                 if ik:
-                    artifact_pending.append((stripped, ik, tmpl24))
+                    artifact_pending.append((stripped, ik, tmpl24, core))
                 continue
 
             ik = normalize_item_key(stem_l)
             if ik:
                 new_templates[ik] = tmpl24
+                new_raw_templates[ik] = core
 
         # Insert Ornn artifacts after normal templates so e.g. artifactstatikkshiv never clobbers voidstaff
-        for stripped, ik, tmpl24 in artifact_pending:
+        for stripped, ik, tmpl24, core in artifact_pending:
             target_k = stripped if (ik in new_templates and stripped != ik) else ik
             new_templates[target_k] = tmpl24
+            new_raw_templates[target_k] = core
             new_artifacts.add(target_k)
 
         self._templates = new_templates
+        self._carousel_raw_templates = new_raw_templates
         self._radiant_templates = new_radiant
         self._artifact_keys = new_artifacts
         self._carousel_cache.clear()
+        self._carousel_vec_cache.clear()
         return len(new_templates) + len(new_radiant)
 
     def scan_slots(self, win_bgr: np.ndarray, win_left: int, win_top: int, item_slots: List[List[int]]) -> List[Dict]:
@@ -1324,150 +1540,661 @@ class ItemBenchScanner:
                 ]
         return []
 
+    def _get_carousel_template(self, ik: str, size: int) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        """Get cached (bgr, gray) carousel item template resized to (size, size)."""
+        ck = (ik, int(size))
+        cached = self._carousel_cache.get(ck)
+        if cached is not None:
+            return cached
+        src = self._carousel_raw_templates.get(ik)
+        if src is None:
+            src = self._templates.get(ik)
+        if src is None or src.size == 0:
+            return None
+        if len(self._carousel_cache) >= 2048:
+            self._carousel_cache.clear()
+        interp = cv2.INTER_AREA if src.shape[0] >= size else cv2.INTER_LINEAR
+        tmpl_bgr = cv2.resize(src, (size, size), interpolation=interp)
+        tmpl_gray = cv2.cvtColor(tmpl_bgr, cv2.COLOR_BGR2GRAY)
+        cached = (tmpl_bgr, tmpl_gray)
+        self._carousel_cache[ck] = cached
+        return cached
+
+    def _get_carousel_key_pools(self) -> Tuple[List[str], List[str], List[str]]:
+        """Partition loaded item icons into (base_components, emblems, stage5_all)."""
+        all_keys = list(self._templates.keys())
+        base_comps: List[str] = []
+        emblems: List[str] = []
+        s5p: List[str] = []
+        seen_base: set[str] = set()
+        seen_emb: set[str] = set()
+        seen_s5p: set[str] = set()
+
+        def _excluded(ik: str) -> bool:
+            if ik in self._CAROUSEL_EXCLUDED_KEYS:
+                return True
+            return any(sub in ik for sub in self._CAROUSEL_EXCLUDED_SUBSTRS)
+
+        # All 10 BASE_COMPONENTS_VI (incl. spatula & fryingpan)
+        for k in BASE_COMPONENTS_VI.keys():
+            if k in self._templates and k not in seen_base:
+                base_comps.append(k)
+                seen_base.add(k)
+
+        # Comp emblems
+        for k in all_keys:
+            if _excluded(k):
+                continue
+            if "emblem" in k and k not in seen_emb:
+                emblems.append(k)
+                seen_emb.add(k)
+
+        # Stage 5+: ALL cached completed items + Emblems + Artifacts + Spatula/Pan
+        for k in ITEM_ROLE_MAP.keys():
+            if k in self._templates and not _excluded(k) and k not in seen_s5p:
+                s5p.append(k)
+                seen_s5p.add(k)
+        for k in ("spatula", "fryingpan"):
+            if k in self._templates and k not in seen_s5p:
+                s5p.append(k)
+                seen_s5p.add(k)
+        for k in all_keys:
+            if _excluded(k) or k in seen_s5p:
+                continue
+            if (
+                "emblem" in k
+                or k.startswith("artifact")
+                or k in self._artifact_keys
+                or k in self._ARTIFACT_KEYS
+                or k not in BASE_COMPONENTS_VI
+            ):
+                s5p.append(k)
+                seen_s5p.add(k)
+        if not s5p:
+            s5p = list(base_comps) + list(emblems)
+        return base_comps, emblems, s5p
+
+    @staticmethod
+    def _classify_carousel_cost_ring(
+        arena_bgr: np.ndarray,
+        gx_local: float,
+        gy_local: float,
+        scale: float = 1.0,
+    ) -> Optional[int]:
+        """Classify champion pedestal ring cost tier {1..5} (or None) via elliptical ground collar Hue buckets."""
+        if arena_bgr is None or arena_bgr.size == 0:
+            return None
+        ih, iw = arena_bgr.shape[:2]
+        s = max(0.35, float(scale or 1.0))
+        rx_out = max(6.0, 34.0 * s)
+        ry_out = max(4.0, 22.0 * s)
+        rx_in = max(3.0, 16.0 * s)
+        ry_in = max(2.0, 10.0 * s)
+
+        x0 = max(0, int(math.floor(gx_local - rx_out)))
+        y0 = max(0, int(math.floor(gy_local - ry_out)))
+        x1 = min(iw, int(math.ceil(gx_local + rx_out)) + 1)
+        y1 = min(ih, int(math.ceil(gy_local + ry_out)) + 1)
+        if (x1 - x0) < 6 or (y1 - y0) < 4:
+            return None
+
+        patch = arena_bgr[y0:y1, x0:x1]
+        ph, pw = patch.shape[:2]
+        yy, xx = np.ogrid[:ph, :pw]
+        dx = (xx + x0) - gx_local
+        dy = (yy + y0) - gy_local
+        r_out_sq = (dx / rx_out) ** 2 + (dy / ry_out) ** 2
+        r_in_sq = (dx / rx_in) ** 2 + (dy / ry_in) ** 2
+        collar = (r_out_sq <= 1.0) & (r_in_sq >= 1.0)
+        collar_px = int(np.count_nonzero(collar))
+        if collar_px < 8:
+            return None
+
+        hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+        h_v = hsv[:, :, 0][collar]
+        s_v = hsv[:, :, 1][collar]
+        v_v = hsv[:, :, 2][collar]
+
+        bright = v_v >= 75
+        if float(bright.mean()) < 0.04:
+            return None
+
+        colored = (s_v >= 70) & (v_v >= 80)
+        colored_frac = float(colored.mean())
+        if colored_frac >= 0.06:
+            hues = h_v[colored]
+            buckets = {
+                5: int(np.count_nonzero((hues >= 14) & (hues <= 36))),   # Gold = 5-cost
+                2: int(np.count_nonzero((hues >= 44) & (hues <= 85))),   # Green = 2-cost
+                3: int(np.count_nonzero((hues >= 90) & (hues <= 125))),  # Blue = 3-cost
+                4: int(np.count_nonzero((hues >= 126) & (hues <= 168))), # Purple = 4-cost
+            }
+            best_cost, best_cnt = max(buckets.items(), key=lambda kv: kv[1])
+            if best_cnt >= max(8, int(len(hues) * 0.32)) and (best_cnt / float(collar_px)) >= 0.045:
+                return best_cost
+
+        gray_ring = (s_v <= 50) & (v_v >= 120) & (v_v <= 245)
+        if float(gray_ring.mean()) >= 0.10:
+            return 1
+        return None
+
+    @staticmethod
+    def _measure_barrier_energy(
+        arena_bgr: np.ndarray,
+        pt_xy: Tuple[int, int],
+        origin_xy: Tuple[int, int] = (0, 0),
+        scale: float = 1.0,
+        radius: Optional[int] = None,
+    ) -> float:
+        """Measure golden/cyan barrier glow + gradient energy in a local patch around screen point pt_xy."""
+        if arena_bgr is None or arena_bgr.size == 0 or not pt_xy:
+            return 0.0
+        ih, iw = arena_bgr.shape[:2]
+        s = max(0.35, float(scale or 1.0))
+        rad = max(10, int(round(28.0 * s))) if radius is None else max(6, int(radius))
+        px = int(round(pt_xy[0] - origin_xy[0]))
+        py = int(round(pt_xy[1] - origin_xy[1]))
+        x0 = max(0, px - rad)
+        y0 = max(0, py - rad)
+        x1 = min(iw, px + rad)
+        y1 = min(ih, py + rad)
+        if (x1 - x0) < 8 or (y1 - y0) < 8:
+            return 0.0
+        patch = arena_bgr[y0:y1, x0:x1]
+        hsv_p = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+        h_p, s_p, v_p = hsv_p[:, :, 0], hsv_p[:, :, 1], hsv_p[:, :, 2]
+        glow_mask = (
+            (((h_p >= 12) & (h_p <= 42)) | ((h_p >= 78) & (h_p <= 125)))
+            & (s_p >= 75)
+            & (v_p >= 125)
+        ) | ((v_p >= 225) & (s_p <= 85))
+        glow_energy = float(glow_mask.mean()) * 100.0
+        gx = cv2.Sobel(v_p, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(v_p, cv2.CV_32F, 0, 1, ksize=3)
+        edge_energy = float(np.mean(np.hypot(gx, gy))) * 0.15
+        return round(glow_energy + edge_energy, 3)
+
+    def _match_carousel_stage14(
+        self,
+        icon_ann_bgr: np.ndarray,
+        ax0: int,
+        ay0: int,
+        arena_ox: int,
+        arena_oy: int,
+        cx_icon_a: float,
+        cy_icon_a: float,
+        rx: float,
+        ry: float,
+        s: float,
+        cand_keys: List[str],
+    ) -> List[Tuple[float, str, float, float]]:
+        """Perspective multi-scale matching (capped ds<=448px coarse -> full-res {24,29,35}*s BGR verify >=0.65)."""
+        full_h, full_w = icon_ann_bgr.shape[:2]
+        # Audit Fix C3: cap downscaled annulus width <= 448px so OpenCV matchTemplate never crosses the 512px FFT cliff
+        ds = min(0.75, 448.0 / max(1, full_w))
+        ds_w = max(32, int(round(full_w * ds)))
+        ds_h = max(32, int(round(full_h * ds)))
+        ann_ds_gray = cv2.cvtColor(
+            cv2.resize(icon_ann_bgr, (ds_w, ds_h), interpolation=cv2.INTER_AREA),
+            cv2.COLOR_BGR2GRAY,
+        )
+
+        cx_d = (cx_icon_a - ax0) * ds
+        cy_d = (cy_icon_a - ay0) * ds
+        rx_d = max(1.0, rx * ds)
+        ry_d = max(1.0, ry * ds)
+
+        # Perspective scale schedule: upper half {24, 29}*s, lower half {29, 35}*s; coarse sizes scaled proportionally to ds
+        f24 = max(16, int(round(24.0 * s)))
+        f29 = max(19, int(round(29.0 * s)))
+        f35 = max(22, int(round(35.0 * s)))
+        c18 = max(10, int(round(f24 * ds)))
+        c22 = max(12, int(round(f29 * ds)))
+        c26 = max(14, int(round(f35 * ds)))
+        scale_specs = [
+            (c18, f24, "upper"),
+            (c22, f29, "upper"),
+            (c22, f29, "lower"),
+            (c26, f35, "lower"),
+        ]
+
+        # Precompute annulus masks & vertical sub-crops per scale (keeps OpenCV FFT height <= 256!)
+        scale_slices: List[Tuple[int, int, int, np.ndarray, np.ndarray]] = []
+        for tw_c, tw_f, half_mode in scale_specs:
+            if tw_c >= ds_w - 2 or tw_c >= ds_h - 2 or tw_f >= full_w - 2 or tw_f >= full_h - 2:
+                continue
+            if half_mode == "upper":
+                sy0 = 0
+                sy1 = min(ds_h, int(math.ceil(cy_d + 0.16 * ry_d)) + tw_c)
+            else:
+                sy0 = max(0, int(math.floor(cy_d - 0.16 * ry_d)) - tw_c)
+                sy1 = ds_h
+            if (sy1 - sy0) <= tw_c + 1:
+                continue
+            sub_g = ann_ds_gray[sy0:sy1, :]
+            rm_h = sub_g.shape[0] - tw_c + 1
+            rm_w = sub_g.shape[1] - tw_c + 1
+            yy, xx = np.ogrid[:rm_h, :rm_w]
+            dx_n = ((xx + tw_c * 0.5) - cx_d) / rx_d
+            dy_n = ((yy + sy0 + tw_c * 0.5) - cy_d) / ry_d
+            r_sq = dx_n * dx_n + dy_n * dy_n
+            outside = (r_sq < (0.45 * 0.45)) | (r_sq > (1.36 * 1.36))
+            if half_mode == "upper":
+                outside |= (dy_n > 0.16)
+            else:
+                outside |= (dy_n < -0.16)
+            if not bool(outside.all()):
+                inside_u8 = (~outside).astype(np.uint8)
+                scale_slices.append((tw_c, tw_f, sy0, sub_g, inside_u8))
+
+        raw_hits: List[Tuple[float, str, float, float]] = []
+        coarse_thresh = 0.54
+        fine_thresh = 0.65
+        fine_pad = max(3, int(round(3.5 * s)))
+
+        for tw_c, tw_f, sy0, sub_g, inside_u8 in scale_slices:
+            r_sup = max(3, tw_c // 2)
+            for ik in cand_keys:
+                c_pair = self._get_carousel_template(ik, tw_c)
+                f_pair = self._get_carousel_template(ik, tw_f)
+                if c_pair is None or f_pair is None:
+                    continue
+                _, tmpl_c_gray = c_pair
+                tmpl_f_bgr, _ = f_pair
+
+                res_g = cv2.matchTemplate(sub_g, tmpl_c_gray, cv2.TM_CCOEFF_NORMED)
+                for _ in range(6):
+                    _, max_g, _, max_loc_g = cv2.minMaxLoc(res_g, mask=inside_u8)
+                    if max_g < coarse_thresh:
+                        break
+                    px, py = int(max_loc_g[0]), int(max_loc_g[1])
+                    res_g[max(0, py - r_sup) : py + r_sup + 1, max(0, px - r_sup) : px + r_sup + 1] = -1.0
+
+                    # Fast grayscale dynamic-range gate on coarse patch (rejects flat terrain gradients in ~2us)
+                    c_patch = sub_g[py : py + tw_c, px : px + tw_c]
+                    if int(c_patch.max()) - int(c_patch.min()) < 42:
+                        continue
+
+                    # Full-res BGR fine verify around coarse peak
+                    fcx = (px + tw_c * 0.5) / ds
+                    fcy = (py + sy0 + tw_c * 0.5) / ds
+                    fx0 = max(0, int(math.floor(fcx - tw_f * 0.5)) - fine_pad)
+                    fy0 = max(0, int(math.floor(fcy - tw_f * 0.5)) - fine_pad)
+                    fx1 = min(full_w, int(math.ceil(fcx + tw_f * 0.5)) + fine_pad)
+                    fy1 = min(full_h, int(math.ceil(fcy + tw_f * 0.5)) + fine_pad)
+                    patch_f = icon_ann_bgr[fy0:fy1, fx0:fx1]
+                    if patch_f.shape[0] < tw_f or patch_f.shape[1] < tw_f:
+                        continue
+                    res_b = cv2.matchTemplate(patch_f, tmpl_f_bgr, cv2.TM_CCOEFF_NORMED)
+                    _, max_b, _, max_loc = cv2.minMaxLoc(res_b)
+                    sc_val = float(max_b)
+                    if sc_val >= fine_thresh:
+                        ix_abs = arena_ox + ax0 + fx0 + max_loc[0] + tw_f * 0.5
+                        iy_abs = arena_oy + ay0 + fy0 + max_loc[1] + tw_f * 0.5
+                        raw_hits.append((sc_val, ik, ix_abs, iy_abs))
+        return raw_hits
+
+    @staticmethod
+    def _propose_carousel_bubbles(
+        icon_ann_bgr: np.ndarray,
+        cx_local: float,
+        cy_local: float,
+        rx: float,
+        ry: float,
+        s: float,
+        max_proposals: int = 14,
+    ) -> List[Tuple[int, int]]:
+        """Fast Bubble Proposal on icon annulus via Sobel + HSV saturation mask + box filter (top 14 crops)."""
+        fh, fw = icon_ann_bgr.shape[:2]
+        if fh < 24 or fw < 24:
+            return []
+        ds = 0.5
+        dw = max(24, int(round(fw * ds)))
+        dh = max(24, int(round(fh * ds)))
+        small = cv2.resize(icon_ann_bgr, (dw, dh), interpolation=cv2.INTER_AREA)
+        hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+
+        sat_mask = ((hsv[:, :, 1] >= 55) & (hsv[:, :, 2] >= 65)).astype(np.float32)
+        gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+        edge_norm = np.clip(np.hypot(gx, gy) / 180.0, 0.0, 1.0)
+        sal = 0.55 * edge_norm + 0.45 * sat_mask
+
+        k_sz = max(9, int(round(28.0 * s * ds)))
+        if k_sz % 2 == 0:
+            k_sz += 1
+        resp = cv2.boxFilter(sal, ddepth=-1, ksize=(k_sz, k_sz), normalize=True)
+
+        yy, xx = np.ogrid[:dh, :dw]
+        dx_n = (xx - cx_local * ds) / max(1.0, rx * ds)
+        dy_n = (yy - cy_local * ds) / max(1.0, ry * ds)
+        r_sq = dx_n * dx_n + dy_n * dy_n
+        resp[(r_sq < (0.42 * 0.42)) | (r_sq > (1.48 * 1.48))] = 0.0
+
+        # Local maxima via 2D dilation + greedy NMS
+        nms_k = max(7, int(round(24.0 * s * ds)))
+        if nms_k % 2 == 0:
+            nms_k += 1
+        dil = cv2.dilate(resp, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (nms_k, nms_k)))
+        is_peak = (resp >= dil - 1e-6) & (resp >= 0.08)
+        pys, pxs = np.where(is_peak)
+        if pys.size == 0:
+            return []
+        vals = resp[pys, pxs]
+        order = np.argsort(vals)[::-1]
+        min_d2 = (32.0 * s * ds) ** 2
+        kept_ds: List[Tuple[int, int]] = []
+        for idx_o in order:
+            px, py = int(pxs[idx_o]), int(pys[idx_o])
+            if any(((px - kx) ** 2 + (py - ky) ** 2) < min_d2 for kx, ky in kept_ds):
+                continue
+            kept_ds.append((px, py))
+            if len(kept_ds) >= max_proposals:
+                break
+
+        return [
+            (
+                max(0, min(fw - 1, int(round(px / ds)))),
+                max(0, min(fh - 1, int(round(py / ds)))),
+            )
+            for px, py in kept_ds
+        ]
+
+    def _get_carousel_vec16(self, ik: str) -> Optional[np.ndarray]:
+        """Get cached zero-mean unit-norm 16x16 BGR float32 vector (768-D) for ultra-fast BLAS pre-screening."""
+        vec = self._carousel_vec_cache.get(ik)
+        if vec is not None:
+            return vec
+        src = self._carousel_raw_templates.get(ik)
+        if src is None:
+            src = self._templates.get(ik)
+        if src is None or src.size == 0:
+            return None
+        v = cv2.resize(src, (16, 16), interpolation=cv2.INTER_AREA).astype(np.float32).ravel()
+        v -= float(v.mean())
+        nrm = float(np.linalg.norm(v))
+        if nrm < 1e-5:
+            return None
+        v /= nrm
+        self._carousel_vec_cache[ik] = v
+        return v
+
+    def _classify_carousel_proposals(
+        self,
+        icon_ann_bgr: np.ndarray,
+        proposals: List[Tuple[int, int]],
+        ax0: int,
+        ay0: int,
+        arena_ox: int,
+        arena_oy: int,
+        cy_icon_local: float,
+        s: float,
+        cand_keys: List[str],
+    ) -> List[Tuple[float, str, float, float]]:
+        """Classify top bubble proposal crops at full-res (16x16 BGR BLAS shortlist -> full-res BGR verify >=0.65)."""
+        if not proposals or not cand_keys:
+            return []
+        fh, fw = icon_ann_bgr.shape[:2]
+        f24 = max(16, int(round(24.0 * s)))
+        f29 = max(19, int(round(29.0 * s)))
+        f35 = max(22, int(round(35.0 * s)))
+        pad = max(8, int(round(9.0 * s)))
+        fine_thresh = 0.65
+
+        valid_keys: List[str] = []
+        vec_rows: List[np.ndarray] = []
+        for ik in cand_keys:
+            v = self._get_carousel_vec16(ik)
+            if v is not None:
+                valid_keys.append(ik)
+                vec_rows.append(v)
+        if not valid_keys:
+            return []
+        tmpl_mat = np.stack(vec_rows, axis=1)  # (768, N)
+        n_cands = len(valid_keys)
+        top_k = min(14, n_cands)
+        shift_px = max(3, int(round(5.0 * s)))
+        offsets = (
+            (0, 0),
+            (-shift_px, 0), (shift_px, 0), (0, -shift_px), (0, shift_px),
+            (-shift_px, -shift_px), (shift_px, -shift_px), (-shift_px, shift_px), (shift_px, shift_px),
+        )
+
+        hits: List[Tuple[float, str, float, float]] = []
+        for pcx, pcy in proposals:
+            is_upper = pcy <= cy_icon_local
+            scales = (f24, f29) if is_upper else (f29, f35)
+            nom_sz = int(round((26.5 if is_upper else 32.0) * s))
+            half_nom = max(8, nom_sz // 2)
+
+            # 1) Fast 3x3 shift-tolerant 16x16 BGR BLAS shortlist across all templates (<0.1ms/proposal)
+            if n_cands > top_k:
+                q_vecs: List[np.ndarray] = []
+                for ox, oy in offsets:
+                    qx0 = pcx + ox - half_nom
+                    qy0 = pcy + oy - half_nom
+                    qx1 = qx0 + nom_sz
+                    qy1 = qy0 + nom_sz
+                    if qx0 < 0 or qy0 < 0 or qx1 > fw or qy1 > fh:
+                        continue
+                    q = cv2.resize(icon_ann_bgr[qy0:qy1, qx0:qx1], (16, 16), interpolation=cv2.INTER_AREA).astype(np.float32).ravel()
+                    q -= float(q.mean())
+                    qn = float(np.linalg.norm(q))
+                    if qn > 1e-5:
+                        q_vecs.append(q / qn)
+                if not q_vecs:
+                    continue
+                sims = np.stack(q_vecs, axis=0) @ tmpl_mat  # (K_shifts, N)
+                max_sims = sims.max(axis=0)
+                if float(max_sims.max()) < 0.30:
+                    continue
+                top_idx = np.argpartition(max_sims, -top_k)[-top_k:]
+                shortlist_keys = [valid_keys[int(i)] for i in top_idx if float(max_sims[int(i)]) >= 0.28]
+            else:
+                shortlist_keys = valid_keys
+
+            # 2) Exact full-res 3-channel BGR matchTemplate verify (>= 0.65)
+            max_tw = max(scales)
+            half = max_tw // 2 + pad
+            x0 = max(0, pcx - half)
+            y0 = max(0, pcy - half)
+            x1 = min(fw, pcx + half + 1)
+            y1 = min(fh, pcy + half + 1)
+            patch_bgr = icon_ann_bgr[y0:y1, x0:x1]
+            if patch_bgr.shape[0] < min(scales) or patch_bgr.shape[1] < min(scales):
+                continue
+
+            best_sc = 0.0
+            best_hit: Optional[Tuple[float, str, float, float]] = None
+            for ik in shortlist_keys:
+                for tw_f in scales:
+                    if patch_bgr.shape[0] < tw_f or patch_bgr.shape[1] < tw_f:
+                        continue
+                    pair = self._get_carousel_template(ik, tw_f)
+                    if pair is None:
+                        continue
+                    tmpl_bgr, _ = pair
+                    res_b = cv2.matchTemplate(patch_bgr, tmpl_bgr, cv2.TM_CCOEFF_NORMED)
+                    _, max_b, _, max_loc = cv2.minMaxLoc(res_b)
+                    sc_val = float(max_b)
+                    if sc_val >= fine_thresh and sc_val > best_sc:
+                        best_sc = sc_val
+                        ix_abs = arena_ox + ax0 + x0 + max_loc[0] + tw_f * 0.5
+                        iy_abs = arena_oy + ay0 + y0 + max_loc[1] + tw_f * 0.5
+                        best_hit = (sc_val, ik, ix_abs, iy_abs)
+            if best_hit is not None:
+                hits.append(best_hit)
+        return hits
+
     def scan_carousel_ring(
         self,
         win_bgr: np.ndarray,
         win: Dict[str, Any],
         stage_num: int = 2,
+        arena_origin: Optional[Tuple[int, int]] = None,
+        my_hp: Optional[int] = 100,
+        colorblind_fallback: bool = False,
     ) -> Dict[str, Any]:
-        """Scan Carousel arena ring for Tactician position and floating item icons (<10ms)."""
+        """Scan Carousel arena (full-window OR cropped carousel_arena_rect) for Tacticians, items & cost rings."""
+        default_res: Dict[str, Any] = {
+            "center_xy": (960, 522),
+            "ring_radii": (245.0, 170.0),
+            "tactician_xy": None,
+            "ally_candidates": [],
+            "enemy_tacticians_xy": [],
+            "items": [],
+            "barrier_energy_patch_fn": lambda _xy, radius=None: 0.0,
+        }
         if win_bgr is None or win_bgr.size == 0 or not win:
-            return {"center_xy": (960, 505), "tactician_xy": None, "items": []}
+            return default_res
+
         ih, iw = win_bgr.shape[:2]
         win_left = int(win.get("left", 0))
         win_top = int(win.get("top", 0))
-        s = float(win.get("scale") or (ih / 1080.0))
-        cx = float(win.get("cx", win_left + iw / 2.0))
-        cy = win_top + 505.0 * s
-        center_xy = (int(round(cx)), int(round(cy)))
+        win_w = int(win.get("width") or iw)
+        win_h = int(win.get("height") or ih)
+        win_right = win_left + win_w
+        s = float(win.get("scale") or (win_h / 1080.0))
+        cx = float(win.get("cx", win_left + win_w / 2.0))
+        cy_ground = win_top + 522.0 * s
+        cy_icon = cy_ground - 58.0 * s
+        rx = 245.0 * s
+        ry = 170.0 * s
+        center_xy = (int(round(cx)), int(round(cy_ground)))
+        ring_radii = (round(float(rx), 2), round(float(ry), 2))
 
-        cx_rel = cx - win_left
-        cy_rel = cy - win_top
-        half_w = int(round(480.0 * s))
-        half_h = int(round(340.0 * s))
-        x0 = max(0, int(round(cx_rel)) - half_w)
-        y0 = max(0, int(round(cy_rel)) - half_h)
-        x1 = min(iw, int(round(cx_rel)) + half_w)
-        y1 = min(ih, int(round(cy_rel)) + half_h)
-        if x1 - x0 < 64 or y1 - y0 < 64:
-            return {"center_xy": center_xy, "tactician_xy": None, "items": []}
-
-        arena = win_bgr[y0:y1, x0:x1]
-        ds = min(1.0, 0.5 / max(0.25, s)) if s < 0.9 else 0.5
-        ah_w = max(32, int(round(arena.shape[1] * ds)))
-        ah_h = max(32, int(round(arena.shape[0] * ds)))
-        arena_half = cv2.resize(arena, (ah_w, ah_h), interpolation=cv2.INTER_AREA)
-
-        tac_half = BoardVisionScanner.detect_tactician_bar(
-            arena_half, origin_x=0, origin_y=0, scale=s * ds
-        )
-        tac_xy: Optional[Tuple[int, int]] = None
-        if tac_half is not None:
-            tac_xy = (
-                int(round(win_left + x0 + tac_half[0] / ds)),
-                int(round(win_top + y0 + tac_half[1] / ds)),
-            )
-
-        templates = self._templates
-        if not templates:
-            return {"center_xy": center_xy, "tactician_xy": tac_xy, "items": []}
-
-        if stage_num <= 3:
-            cand_keys = [k for k in BASE_COMPONENTS_VI.keys() if k in templates]
+        if arena_origin is not None:
+            arena = win_bgr
+            arena_ox = int(arena_origin[0])
+            arena_oy = int(arena_origin[1])
         else:
-            allowed_stage4 = (
-                set(BASE_COMPONENTS_VI.keys())
-                | set(ITEM_ROLE_MAP.keys())
-                | self._artifact_keys
-                | {k for k in templates if k.endswith("emblem") or k == "tftemblemchangeme"}
+            car_rect = win.get("carousel_arena_rect")
+            if isinstance(car_rect, (list, tuple)) and len(car_rect) >= 4:
+                x0 = max(0, int(car_rect[0]) - win_left)
+                y0 = max(0, int(car_rect[1]) - win_top)
+                x1 = min(iw, x0 + int(car_rect[2]))
+                y1 = min(ih, y0 + int(car_rect[3]))
+            else:
+                x0 = max(0, int(round((cx - 620.0 * s) - win_left)))
+                y0 = max(0, int(round((win_top + 110.0 * s) - win_top)))
+                x1 = min(iw, int(round((cx + 620.0 * s) - win_left)))
+                y1 = min(ih, int(round((win_top + 920.0 * s) - win_top)))
+            if (x1 - x0) < 64 or (y1 - y0) < 64:
+                default_res["center_xy"] = center_xy
+                default_res["ring_radii"] = ring_radii
+                return default_res
+            arena = win_bgr[y0:y1, x0:x1]
+            arena_ox = win_left + x0
+            arena_oy = win_top + y0
+
+        ah, aw = arena.shape[:2]
+        if ah < 64 or aw < 64:
+            default_res["center_xy"] = center_xy
+            default_res["ring_radii"] = ring_radii
+            return default_res
+
+        def _barrier_energy_fn(pt_xy: Tuple[int, int], radius: Optional[int] = None) -> float:
+            return ItemBenchScanner._measure_barrier_energy(
+                arena, pt_xy, origin_xy=(arena_ox, arena_oy), scale=s, radius=radius
             )
-            cand_keys = [k for k in templates if k in allowed_stage4]
-            if not cand_keys:
-                cand_keys = [k for k in BASE_COMPONENTS_VI.keys() if k in templates]
 
-        rx_h = max(1.0, 245.0 * s * ds)
-        ry_h = max(1.0, 172.0 * s * ds)
-        cx_h = (cx_rel - x0) * ds
-        cy_h = (cy_rel - y0) * ds
+        # Full-res (ds=1.0) HP-invariant Ally & Enemy Tactician detection
+        tac_res = BoardVisionScanner.detect_carousel_tacticians(
+            arena,
+            origin_x=arena_ox,
+            origin_y=arena_oy,
+            scale=s,
+            my_hp=my_hp,
+            colorblind_fallback=colorblind_fallback,
+            win_right=win_right,
+        )
+        tac_xy = tac_res["ally_xy"]
+        ally_candidates = tac_res["ally_candidates"]
+        enemy_tacticians_xy = tac_res["enemies_xy"]
 
-        # Tight bounding box around the elliptical annulus (r_norm <= 1.45) to minimize matchTemplate area
-        tw = max(10, int(round(22.0 * s * ds)))
-        pad_px = tw + 4
-        ax0 = max(0, int(math.floor(cx_h - rx_h * 1.45)) - pad_px)
-        ay0 = max(0, int(math.floor(cy_h - ry_h * 1.45)) - pad_px)
-        ax1 = min(ah_w, int(math.ceil(cx_h + rx_h * 1.45)) + pad_px)
-        ay1 = min(ah_h, int(math.ceil(cy_h + ry_h * 1.45)) + pad_px)
-        ann_bgr = arena_half[ay0:ay1, ax0:ax1]
-        sub_h, sub_w = ann_bgr.shape[:2]
-        if tw >= sub_w - 2 or tw >= sub_h - 2:
-            return {"center_xy": center_xy, "tactician_xy": tac_xy, "items": []}
+        if not self._templates:
+            return {
+                "center_xy": center_xy,
+                "ring_radii": ring_radii,
+                "tactician_xy": tac_xy,
+                "ally_candidates": ally_candidates,
+                "enemy_tacticians_xy": enemy_tacticians_xy,
+                "items": [],
+                "barrier_energy_patch_fn": _barrier_energy_fn,
+            }
 
-        ann_gray = cv2.cvtColor(ann_bgr, cv2.COLOR_BGR2GRAY)
-        rm_h = sub_h - tw + 1
-        rm_w = sub_w - tw + 1
-        yy, xx = np.ogrid[:rm_h, :rm_w]
-        dx_n = ((xx + ax0 + tw * 0.5) - cx_h) / rx_h
-        dy_n = ((yy + ay0 + tw * 0.5) - cy_h) / ry_h
-        r_sq = dx_n * dx_n + dy_n * dy_n
-        outside_annulus = (r_sq < (0.45 * 0.45)) | (r_sq > (1.45 * 1.45))
-        if bool(outside_annulus.all()):
-            return {"center_xy": center_xy, "tactician_xy": tac_xy, "items": []}
+        cx_icon_a = cx - arena_ox
+        cy_icon_a = cy_icon - arena_oy
+        max_tw_f = max(22, int(round(35.0 * s)))
+        # Tight annulus bbox around floating item icons
+        pad_ann = (max_tw_f // 2) + max(4, int(round(4.0 * s)))
+        ax0 = max(0, int(math.floor(cx_icon_a - rx * 1.30)) - pad_ann)
+        ay0 = max(0, int(math.floor(cy_icon_a - ry * 1.32)) - pad_ann)
+        ax1 = min(aw, int(math.ceil(cx_icon_a + rx * 1.30)) + pad_ann)
+        ay1 = min(ah, int(math.ceil(cy_icon_a + ry * 1.32)) + pad_ann)
+        icon_ann_bgr = arena[ay0:ay1, ax0:ax1]
 
-        # Two-stage coarse grayscale screening (>=0.56) -> exact local 3-channel BGR verification (>=0.76)
         raw_hits: List[Tuple[float, str, float, float]] = []
-        coarse_thresh = 0.56
-        fine_thresh = 0.76
-        peak_min_d2 = max(9, (tw // 2) ** 2)
+        if icon_ann_bgr.shape[0] >= max_tw_f + 4 and icon_ann_bgr.shape[1] >= max_tw_f + 4:
+            base_keys, emblem_keys, s5p_keys = self._get_carousel_key_pools()
+            if stage_num <= 4:
+                raw_hits = self._match_carousel_stage14(
+                    icon_ann_bgr, ax0, ay0, arena_ox, arena_oy, cx_icon_a, cy_icon_a, rx, ry, s, base_keys
+                )
+                props_cached: Optional[List[Tuple[int, int]]] = None
+                # Audit Fix C3: skip 21-emblem bubble scan on Stage 1 (base components only),
+                # and skip proposals already confidently matched (>=0.78) by a base component on Stage 2-4
+                if emblem_keys and stage_num >= 2:
+                    props_cached = self._propose_carousel_bubbles(
+                        icon_ann_bgr, cx_icon_a - ax0, cy_icon_a - ay0, rx, ry, s, max_proposals=14
+                    )
+                    strong_base_pts = [(hx, hy) for sc_v, _ik, hx, hy in raw_hits if sc_v >= 0.78]
+                    skip_r2 = (26.0 * s) ** 2
+                    emblem_props = [
+                        (pcx, pcy)
+                        for pcx, pcy in props_cached
+                        if not any(
+                            ((arena_ox + ax0 + pcx - bx) ** 2 + (arena_oy + ay0 + pcy - by) ** 2) < skip_r2
+                            for bx, by in strong_base_pts
+                        )
+                    ]
+                    if emblem_props:
+                        raw_hits.extend(
+                            self._classify_carousel_proposals(
+                                icon_ann_bgr, emblem_props, ax0, ay0, arena_ox, arena_oy, cy_icon_a - ay0, s, emblem_keys
+                            )
+                        )
+                # Stage 4 auto-fallback: if < 3 distinct hits (e.g. completed/emblem/artifact carousel), classify via Stage 5+ pool on same frame
+                if stage_num == 4:
+                    tmp_hits = sorted(raw_hits, key=lambda t: t[0], reverse=True)
+                    tmp_r2 = (42.0 * s) ** 2
+                    distinct_cnt = 0
+                    tmp_kept: List[Tuple[float, float]] = []
+                    for _, _, hx, hy in tmp_hits:
+                        if all(((hx - kx) ** 2 + (hy - ky) ** 2) >= tmp_r2 for kx, ky in tmp_kept):
+                            tmp_kept.append((hx, hy))
+                            distinct_cnt += 1
+                    if distinct_cnt < 3:
+                        props = props_cached if props_cached is not None else self._propose_carousel_bubbles(
+                            icon_ann_bgr, cx_icon_a - ax0, cy_icon_a - ay0, rx, ry, s, max_proposals=14
+                        )
+                        raw_hits.extend(
+                            self._classify_carousel_proposals(
+                                icon_ann_bgr, props, ax0, ay0, arena_ox, arena_oy, cy_icon_a - ay0, s, s5p_keys
+                            )
+                        )
+            else:
+                props = self._propose_carousel_bubbles(
+                    icon_ann_bgr, cx_icon_a - ax0, cy_icon_a - ay0, rx, ry, s, max_proposals=14
+                )
+                raw_hits = self._classify_carousel_proposals(
+                    icon_ann_bgr, props, ax0, ay0, arena_ox, arena_oy, cy_icon_a - ay0, s, s5p_keys
+                )
 
-        for ik in cand_keys:
-            ck = (ik, tw)
-            cached = self._carousel_cache.get(ck)
-            if cached is None:
-                if len(self._carousel_cache) >= 512:
-                    self._carousel_cache.clear()
-                tmpl_bgr = cv2.resize(templates[ik], (tw, tw), interpolation=cv2.INTER_AREA)
-                tmpl_gray = cv2.cvtColor(tmpl_bgr, cv2.COLOR_BGR2GRAY)
-                cached = (tmpl_bgr, tmpl_gray)
-                self._carousel_cache[ck] = cached
-            tmpl_bgr, tmpl_gray = cached
-
-            res_g = cv2.matchTemplate(ann_gray, tmpl_gray, cv2.TM_CCOEFF_NORMED)
-            res_g[outside_annulus] = -1.0
-            ys, xs = np.where(res_g >= coarse_thresh)
-            if ys.size == 0:
-                continue
-            g_scores = res_g[ys, xs]
-            order = np.argsort(g_scores)[::-1]
-            local_peaks: List[Tuple[int, int]] = []
-            for idx_o in order:
-                py = int(ys[idx_o])
-                px = int(xs[idx_o])
-                if any(((px - lx) ** 2 + (py - ly) ** 2) < peak_min_d2 for lx, ly in local_peaks):
-                    continue
-                local_peaks.append((px, py))
-                # Verify exact 3-channel BGR score in a tiny local patch around coarse peak
-                px0 = max(0, px - 2)
-                py0 = max(0, py - 2)
-                px1 = min(sub_w, px + tw + 2)
-                py1 = min(sub_h, py + tw + 2)
-                patch = ann_bgr[py0:py1, px0:px1]
-                if patch.shape[0] < tw or patch.shape[1] < tw:
-                    continue
-                res_b = cv2.matchTemplate(patch, tmpl_bgr, cv2.TM_CCOEFF_NORMED)
-                _, max_b, _, max_loc = cv2.minMaxLoc(res_b)
-                sc_val = float(max_b)
-                if sc_val >= fine_thresh:
-                    bx = px0 + max_loc[0]
-                    by = py0 + max_loc[1]
-                    ix_abs = win_left + x0 + (ax0 + bx + tw * 0.5) / ds
-                    iy_abs = win_top + y0 + (ay0 + by + tw * 0.5) / ds
-                    raw_hits.append((sc_val, ik, ix_abs, iy_abs))
-                if len(local_peaks) >= 8:
-                    break
-
-        # Non-Maximum Suppression across all items (radius = 44 * s)
+        # Non-Maximum Suppression across all items (radius = 42 * s)
         raw_hits.sort(key=lambda t: t[0], reverse=True)
-        nms_r2 = (44.0 * s) ** 2
+        nms_r2 = (42.0 * s) ** 2
         kept: List[Tuple[float, str, float, float]] = []
         for sc_val, ik, ix_abs, iy_abs in raw_hits:
             if any(((ix_abs - kx) ** 2 + (iy_abs - ky) ** 2) < nms_r2 for _, _, kx, ky in kept):
@@ -1476,18 +2203,29 @@ class ItemBenchScanner:
             if len(kept) >= 12:
                 break
 
-        items_out = [
-            {
+        items_out: List[Dict[str, Any]] = []
+        for sc_val, ik, ix_abs, iy_abs in kept:
+            gx_abs = ix_abs
+            gy_abs = iy_abs + 58.0 * s
+            champ_cost = self._classify_carousel_cost_ring(
+                arena, gx_abs - arena_ox, gy_abs - arena_oy, scale=s
+            )
+            items_out.append({
                 "key": ik,
-                "xy": (int(round(ix_abs)), int(round(iy_abs + 54.0 * s))),
-                "score": round(sc_val, 3),
-            }
-            for sc_val, ik, ix_abs, iy_abs in kept
-        ]
+                "score": round(float(sc_val), 3),
+                "xy": (int(round(gx_abs)), int(round(gy_abs))),
+                "icon_xy": (int(round(ix_abs)), int(round(iy_abs))),
+                "champ_cost": champ_cost,
+            })
+
         return {
             "center_xy": center_xy,
+            "ring_radii": ring_radii,
             "tactician_xy": tac_xy,
+            "ally_candidates": ally_candidates,
+            "enemy_tacticians_xy": enemy_tacticians_xy,
             "items": items_out,
+            "barrier_energy_patch_fn": _barrier_energy_fn,
         }
 
 

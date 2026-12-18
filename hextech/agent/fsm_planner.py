@@ -110,6 +110,11 @@ from ..vision.scanners import BoardVisionScanner
 from .actions import ActionInvariantValidator, ActionType, AgentAction
 from .som_grounder import SetOfMarksGrounder
 
+try:
+    from ..engine.positioning import PositioningEngine
+except ImportError:
+    PositioningEngine = None  # type: ignore[assignment,misc]
+
 _REMOVER_KEYS = ("magneticremover", "goldenitemremover")
 _ORNN_ARTIFACT_KEYS_FSM = {normalize_item_key(a["key"]) for a in ORNN_ARTIFACTS}
 
@@ -130,6 +135,7 @@ class TacticalFSMPlanner:
         self.augment_advisor = augment_advisor
         self.grounder = grounder or SetOfMarksGrounder()
         self.comp_selector = comp_selector
+        self.pos_engine = PositioningEngine(db) if PositioningEngine is not None else None
 
     def _champ_name(self, ck: str) -> str:
         ch = self.db.champions.get(ck)
@@ -159,6 +165,31 @@ class TacticalFSMPlanner:
                     return True
                 return atk_r <= 2
             return bool(is_frontline_champ(ck, self.db))
+
+    def _is_frontline_champ(self, ck: str, items: Optional[Sequence[Any]] = None) -> bool:
+        return self._is_frontline_unit(ck, items)
+
+    def _is_row_compatible(self, ck: str, row: int, items: Optional[Sequence[Any]] = None) -> bool:
+        ck_norm = normalize_champ_key(ck)
+        if not ck_norm or ck_norm == "unknown":
+            return True
+        norm_items = [normalize_item_key(str(x)) for x in (items or []) if normalize_item_key(str(x))]
+        if set(norm_items) & set(RANGE_EXTENDER_ITEMS):
+            return row > 0
+        ch = self.db.champions.get(ck_norm)
+        if ch is None:
+            return True
+        role = str(getattr(ch, "role", "") or "").lower()
+        atk_range = int(getattr(ch, "attack_range", 1) or 1)
+        if role == "tank" and row >= 3:
+            return False
+        if role == "bruiser" and atk_range <= 2 and row >= 3:
+            return False
+        if atk_range >= 3 and row <= 0:
+            return False
+        if role in ("ad", "ap") and atk_range >= 2 and row <= 0:
+            return False
+        return True
 
     @staticmethod
     def _unit_team_slots(u: Dict[str, Any], directives: Optional[AugmentDirectives] = None) -> int:
@@ -491,6 +522,7 @@ class TacticalFSMPlanner:
         round_swaps_done: int = 0,
         free_roll_used_stage: str = "",
         round_mirrors_done: int = 0,
+        swap_cooldowns: Optional[Set[Tuple[Tuple[int, int], Tuple[int, int]]]] = None,
     ) -> List[AgentAction]:
         state_dict = state.to_dict()
         stage = str(state_dict.get("stage") or "2-1")
@@ -609,10 +641,41 @@ class TacticalFSMPlanner:
         raw_actions: List[AgentAction] = []
 
         # ===================================================================
-        # A) CAROUSEL PHASE (2-phase Orbit / Grab navigation — no blind clicks!)
+        # A) CAROUSEL PHASE (Preposition / Velocity-Lead Intercept / Orbit — no blind clicks!)
         # ===================================================================
         if active_phase == "carousel":
             ctx = carousel_ctx or {}
+            # Barrier preposition / cage-probe override (hold barrier edge or probe release gate)
+            mode_ovr = str(ctx.get("mode_override") or "")
+            if mode_ovr in ("preposition", "probe") and ctx.get("override_wp"):
+                owp = ctx["override_wp"]
+                wp_pre = (int(round(owp[0])), int(round(owp[1])))
+                raw_tac = ctx.get("tactician_xy")
+                pre_params: Dict[str, Any] = {"waypoint_xy": wp_pre, "mode": mode_ovr}
+                if raw_tac:
+                    pre_params["tactician_xy"] = (int(round(raw_tac[0])), int(round(raw_tac[1])))
+                if ctx.get("target_name"):
+                    pre_params["target_name"] = str(ctx.get("target_name"))
+                if ctx.get("target_cost") is not None and int(ctx.get("target_cost") or 0) > 0:
+                    pre_params["target_cost"] = int(ctx.get("target_cost") or 0)
+                if ctx.get("track_id") is not None:
+                    pre_params["track_id"] = ctx.get("track_id")
+                pre_label = (
+                    "Chợ: Canh mép rào chờ mở cửa"
+                    if mode_ovr == "preposition"
+                    else "Chợ: Thử cổng rào chờ mở cửa"
+                )
+                raw_actions.append(
+                    AgentAction(
+                        action_type=ActionType.CAROUSEL_MOVE,
+                        params=pre_params,
+                        priority=100,
+                        label=pre_label,
+                        reason=str(ctx.get("reason") or f"Carousel {mode_ovr} -> {wp_pre}"),
+                    )
+                )
+                return self._finalize(raw_actions, active_phase, state_dict, max_board, win)
+
             has_real_ctx = bool(ctx.get("target_xy") and ctx.get("tactician_xy"))
             if not has_real_ctx and not allow_carousel_fallback:
                 return []
@@ -620,14 +683,74 @@ class TacticalFSMPlanner:
             tac = tuple(ctx.get("tactician_xy") or (center[0] - 260, center[1] + 120))
             tgt = tuple(ctx.get("target_xy") or (center[0] + 180, center[1] - 80))
             obs = [tuple(o) for o in (ctx.get("obstacles_xy") or [])]
-            mode, wp = plan_carousel_orbit(tac, tgt, center, obs, scale=float(win.get("scale") or 1.0))
-            mode_vi = "Đi vòng né tướng" if mode == "orbit" else "Lao thẳng nhặt đồ"
+            scale_c = float(win.get("scale") or 1.0)
+
+            orbit_fn = getattr(self.item_planner, "plan_carousel_orbit", None) or plan_carousel_orbit
+            orbit_kwargs: Dict[str, Any] = {"scale": scale_c}
+            if ctx.get("omega") is not None:
+                orbit_kwargs["omega"] = float(ctx["omega"])
+            if ctx.get("ring_radii") is not None:
+                orbit_kwargs["ring_radii"] = tuple(ctx["ring_radii"])
+            if ctx.get("tactician_speed") is not None:
+                orbit_kwargs["tactician_speed"] = float(ctx["tactician_speed"])
+            if ctx.get("prev_orbit_dir") is not None:
+                orbit_kwargs["prev_orbit_dir"] = int(ctx["prev_orbit_dir"])
+            if ctx.get("latency_s") is not None:
+                orbit_kwargs["latency_s"] = float(ctx["latency_s"])
+            try:
+                orbit_res = orbit_fn(tac, tgt, center, obs, **orbit_kwargs)
+            except TypeError:
+                orbit_res = orbit_fn(tac, tgt, center, obs, scale=scale_c)
+
+            orbit_dir: Optional[int] = None
+            if isinstance(orbit_res, (tuple, list)) and len(orbit_res) >= 3:
+                mode = str(orbit_res[0])
+                wp = (int(round(orbit_res[1][0])), int(round(orbit_res[1][1])))
+                orbit_dir = int(orbit_res[2])
+            else:
+                mode = str(orbit_res[0])
+                wp = (int(round(orbit_res[1][0])), int(round(orbit_res[1][1])))
+                if mode == "orbit":
+                    cross = (tac[0] - center[0]) * (wp[1] - center[1]) - (tac[1] - center[1]) * (wp[0] - center[0])
+                    if abs(cross) > 1e-3:
+                        orbit_dir = 1 if cross > 0 else -1
+                    elif ctx.get("prev_orbit_dir") is not None:
+                        orbit_dir = int(ctx["prev_orbit_dir"])
+
+            raw_tname = str(ctx.get("target_name") or "").strip()
+            norm_tk = normalize_item_key(raw_tname) if raw_tname else ""
+            disp_name = ITEM_VI_NAMES.get(norm_tk) or BASE_COMPONENTS_VI.get(norm_tk) or raw_tname
+            t_cost = int(ctx.get("target_cost") or 0)
+            cost_suffix = f" ({t_cost}v)" if t_cost > 0 else ""
+            if disp_name:
+                if mode == "orbit":
+                    c_label = f"Chợ: Đi vòng đón đầu {disp_name}{cost_suffix}"
+                else:
+                    c_label = f"Chợ: Lao thẳng nhặt {disp_name}{cost_suffix}"
+            else:
+                mode_vi = "Đi vòng né tướng" if mode == "orbit" else "Lao thẳng nhặt đồ"
+                c_label = f"Chợ: {mode_vi}"
+
+            c_params: Dict[str, Any] = {
+                "tactician_xy": (int(round(tac[0])), int(round(tac[1]))),
+                "waypoint_xy": wp,
+                "mode": mode,
+            }
+            if disp_name:
+                c_params["target_name"] = disp_name
+            if t_cost > 0:
+                c_params["target_cost"] = t_cost
+            if orbit_dir is not None:
+                c_params["orbit_dir"] = orbit_dir
+            if ctx.get("track_id") is not None:
+                c_params["track_id"] = ctx.get("track_id")
+
             raw_actions.append(
                 AgentAction(
                     action_type=ActionType.CAROUSEL_MOVE,
-                    params={"tactician_xy": tac, "waypoint_xy": wp, "mode": mode},
+                    params=c_params,
                     priority=100,
-                    label=f"Chợ: {mode_vi}",
+                    label=c_label,
                     reason=f"Carousel {mode} -> {wp}",
                 )
             )
@@ -1310,7 +1433,7 @@ class TacticalFSMPlanner:
                         )
                         break
 
-            # Desired MetaTFT positioning map (passing directives + board_items for range extenders & Exiles/It's Me Baby!)
+            # Desired MetaTFT positioning map (used as fallback when PositioningEngine is unavailable)
             board_items_map: Dict[str, List[str]] = {}
             for bu in board.values():
                 buk_bi = normalize_champ_key(bu.get("key", ""))
@@ -1319,7 +1442,7 @@ class TacticalFSMPlanner:
                     if buk_bi not in board_items_map or len(b_it_bi) > len(board_items_map[buk_bi]):
                         board_items_map[buk_bi] = b_it_bi
             desired_pos: Dict[Tuple[int, int], str] = {}
-            if target_comp is not None:
+            if self.pos_engine is None and target_comp is not None:
                 try:
                     desired_pos = build_counter_positioning(
                         target_comp,
@@ -1343,7 +1466,7 @@ class TacticalFSMPlanner:
                 (int(k.split(",")[0]), int(k.split(",")[1])) for k in board.keys()
             }
 
-            # D3) Deploy Bench -> Board (Unified Combat Power Board Optimizer + 2-Slot Units + Double Trouble + No Scout No Pivot)
+            # D3) Deploy Bench -> Board (Direct-to-Optimal PositioningEngine + 2-Slot Units + Role-Aware Swap-In + Double Trouble + No Scout No Pivot)
             is_golden_dragon = bool(getattr(directives, "golden_dragon", False))
             if bench:
                 board_max_star_by_key: Dict[str, int] = {}
@@ -1411,22 +1534,54 @@ class TacticalFSMPlanner:
                 if deploy_fit is not None:
                     b_idx, best_u = deploy_fit
                     uk = normalize_champ_key(best_u.get("key", ""))
-                    u_is_front = self._is_frontline_unit(uk, best_u.get("items") or [])
-                    dst_rc = champ_to_desired_hex.get(uk) if uk and uk != "unknown" else None
-                    if dst_rc is not None:
-                        row_ok_dst = (dst_rc[0] <= 1) if u_is_front else (dst_rc[0] >= 2)
-                        if dst_rc in occupied_rc or not row_ok_dst:
+                    u_items_dep = best_u.get("items") or []
+                    u_is_front = self._is_frontline_unit(uk, u_items_dep)
+                    dst_rc: Optional[Tuple[int, int]] = None
+                    if self.pos_engine is not None:
+                        try:
+                            cand_rc = self.pos_engine.pick_deploy_hex(
+                                board,
+                                best_u,
+                                target_comp,
+                                directives=directives,
+                                live_players=live_players,
+                                visual_enemy_side=enemy_side,
+                                mirror_side=mirror_side,
+                            )
+                            if (
+                                isinstance(cand_rc, (tuple, list))
+                                and len(cand_rc) == 2
+                                and 0 <= int(cand_rc[0]) <= 3
+                                and 0 <= int(cand_rc[1]) <= 6
+                                and (int(cand_rc[0]), int(cand_rc[1])) not in occupied_rc
+                            ):
+                                dst_rc = (int(cand_rc[0]), int(cand_rc[1]))
+                        except Exception:
                             dst_rc = None
+                    if dst_rc is None:
+                        exact_rc = champ_to_desired_hex.get(uk) if uk and uk != "unknown" else None
+                        if exact_rc is not None:
+                            row_ok_dst = ((exact_rc[0] <= 1) if u_is_front else (exact_rc[0] >= 2)) and self._is_row_compatible(
+                                uk, exact_rc[0], u_items_dep
+                            )
+                            if exact_rc not in occupied_rc and row_ok_dst:
+                                dst_rc = exact_rc
                     if dst_rc is None:
                         free_desired = [
                             rc for rc in desired_pos.keys()
-                            if rc not in occupied_rc and ((rc[0] <= 1) if u_is_front else (rc[0] >= 2))
+                            if rc not in occupied_rc
+                            and ((rc[0] <= 1) if u_is_front else (rc[0] >= 2))
+                            and self._is_row_compatible(uk, rc[0], u_items_dep)
                         ]
                         if free_desired:
                             dst_rc = free_desired[0]
                         else:
                             pref_rows = (0, 1, 2, 3) if u_is_front else (3, 2, 1, 0)
-                            pref_cols = (3, 2, 4, 1, 5, 0, 6) if u_is_front else (0, 6, 1, 5, 2, 4, 3)
+                            pref_cols = (
+                                (3, 2, 4, 1, 5, 0, 6)
+                                if u_is_front
+                                else ((6, 0, 5, 1, 4, 2, 3) if mirror_side else (0, 6, 1, 5, 2, 4, 3))
+                            )
                             dst_rc = next(
                                 ((r, c) for r in pref_rows for c in pref_cols if (r, c) not in occupied_rc),
                                 (0, 3) if u_is_front else (3, 0),
@@ -1453,15 +1608,16 @@ class TacticalFSMPlanner:
                         )
                     )
                 elif bench_candidates and board and not directives.lock_board_units:
-                    # Unified Combat Power Swap: account for 2-slot units, protect itemized holders, symmetric Double Trouble, board_min_star_by_key!
-                    best_swap: Optional[Tuple[float, int, Dict[str, Any], str, Dict[str, Any]]] = None
+                    # Unified Combat Power Swap: account for 2-slot units, protect itemized holders, symmetric Double Trouble, prefer role/row compatibility within 2.0 pts!
+                    swap_in_cands: List[Tuple[float, int, int, int, int, Dict[str, Any], str, Dict[str, Any]]] = []
                     for _, b_idx, bench_u in bench_candidates:
                         bk = normalize_champ_key(bench_u.get("key", ""))
                         if not bk or bk == "unknown":
                             continue
                         b_star = max(1, int(bench_u.get("star", 1)))
                         b_slots = self._unit_team_slots(bench_u, directives)
-                        b_comp_items = self._count_completed_items(bench_u.get("items") or [])
+                        b_items = bench_u.get("items") or []
+                        b_comp_items = self._count_completed_items(b_items)
                         is_dup_on_board = bk in board_max_star_by_key
                         dt_second_copy = bool(
                             directives.double_trouble
@@ -1471,6 +1627,8 @@ class TacticalFSMPlanner:
                         min_board_star = board_min_star_by_key.get(bk, board_max_star_by_key.get(bk, 0))
                         if is_dup_on_board and b_star <= min_board_star and not dt_second_copy:
                             continue  # Never swap in duplicate unless strictly higher star than lowest board copy (or Double Trouble 2nd copy)!
+                        b_ch = self.db.champions.get(bk)
+                        b_front = self._is_frontline_unit(bk, b_items)
 
                         for rc_str, board_u in board.items():
                             uk = normalize_champ_key(board_u.get("key", ""))
@@ -1505,29 +1663,43 @@ class TacticalFSMPlanner:
                             if b_idx >= protected_bench_min and bk in (target_set | star_targets) and uk not in (target_set | star_targets):
                                 new_sc += 8.0
                             gain = new_sc - cur_sc
-                            if gain >= 6.0 and (best_swap is None or gain > best_swap[0]):
-                                best_swap = (gain, b_idx, bench_u, rc_str, board_u)
+                            if gain >= 6.0:
+                                r0 = int(rc_str.split(",")[0])
+                                u_ch = self.db.champions.get(uk)
+                                row_compat = 1 if self._is_row_compatible(bk, r0, b_items) else 0
+                                same_band = 1 if (b_front == self._is_frontline_unit(uk, u_items)) else 0
+                                same_role = 1 if (b_ch and u_ch and b_ch.role == u_ch.role) else 0
+                                swap_in_cands.append((gain, row_compat, same_band, same_role, b_idx, bench_u, rc_str, board_u))
 
-                    if best_swap is not None:
-                        gain, b_idx, bench_u, rc_str, board_u = best_swap
+                    if swap_in_cands:
+                        max_gain = max(c[0] for c in swap_in_cands)
+                        near_best = [c for c in swap_in_cands if c[0] >= max_gain - 2.0]
+                        best_swap = max(near_best, key=lambda c: (c[1], c[2], c[3], c[0]))
+                        gain, row_compat, _sb, _sr, b_idx, bench_u, rc_str, board_u = best_swap
                         bk = normalize_champ_key(bench_u.get("key", ""))
                         uk = normalize_champ_key(board_u.get("key", ""))
                         r0, c0 = map(int, rc_str.split(","))
+                        swap_params: Dict[str, Any] = {
+                            "bench_idx": b_idx,
+                            "row": r0,
+                            "col": c0,
+                            "champ_key": bk,
+                            "swap_out": uk,
+                            "lock_board_units": bool(directives.lock_board_units),
+                            "golden_dragon": is_golden_dragon,
+                        }
+                        if not row_compat:
+                            swap_params["needs_reposition"] = True
+                            swap_reason = f"Tăng sức mạnh đội hình (+{gain:.0f}đ • lệch hàng, sẽ tự xếp lại ngay)"
+                        else:
+                            swap_reason = f"Tăng sức mạnh đội hình (+{gain:.0f}đ)"
                         raw_actions.append(
                             AgentAction(
                                 action_type=ActionType.DEPLOY_BENCH_TO_BOARD,
-                                params={
-                                    "bench_idx": b_idx,
-                                    "row": r0,
-                                    "col": c0,
-                                    "champ_key": bk,
-                                    "swap_out": uk,
-                                    "lock_board_units": bool(directives.lock_board_units),
-                                    "golden_dragon": is_golden_dragon,
-                                },
+                                params=swap_params,
                                 priority=84,
                                 label=f"Thay {self._champ_name(bk)} vào chỗ {self._champ_name(uk)}",
-                                reason=f"Tăng sức mạnh đội hình (+{gain:.0f}đ)",
+                                reason=swap_reason,
                             )
                         )
 
@@ -2205,9 +2377,16 @@ class TacticalFSMPlanner:
                         )
                         break
 
-            # D8) MetaTFT Positioning Swap / Mirror Board (C5: anti ping-pong + per-round mirror/swap cap + row sanity + corner carry & Main Tank protection)
+            # D8) Cycle-Aware Zero-PingPong Positioning Swap / Mirror Board (honors No Scout No Pivot, <=2s guard, per-round cap, verified hexes & champ cooldowns)
             is_its_me_baby = bool(getattr(directives, "its_me_baby", False))
-            if llm.get("mirror_side") and round_mirrors_done < 1 and len(occupied_rc) >= 2:
+            timer_too_low_to_swap = (round_timer_s is not None and round_timer_s <= 2)
+            if (
+                llm.get("mirror_side")
+                and round_mirrors_done < 1
+                and len(occupied_rc) >= 2
+                and not directives.lock_board_units
+                and not timer_too_low_to_swap
+            ):
                 asym = [
                     rc for rc in sorted(occupied_rc)
                     if rc[1] != 3 and not (is_its_me_baby and rc == (3, 6))
@@ -2222,121 +2401,247 @@ class TacticalFSMPlanner:
                             reason="Né Carry/khống chế cánh đối thủ",
                         )
                     )
-            elif board and round_swaps_done < 3:
-                cd_pairs = swap_cooldown_pairs or set()
+            elif board and round_swaps_done < 3 and not directives.lock_board_units and not timer_too_low_to_swap:
+                cd_pairs: Set[Tuple[Tuple[int, int], Tuple[int, int]]] = set(swap_cooldown_pairs or set()) | set(
+                    swap_cooldowns or set()
+                )
                 cd_champs = {normalize_champ_key(c) for c in (swap_cooldown_champs or set()) if c}
-                swap_cands: List[Tuple[Tuple[int, int, int, int, int, int], Tuple[int, int], Tuple[int, int], str, bool]] = []
-                for rc_str, u in board.items():
-                    if u.get("identity_verified", True) is False:
-                        continue
-                    uk = normalize_champ_key(u.get("key", ""))
-                    if not uk or uk == "unknown" or uk in cd_champs:
-                        continue
-                    cur_rc = tuple(map(int, rc_str.split(",")))
-                    u_items_d8 = u.get("items") or []
-                    u_is_front = self._is_frontline_unit(uk, u_items_d8)
-                    is_wrong_row = (u_is_front and cur_rc[0] >= 2) or (not u_is_front and cur_rc[0] <= 1)
-
-                    want_rc = champ_to_desired_hex.get(uk)
-                    if want_rc is not None:
-                        if (u_is_front and want_rc[0] >= 2) or (not u_is_front and want_rc[0] == 0):
-                            continue
-                        if want_rc == cur_rc:
-                            continue
-                        if directives.double_trouble:
-                            dst_dup_chk = board.get(f"{want_rc[0]},{want_rc[1]}")
-                            if dst_dup_chk is not None and normalize_champ_key(dst_dup_chk.get("key", "")) == uk:
-                                cur_r_chk = (int(u.get("star", 1)), len(u_items_d8))
-                                dst_r_chk = (int(dst_dup_chk.get("star", 1)), len(dst_dup_chk.get("items") or []))
-                                if dst_r_chk >= cur_r_chk:
-                                    want_rc = None
-
-                    if want_rc is None:
-                        # Fix wrong-row units even when non-target or 2nd Double Trouble copy (`want_rc is None`)!
-                        if not is_wrong_row:
-                            continue
-                        valid_rows = (0, 1) if u_is_front else (3, 2)
-                        empty_cands = [
-                            (r, c)
-                            for r in valid_rows
-                            for c in range(7)
-                            if (r, c) not in occupied_rc
-                            and (cur_rc, (r, c)) not in cd_pairs
-                            and ((r, c), cur_rc) not in cd_pairs
-                        ]
-                        if not empty_cands:
-                            continue
-                        pref_row = 0 if u_is_front else 3
-                        empty_cands.sort(key=lambda rc: (0 if rc[0] == pref_row else 1, abs(rc[1] - cur_rc[1]), abs(rc[0] - cur_rc[0])))
-                        want_rc = empty_cands[0]
-
-                    if want_rc == cur_rc or (cur_rc, want_rc) in cd_pairs or (want_rc, cur_rc) in cd_pairs:
-                        continue
-                    is_corner_carry_move = (not u_is_front) and (want_rc in ((3, 0), (3, 6)))
-                    dst_u = board.get(f"{want_rc[0]},{want_rc[1]}")
-                    if dst_u is not None:
-                        dst_uk = normalize_champ_key(dst_u.get("key", ""))
-                        dst_items_d8 = dst_u.get("items") or []
-                        if dst_uk == uk:
-                            cur_rank = (int(u.get("star", 1)), len(u_items_d8))
-                            dst_rank = (int(dst_u.get("star", 1)), len(dst_items_d8))
-                            if dst_rank >= cur_rank:
-                                continue
-                        else:
-                            # Don't blindly swap with an unverified hex unless rescuing a verified unit from a wrong row
-                            if dst_u.get("identity_verified", True) is False and not is_wrong_row:
-                                continue
-                            # Don't kick another unit out of its own desired hex
-                            if dst_uk and champ_to_desired_hex.get(dst_uk) == want_rc:
-                                continue
-                            # Protect corner carry with more items from being displaced by a 0-item unit!
-                            if want_rc in ((3, 0), (3, 6)) and len(dst_items_d8) > len(u_items_d8) and len(u_items_d8) == 0:
-                                continue
-                            # Allow horizontal Row 0 swap to place an itemized Main Tank into center front (0, 2..4)!
-                            is_main_tank_center_move = (
-                                u_is_front
-                                and cur_rc[0] == 0
-                                and want_rc[0] == 0
-                                and want_rc[1] in (2, 3, 4)
-                                and cur_rc[1] not in (2, 3, 4)
-                                and len(u_items_d8) >= 1
-                                and len(u_items_d8) > len(dst_items_d8)
-                            )
-                            # Skip pointless horizontal musical-chairs shuffling on the same row
-                            if cur_rc[0] == want_rc[0] and not is_corner_carry_move and not is_main_tank_center_move:
-                                dst_row_ok = bool(dst_uk and dst_uk != "unknown") and (
-                                    self._is_frontline_unit(dst_uk, dst_items_d8) == (cur_rc[0] <= 1)
-                                )
-                                if dst_row_ok:
-                                    continue
-                    rank_key = (
-                        1 if is_wrong_row else 0,
-                        1 if is_corner_carry_move else 0,
-                        len(u_items_d8),
-                        int(u.get("star", 1)),
-                        self._champ_cost(uk),
-                        1 if dst_u is None else 0,
-                    )
-                    swap_cands.append((rank_key, cur_rc, want_rc, uk, is_wrong_row))
-
-                if swap_cands:
-                    swap_cands.sort(key=lambda item: item[0], reverse=True)
-                    _, cur_rc, want_rc, uk, is_wrong_row = swap_cands[0]
-                    raw_actions.append(
-                        AgentAction(
-                            action_type=ActionType.SWAP_BOARD_UNITS,
-                            params={
-                                "src_row": cur_rc[0],
-                                "src_col": cur_rc[1],
-                                "dst_row": want_rc[0],
-                                "dst_col": want_rc[1],
-                                "champ_key": uk,
-                            },
-                            priority=70,
-                            label=f"Xếp {self._champ_name(uk)} ({cur_rc[0]},{cur_rc[1]}) → ({want_rc[0]},{want_rc[1]})",
-                            reason="Sửa hàng trước/sau bị lệch" if is_wrong_row else "Khớp vị trí chuẩn MetaTFT",
+                if self.pos_engine is not None:
+                    try:
+                        pos_plan = self.pos_engine.solve_board(
+                            board,
+                            target_comp=target_comp,
+                            directives=directives,
+                            live_players=live_players,
+                            visual_enemy_side=enemy_side,
+                            mirror_side=mirror_side,
+                            anti_aoe_spread=True,
+                            stability_weight=1.8,
                         )
-                    )
+                        blocked_rcs: Set[Tuple[int, int]] = set()
+                        for rc_b_str, u_b in board.items():
+                            rc_b = tuple(map(int, rc_b_str.split(",")))
+                            uk_b = normalize_champ_key(u_b.get("key", ""))
+                            if u_b.get("identity_verified", True) is False or (uk_b and uk_b in cd_champs):
+                                blocked_rcs.add(rc_b)
+                        eff_cd_pairs: Set[Tuple[Tuple[int, int], Tuple[int, int]]] = set(cd_pairs)
+                        if blocked_rcs:
+                            plan_rcs = set((pos_plan.assignments or {}).keys()) | set(occupied_rc)
+                            for b_rc in blocked_rcs:
+                                for t_rc in plan_rcs:
+                                    if t_rc != b_rc:
+                                        eff_cd_pairs.add((b_rc, t_rc))
+                        swap_spec = self.pos_engine.plan_next_swap(
+                            board,
+                            pos_plan,
+                            swap_cooldown_pairs=eff_cd_pairs,
+                            min_gain_threshold=10.0,
+                        )
+                    except Exception:
+                        pos_plan = None
+                        swap_spec = None
+                    if swap_spec is not None:
+                        src_rc = (int(swap_spec["src_rc"][0]), int(swap_spec["src_rc"][1]))
+                        dst_rc = (int(swap_spec["dst_rc"][0]), int(swap_spec["dst_rc"][1]))
+                        src_u = board.get(f"{src_rc[0]},{src_rc[1]}") or {}
+                        dst_u = board.get(f"{dst_rc[0]},{dst_rc[1]}")
+                        src_key = normalize_champ_key(str(swap_spec.get("src_key") or src_u.get("key", "")))
+                        dst_key = normalize_champ_key(str(swap_spec.get("dst_key") or (dst_u.get("key", "") if dst_u else "")))
+                        is_viol = bool(swap_spec.get("is_violation", False))
+                        active_pos_rules = list(getattr(pos_plan, "active_rules", ()) or ()) if pos_plan is not None else []
+                        src_items_d8 = src_u.get("items") or []
+                        dst_items_d8 = (dst_u.get("items") or []) if dst_u is not None else []
+                        src_is_front = self._is_frontline_unit(src_key, src_items_d8)
+                        allow_swap_spec = True
+
+                        # Hard anti-loop / unverified / cooldown / row-sanity guards
+                        if not src_key or src_key == "unknown" or src_key in cd_champs or (dst_key and dst_key in cd_champs):
+                            allow_swap_spec = False
+                        elif src_u.get("identity_verified", True) is False:
+                            allow_swap_spec = False
+                        elif dst_u is not None and dst_u.get("identity_verified", True) is False and not is_viol:
+                            allow_swap_spec = False
+                        elif not self._is_row_compatible(src_key, dst_rc[0], src_items_d8):
+                            allow_swap_spec = False
+                        elif dst_u is not None and dst_key and not self._is_row_compatible(dst_key, src_rc[0], dst_items_d8):
+                            allow_swap_spec = False
+                        elif not is_viol and not active_pos_rules:
+                            # Guard non-Double-Trouble lower-star duplicate from displacing/shuffling when stronger copy already holds frontline
+                            if not directives.double_trouble:
+                                src_rank_d8 = (int(src_u.get("star", 1)), len(src_items_d8))
+                                has_better_dup = any(
+                                    k_o != f"{src_rc[0]},{src_rc[1]}"
+                                    and normalize_champ_key(u_o.get("key", "")) == src_key
+                                    and (int(u_o.get("star", 1)), len(u_o.get("items") or [])) > src_rank_d8
+                                    for k_o, u_o in board.items()
+                                )
+                                if has_better_dup:
+                                    allow_swap_spec = False
+                            # Guard pointless same-row horizontal flip/shuffle when no items, augments, threats, or explicit target preference apply
+                            if allow_swap_spec and src_rc[0] == dst_rc[0] and enemy_side == "center" and not live_players and not mirror_side:
+                                comp_pos_map = (getattr(target_comp, "positioning", None) or {}) if target_comp is not None else {}
+                                comp_w_map = (getattr(target_comp, "positioning_weights", None) or {}) if target_comp is not None else {}
+                                dst_explicit_for_src = (
+                                    dst_rc in (comp_pos_map.get(src_key) or [])
+                                    or dst_rc in (comp_w_map.get(src_key) or {})
+                                )
+                                if (
+                                    dst_u is None
+                                    and len(board) == 1
+                                    and not src_items_d8
+                                    and src_rc in ((3, 0), (3, 6))
+                                    and dst_rc in ((3, 0), (3, 6))
+                                    and not dst_explicit_for_src
+                                ):
+                                    allow_swap_spec = False
+                                elif (
+                                    dst_u is not None
+                                    and src_rc[0] == 0
+                                    and src_is_front
+                                    and self._is_frontline_unit(dst_key, dst_items_d8)
+                                    and len(src_items_d8) == 0
+                                    and len(dst_items_d8) == 0
+                                    and dst_key not in comp_pos_map
+                                    and dst_key not in comp_w_map
+                                ):
+                                    allow_swap_spec = False
+
+                        if allow_swap_spec:
+                            gain_v = float(swap_spec.get("gain") or 0.0)
+                            swap_rsn = str(
+                                swap_spec.get("reason")
+                                or ("Sửa sai hàng vị trí" if is_viol else "Tối ưu đội hình MetaTFT")
+                            )
+                            if not is_viol and 0.0 < gain_v < 1000.0 and "+" not in swap_rsn:
+                                swap_rsn = f"{swap_rsn} (+{gain_v:.0f}đ)"
+                            raw_actions.append(
+                                AgentAction(
+                                    action_type=ActionType.SWAP_BOARD_UNITS,
+                                    params={
+                                        "src_row": src_rc[0],
+                                        "src_col": src_rc[1],
+                                        "dst_row": dst_rc[0],
+                                        "dst_col": dst_rc[1],
+                                        "champ_key": src_key,
+                                    },
+                                    priority=75 if is_viol else 70,
+                                    label=f"Xếp {self._champ_name(src_key)} ({src_rc[0]},{src_rc[1]}) → ({dst_rc[0]},{dst_rc[1]})",
+                                    reason=swap_rsn,
+                                )
+                            )
+                else:
+                    swap_cands: List[Tuple[Tuple[int, int, int, int, int, int], Tuple[int, int], Tuple[int, int], str, bool]] = []
+                    for rc_str, u in board.items():
+                        if u.get("identity_verified", True) is False:
+                            continue
+                        uk = normalize_champ_key(u.get("key", ""))
+                        if not uk or uk == "unknown" or uk in cd_champs:
+                            continue
+                        cur_rc = tuple(map(int, rc_str.split(",")))
+                        u_items_d8 = u.get("items") or []
+                        u_is_front = self._is_frontline_unit(uk, u_items_d8)
+                        is_wrong_row = (u_is_front and cur_rc[0] >= 2) or (not u_is_front and cur_rc[0] <= 1)
+
+                        want_rc = champ_to_desired_hex.get(uk)
+                        if want_rc is not None:
+                            if (u_is_front and want_rc[0] >= 2) or (not u_is_front and want_rc[0] == 0):
+                                continue
+                            if want_rc == cur_rc:
+                                continue
+                            if directives.double_trouble:
+                                dst_dup_chk = board.get(f"{want_rc[0]},{want_rc[1]}")
+                                if dst_dup_chk is not None and normalize_champ_key(dst_dup_chk.get("key", "")) == uk:
+                                    cur_r_chk = (int(u.get("star", 1)), len(u_items_d8))
+                                    dst_r_chk = (int(dst_dup_chk.get("star", 1)), len(dst_dup_chk.get("items") or []))
+                                    if dst_r_chk >= cur_r_chk:
+                                        want_rc = None
+
+                        if want_rc is None:
+                            # Fix wrong-row units even when non-target or 2nd Double Trouble copy (`want_rc is None`)!
+                            if not is_wrong_row:
+                                continue
+                            valid_rows = (0, 1) if u_is_front else (3, 2)
+                            empty_cands = [
+                                (r, c)
+                                for r in valid_rows
+                                for c in range(7)
+                                if (r, c) not in occupied_rc
+                                and (cur_rc, (r, c)) not in cd_pairs
+                                and ((r, c), cur_rc) not in cd_pairs
+                            ]
+                            if not empty_cands:
+                                continue
+                            pref_row = 0 if u_is_front else 3
+                            empty_cands.sort(key=lambda rc: (0 if rc[0] == pref_row else 1, abs(rc[1] - cur_rc[1]), abs(rc[0] - cur_rc[0])))
+                            want_rc = empty_cands[0]
+
+                        if want_rc == cur_rc or (cur_rc, want_rc) in cd_pairs or (want_rc, cur_rc) in cd_pairs:
+                            continue
+                        is_corner_carry_move = (not u_is_front) and (want_rc in ((3, 0), (3, 6)))
+                        dst_u = board.get(f"{want_rc[0]},{want_rc[1]}")
+                        if dst_u is not None:
+                            dst_uk = normalize_champ_key(dst_u.get("key", ""))
+                            dst_items_d8 = dst_u.get("items") or []
+                            if dst_uk == uk:
+                                cur_rank = (int(u.get("star", 1)), len(u_items_d8))
+                                dst_rank = (int(dst_u.get("star", 1)), len(dst_items_d8))
+                                if dst_rank >= cur_rank:
+                                    continue
+                            else:
+                                # Don't blindly swap with an unverified hex unless rescuing a verified unit from a wrong row
+                                if dst_u.get("identity_verified", True) is False and not is_wrong_row:
+                                    continue
+                                # Don't kick another unit out of its own desired hex
+                                if dst_uk and champ_to_desired_hex.get(dst_uk) == want_rc:
+                                    continue
+                                # Protect corner carry with more items from being displaced by a 0-item unit!
+                                if want_rc in ((3, 0), (3, 6)) and len(dst_items_d8) > len(u_items_d8) and len(u_items_d8) == 0:
+                                    continue
+                                # Allow horizontal Row 0 swap to place an itemized Main Tank into center front (0, 2..4)!
+                                is_main_tank_center_move = (
+                                    u_is_front
+                                    and cur_rc[0] == 0
+                                    and want_rc[0] == 0
+                                    and want_rc[1] in (2, 3, 4)
+                                    and cur_rc[1] not in (2, 3, 4)
+                                    and len(u_items_d8) >= 1
+                                    and len(u_items_d8) > len(dst_items_d8)
+                                )
+                                # Skip pointless horizontal musical-chairs shuffling on the same row
+                                if cur_rc[0] == want_rc[0] and not is_corner_carry_move and not is_main_tank_center_move:
+                                    dst_row_ok = bool(dst_uk and dst_uk != "unknown") and (
+                                        self._is_frontline_unit(dst_uk, dst_items_d8) == (cur_rc[0] <= 1)
+                                    )
+                                    if dst_row_ok:
+                                        continue
+                        rank_key = (
+                            1 if is_wrong_row else 0,
+                            1 if is_corner_carry_move else 0,
+                            len(u_items_d8),
+                            int(u.get("star", 1)),
+                            self._champ_cost(uk),
+                            1 if dst_u is None else 0,
+                        )
+                        swap_cands.append((rank_key, cur_rc, want_rc, uk, is_wrong_row))
+
+                    if swap_cands:
+                        swap_cands.sort(key=lambda item: item[0], reverse=True)
+                        _, cur_rc, want_rc, uk, is_wrong_row = swap_cands[0]
+                        raw_actions.append(
+                            AgentAction(
+                                action_type=ActionType.SWAP_BOARD_UNITS,
+                                params={
+                                    "src_row": cur_rc[0],
+                                    "src_col": cur_rc[1],
+                                    "dst_row": want_rc[0],
+                                    "dst_col": want_rc[1],
+                                    "champ_key": uk,
+                                },
+                                priority=75 if is_wrong_row else 70,
+                                label=f"Xếp {self._champ_name(uk)} ({cur_rc[0]},{cur_rc[1]}) → ({want_rc[0]},{want_rc[1]})",
+                                reason="Sửa hàng trước/sau bị lệch" if is_wrong_row else "Khớp vị trí chuẩn MetaTFT",
+                            )
+                        )
 
             # D9) Inspect Untracked Board Units
             if uninspected_hexes:

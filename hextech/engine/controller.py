@@ -371,13 +371,15 @@ class TFTActionController:
             return [(x3, y3, max(0.0, float(duration_s)))]
 
         r = rng or random
-        # Enough steps so cursor glides at ~90-100Hz and never jumps more than ~20px*sc per step
-        n_steps = max(
-            14,
-            int(round(duration_s / 0.0105)),
-            int(math.ceil(dist / max(10.0, 18.0 * sc))),
+        # Enough steps so cursor glides at ~90-100Hz and max_step stays bounded even on 2500px multi-monitor moves
+        n_steps = min(
+            220,
+            max(
+                14,
+                int(round(duration_s / 0.0105)),
+                int(math.ceil(dist / max(10.0, 15.0 * sc))),
+            ),
         )
-        n_steps = min(110, n_steps)
 
         # Gentle natural hand arc perpendicular to travel vector
         nx = -dy / dist
@@ -556,8 +558,8 @@ class TFTActionController:
             cum_thresh = 40.0 * sc
             drift_noise = 10.0 * sc
             cum_drift = 0.0
-            expected_xy = (start_x, start_y)
-            prev_expected_xy = (start_x, start_y)
+            recent_expected: List[Tuple[int, int]] = [(start_x, start_y)]
+            prev_step_px = 0.0
             prev_bot_moving = self.is_bot_moving
             self.is_bot_moving = True
             t0 = time.perf_counter()
@@ -572,15 +574,16 @@ class TFTActionController:
                         if not allow_lmb_held and is_any_mouse_button_held():
                             self._last_user_move_ts = time.time()
                             return False, False, False
-                        # Abort immediately if user pulls/wrenches mouse away mid-glide (tolerate 1-tick kernel lag via prev_expected_xy)
+                        # Abort immediately if user pulls/wrenches mouse away mid-glide (tolerate up to 2-tick OS SendInput lag)
                         cur_actual = get_cursor_pos()
                         step_drift = min(
-                            math.hypot(cur_actual[0] - expected_xy[0], cur_actual[1] - expected_xy[1]),
-                            math.hypot(cur_actual[0] - prev_expected_xy[0], cur_actual[1] - prev_expected_xy[1]),
+                            math.hypot(cur_actual[0] - ex[0], cur_actual[1] - ex[1])
+                            for ex in recent_expected
                         )
+                        eff_step_thresh = max(step_thresh, prev_step_px * 1.45 + 12.0 * sc)
                         if step_drift > drift_noise:
                             cum_drift += step_drift
-                        if step_drift > step_thresh or cum_drift > cum_thresh:
+                        if step_drift > eff_step_thresh or cum_drift > cum_thresh:
                             self._last_user_move_ts = time.time()
                             self._last_observed_cursor = cur_actual
                             return False, True, False
@@ -593,8 +596,14 @@ class TFTActionController:
                             clamp=step_clamp,
                             verify_exact=is_last,
                         )
-                        prev_expected_xy = expected_xy
-                        expected_xy = actual_step
+                        last_exp = recent_expected[-1]
+                        prev_step_px = math.hypot(
+                            actual_step[0] - last_exp[0],
+                            actual_step[1] - last_exp[1],
+                        )
+                        recent_expected.append(actual_step)
+                        if len(recent_expected) > 3:
+                            del recent_expected[:-3]
                         rem = t_target - (time.perf_counter() - t0)
                         if rem > 0.0015:
                             time.sleep(rem)
@@ -688,6 +697,7 @@ class TFTActionController:
         hold_s: float = 0.055,
         require_foreground: bool = True,
         speed_mult: float = 1.0,
+        pre_settle_s: float = 0.055,
     ) -> bool:
         with self._input_lock:
             if self.safe_mode or self.abort_requested:
@@ -707,7 +717,13 @@ class TFTActionController:
             )
             if not moved:
                 return False
-            time.sleep(self._rng.uniform(0.040, 0.068))
+            if pre_settle_s > 0.0:
+                time.sleep(
+                    self._rng.uniform(
+                        max(0.014, pre_settle_s * 0.72),
+                        max(0.022, pre_settle_s * 1.24),
+                    )
+                )
             if (
                 self.safe_mode
                 or self.abort_requested
@@ -1037,7 +1053,13 @@ class TFTActionController:
         return self.left_click(blank_top_left_xy[0], blank_top_left_xy[1], hold_s=0.045, restore_cursor=True, speed_mult=0.95)
 
     def carousel_move_to(self, wp_xy: Tuple[int, int]) -> bool:
-        return self.right_click(wp_xy[0], wp_xy[1], hold_s=0.050, speed_mult=0.72)
+        return self.right_click(
+            wp_xy[0],
+            wp_xy[1],
+            hold_s=0.036,
+            pre_settle_s=0.025,
+            speed_mult=0.58,
+        )
 
     def pickup_orb(self, xy: Tuple[int, int]) -> bool:
         if not self.can_act():

@@ -568,20 +568,59 @@ class TFTGameStateTracker:
             self._touch_domain("board" if zone == "board" else "bench")
             return True
 
-    def mirror_board_state(self) -> None:
-        """Flip all tracked board unit coordinates horizontally: (r, c) -> (r, 6 - c)."""
+    def mirror_board_state(
+        self,
+        pairs: Optional[List[Tuple[Tuple[int, int], Tuple[int, int]]]] = None,
+    ) -> None:
+        """Flip tracked board unit coordinates horizontally, or swap only exact completed (src, dst) pairs."""
         with self._lock:
-            self.board = {(r, 6 - c): u for (r, c), u in self.board.items()}
-            self._last_known_hex_by_key = {
-                k: (r, 6 - c) for k, (r, c) in self._last_known_hex_by_key.items()
-            }
-            self._unit_item_mutated_ts = {
-                (r, 6 - c): ts for (r, c), ts in self._unit_item_mutated_ts.items()
-            }
-            self._unit_star_mutated_ts = {
-                (r, 6 - c): ts for (r, c), ts in self._unit_star_mutated_ts.items()
-            }
-            self._touch_domain("board")
+            if pairs is None:
+                self.board = {(r, 6 - c): u for (r, c), u in self.board.items()}
+                self._last_known_hex_by_key = {
+                    k: (r, 6 - c) for k, (r, c) in self._last_known_hex_by_key.items()
+                }
+                self._unit_item_mutated_ts = {
+                    (r, 6 - c): ts for (r, c), ts in self._unit_item_mutated_ts.items()
+                }
+                self._unit_star_mutated_ts = {
+                    (r, 6 - c): ts for (r, c), ts in self._unit_star_mutated_ts.items()
+                }
+                self._touch_domain("board")
+                return
+            if not pairs:
+                return
+            changed = False
+            for src_raw, dst_raw in pairs:
+                src = (int(src_raw[0]), int(src_raw[1]))
+                dst = (int(dst_raw[0]), int(dst_raw[1]))
+                if src == dst:
+                    continue
+                u_src = self.board.pop(src, None)
+                u_dst = self.board.pop(dst, None)
+                src_item_ts = self._unit_item_mutated_ts.pop(src, None)
+                dst_item_ts = self._unit_item_mutated_ts.pop(dst, None)
+                src_star_ts = self._unit_star_mutated_ts.pop(src, None)
+                dst_star_ts = self._unit_star_mutated_ts.pop(dst, None)
+                if u_src is not None:
+                    self.board[dst] = u_src
+                    if u_src.key and u_src.key != "unknown":
+                        self._last_known_hex_by_key[u_src.key] = dst
+                    changed = True
+                if u_dst is not None:
+                    self.board[src] = u_dst
+                    if u_dst.key and u_dst.key != "unknown":
+                        self._last_known_hex_by_key[u_dst.key] = src
+                    changed = True
+                if src_item_ts is not None:
+                    self._unit_item_mutated_ts[dst] = src_item_ts
+                if dst_item_ts is not None:
+                    self._unit_item_mutated_ts[src] = dst_item_ts
+                if src_star_ts is not None:
+                    self._unit_star_mutated_ts[dst] = src_star_ts
+                if dst_star_ts is not None:
+                    self._unit_star_mutated_ts[src] = dst_star_ts
+            if changed:
+                self._touch_domain("board")
 
     def _check_star_merge_detail(self, ck: str) -> Tuple[bool, bool]:
         """Automatically merge 3 identical-star units (1★->2★->3★) prioritizing board; returns (merged_any, merged_board)."""

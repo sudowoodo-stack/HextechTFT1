@@ -19,6 +19,7 @@ from .game_constants import (
     BASE_COMPONENTS_VI,
     POOL_SIZES,
     classify_champion_role,
+    classify_positioning_archetype,
     normalize_champ_key,
     normalize_item_key,
     strip_accents,
@@ -62,6 +63,8 @@ class ChampionInfo:
     attack_range: int = 1
     planner_code: str = ""
     icon_path: Optional[Path] = None
+    raw_role: str = ""
+    pos_archetype: str = ""
 
 
 @dataclass
@@ -83,6 +86,8 @@ class MetaComp:
     traits: List[str] = field(default_factory=list)
     early_options: Dict[str, List[Dict[str, Any]]] = field(default_factory=dict)
     positioning: Dict[str, List[Tuple[int, int]]] = field(default_factory=dict)
+    positioning_weights: Dict[str, Dict[Tuple[int, int], int]] = field(default_factory=dict)
+    pro_positioning: Dict[Tuple[int, int], str] = field(default_factory=dict)
     comp_augments: Dict[str, str] = field(default_factory=dict)
     comp_augment_distance: float = 1.0
     recommended_augments: List[CompAugmentRec] = field(default_factory=list)
@@ -120,61 +125,248 @@ def cell_id_to_row_col(cell_id: str) -> Optional[Tuple[int, int]]:
     return (row, col)
 
 
-def parse_metatft_positioning(positioning_raw: Dict[str, Any]) -> Dict[str, List[Tuple[int, int]]]:
-    """Parse MetaTFT comp_details['positioning'] into {champ_key: [(r, c), ...]}."""
+def _unit_api_season_rank(unit_api: str, season: str = "19") -> int:
+    """Rank a MetaTFT unit apiName against target season: 2=target season, 1=untagged, 0=legacy/other season."""
+    s = str(unit_api or "").strip()
+    if not s:
+        return 0
+    target = str(season or "19").strip()
+    m = (
+        re.match(r"^(?:DA_|TFT)(\d+)_", s, flags=re.I)
+        or re.search(r"(?:^|[A-Za-z_])(\d{2})(?:_[A-Za-z0-9_]+)?$", s)
+    )
+    if not m:
+        return 1
+    return 2 if m.group(1) == target else 0
+
+
+def _is_legacy_set18_api(unit_api: str, season: str = "19") -> bool:
+    """Return True when target season is 19 and unit_api explicitly belongs to legacy Set 18 (e.g. Draven18, DA_18_Leona)."""
+    if str(season or "19").strip() != "19":
+        return False
+    s = str(unit_api or "").strip()
+    if not s:
+        return False
+    m = (
+        re.match(r"^(?:DA_|TFT)(\d+)_", s, flags=re.I)
+        or re.search(r"(?:^|[A-Za-z_])(\d{2})(?:_[A-Za-z0-9_]+)?$", s)
+    )
+    return bool(m and m.group(1) == "18")
+
+
+def parse_metatft_positioning_weights(
+    positioning_raw: Dict[str, Any],
+    season: str = "19",
+) -> Dict[str, Dict[Tuple[int, int], int]]:
+    """Parse MetaTFT comp_details['positioning'] into {champ_key: {(r, c): total_count}}.
+
+    - Filters out legacy Set 18 unit positioning (DA_18_* or *18 such as Draven18, Leona18,
+      Lillia18, Kayle18, Yorick18, Yunara18) when Set 19 is active so legacy coordinates never
+      clobber Set 19 champions.
+    - Rejects any legacy-season entry whenever a target-season entry exists for the same champ.
+    - Aggregates counts across same-set variants (e.g. Seraphine19_*, Sona19_*).
+    """
     units_map = positioning_raw.get("units", {}) if isinstance(positioning_raw, dict) else {}
-    out: Dict[str, List[Tuple[int, int]]] = {}
+    grouped: Dict[str, List[Tuple[int, str, Dict[str, Any]]]] = {}
+    has_target_season = False
     for unit_api, udata in units_map.items():
+        if not isinstance(udata, dict):
+            continue
+        if _is_legacy_set18_api(unit_api, season=season):
+            continue
         ck = normalize_champ_key(unit_api)
         if not ck:
             continue
-        pos_list = udata.get("positions", []) if isinstance(udata, dict) else []
-        sorted_pos = sorted(pos_list, key=lambda x: x.get("count", 0), reverse=True)
-        coords: List[Tuple[int, int]] = []
-        for entry in sorted_pos:
-            rc = cell_id_to_row_col(entry.get("cell", ""))
-            if rc and rc not in coords:
-                coords.append(rc)
-        if coords:
-            out[ck] = coords
-    return out
+        rank = _unit_api_season_rank(unit_api, season=season)
+        if rank == 2:
+            has_target_season = True
+        grouped.setdefault(ck, []).append((rank, str(unit_api), udata))
+
+    weights: Dict[str, Dict[Tuple[int, int], int]] = {}
+    for ck, entries in grouped.items():
+        max_rank = max(r for r, _, _ in entries)
+        agg: Dict[Tuple[int, int], int] = {}
+        for rank, _, udata in entries:
+            # Drop legacy season (rank 0) whenever target season is present or any current/untagged entry exists
+            if rank == 0 and (max_rank >= 1 or has_target_season):
+                continue
+            if max_rank == 2 and rank < 2:
+                continue
+            for entry in udata.get("positions") or []:
+                if not isinstance(entry, dict):
+                    continue
+                rc = cell_id_to_row_col(entry.get("cell", ""))
+                if rc is None:
+                    continue
+                raw_cnt = entry.get("count")
+                cnt = int(raw_cnt) if raw_cnt is not None else 1
+                if cnt <= 0:
+                    continue
+                agg[rc] = agg.get(rc, 0) + cnt
+        if agg:
+            weights[ck] = agg
+    return weights
+
+
+def parse_metatft_positioning(
+    positioning_raw: Dict[str, Any],
+    season: str = "19",
+) -> Dict[str, List[Tuple[int, int]]]:
+    """Parse MetaTFT comp_details['positioning'] into {champ_key: [(r, c), ...]} sorted by aggregated count."""
+    weights = parse_metatft_positioning_weights(positioning_raw, season=season)
+    return {
+        ck: sorted(w_map.keys(), key=lambda rc: (-w_map[rc], rc))
+        for ck, w_map in weights.items()
+    }
+
+
+def parse_pro_comp_positioning(pro_comps: Any, season: str = "19") -> Dict[Tuple[int, int], str]:
+    """Parse MetaTFT proComps[0].content[.content].unit_positions (flat 0..27 -> (idx // 7, idx % 7))."""
+    if not isinstance(pro_comps, list):
+        return {}
+    for pc in pro_comps:
+        if not isinstance(pc, dict):
+            continue
+        outer = pc.get("content") if isinstance(pc.get("content"), dict) else pc
+        inner = outer.get("content") if isinstance(outer.get("content"), dict) else outer
+        unit_positions: Any = None
+        if isinstance(inner, dict) and isinstance(inner.get("unit_positions"), dict):
+            unit_positions = inner.get("unit_positions")
+        elif isinstance(outer, dict) and isinstance(outer.get("unit_positions"), dict):
+            unit_positions = outer.get("unit_positions")
+        if not isinstance(unit_positions, dict) or not unit_positions:
+            continue
+
+        out: Dict[Tuple[int, int], str] = {}
+        for idx_k, val in unit_positions.items():
+            try:
+                idx = int(idx_k)
+            except (TypeError, ValueError):
+                continue
+            if not (0 <= idx <= 27):
+                continue
+            if isinstance(val, dict):
+                vtype = str(val.get("type") or "").strip().lower()
+                if vtype and vtype != "unit":
+                    continue
+                raw_api = str(val.get("apiName") or val.get("character_id") or val.get("unit") or "").strip()
+            else:
+                raw_api = str(val or "").strip()
+            if _is_legacy_set18_api(raw_api, season=season):
+                continue
+            ck = normalize_champ_key(raw_api)
+            if ck:
+                out[(idx // 7, idx % 7)] = ck
+        if out:
+            return out
+    return {}
 
 
 def assign_unique_board_slots(
     pos_map: Dict[str, List[Tuple[int, int]]],
     champs: List[str],
     mirror_side: bool = False,
-    frontline_keys: Optional[set[str]] = None,
+    frontline_keys: Optional[Set[str]] = None,
+    db: Optional["MetaTFTDatabase"] = None,
 ) -> Dict[Tuple[int, int], str]:
-    """Assign non-overlapping #1 hex cells for a comp's champions."""
-    used: set[Tuple[int, int]] = set()
+    """Assign non-overlapping legal hex cells for a comp's champions (priority-ordered + role-range row bounds)."""
+    used: Set[Tuple[int, int]] = set()
     assigned: Dict[Tuple[int, int], str] = {}
-    norm_frontline: Optional[set[str]] = None
+    norm_frontline: Optional[Set[str]] = None
     if frontline_keys is not None:
         norm_frontline = set(frontline_keys) | {normalize_champ_key(k) for k in frontline_keys}
-    for ck in champs:
-        candidates = pos_map.get(ck, [])
+    champ_map = getattr(db, "champions", None) if db is not None else None
+
+    if champ_map:
+        def _priority_key(item: Tuple[int, str]) -> Tuple[int, int, int]:
+            idx, raw_ck = item
+            ck_n = normalize_champ_key(raw_ck)
+            ch = champ_map.get(ck_n)
+            if ch is None:
+                return (0, 0, -idx)
+            is_explicit_ranged = (
+                norm_frontline is not None
+                and raw_ck not in norm_frontline
+                and ck_n not in norm_frontline
+            )
+            arch = getattr(ch, "pos_archetype", "") or ""
+            if is_explicit_ranged or arch == "backline_carry" or ch.role in ("ad", "ap"):
+                tier = 3
+            elif ch.role == "tank":
+                tier = 2
+            else:
+                tier = 1
+            return (tier, int(ch.cost), -idx)
+
+        ordered = [ck for _, ck in sorted(enumerate(champs), key=_priority_key, reverse=True)]
+    else:
+        ordered = list(champs)
+
+    front_cols = (3, 2, 4, 1, 5, 0, 6)
+    back_cols = (6, 0, 5, 1, 4, 2, 3) if mirror_side else (0, 6, 1, 5, 2, 4, 3)
+
+    for raw_ck in ordered:
+        ck = normalize_champ_key(raw_ck) or raw_ck
+        ch = champ_map.get(ck) if champ_map else None
+        atk_range = int(ch.attack_range) if ch is not None else 0
+
+        if norm_frontline is not None:
+            is_melee_or_tank = (raw_ck in norm_frontline) or (ck in norm_frontline)
+            is_ranged = not is_melee_or_tank
+        elif ch is not None:
+            is_melee_or_tank = atk_range <= 2 or ch.role in ("tank", "bruiser")
+            is_ranged = atk_range >= 3 and ch.role not in ("tank", "bruiser")
+        else:
+            is_melee_or_tank = False
+            is_ranged = False
+
+        def _row_legal(r: int) -> bool:
+            if is_melee_or_tank:
+                return r != 3
+            if is_ranged:
+                return r != 0
+            return True
+
+        candidates = pos_map.get(ck) or pos_map.get(raw_ck) or []
         chosen: Optional[Tuple[int, int]] = None
         for r, c in candidates:
+            if not _row_legal(r):
+                continue
             mc = (6 - c) if mirror_side else c
             if (r, mc) not in used:
                 chosen = (r, mc)
                 break
+
         if chosen is None:
-            # Role-aware fallback empty slot so squishy backline carries never fall back into frontline row 0
-            if norm_frontline is not None and ck not in norm_frontline and normalize_champ_key(ck) not in norm_frontline:
-                row_order = (3, 2, 1, 0)
-                col_order = (6, 0, 5, 1, 4, 2, 3) if mirror_side else (0, 6, 1, 5, 2, 4, 3)
+            if is_melee_or_tank:
+                fallback_rows: Tuple[int, ...] = (0, 1, 2)
+                fallback_cols = front_cols
+            elif is_ranged:
+                fallback_rows = (3, 2, 1)
+                fallback_cols = back_cols
             else:
-                row_order = (0, 1, 2, 3)
-                col_order = (3, 2, 4, 1, 5, 0, 6)
-            for r in row_order:
-                for c in col_order:
+                prefers_back = bool(candidates and candidates[0][0] >= 2)
+                fallback_rows = (3, 2, 1, 0) if prefers_back else (0, 1, 2, 3)
+                fallback_cols = back_cols if prefers_back else front_cols
+
+            for r in fallback_rows:
+                for c in fallback_cols:
                     if (r, c) not in used:
                         chosen = (r, c)
                         break
                 if chosen is not None:
                     break
+
+            # Degenerate >21-unit overflow safety only
+            if chosen is None:
+                for r in range(4):
+                    for c in range(7):
+                        if (r, c) not in used:
+                            chosen = (r, c)
+                            break
+                    if chosen is not None:
+                        break
+
         if chosen is not None:
             used.add(chosen)
             assigned[chosen] = ck
@@ -363,7 +555,9 @@ class MetaTFTDatabase:
                 raw_trait_apis = merged_trait_apis
             stats = u.get("stats") or {}
             atk_range = int(stats.get("range") or 1)
-            role = classify_champion_role(u.get("role") or "", traits, atk_range)
+            raw_role = str(u.get("role") or "")
+            role = classify_champion_role(raw_role, traits, atk_range)
+            pos_archetype = classify_positioning_archetype(raw_role, traits, atk_range, champ_key=ck)
             icon_p = ICONS_CHAMP_DIR / f"{ck}.png"
             info = ChampionInfo(
                 key=ck,
@@ -379,6 +573,8 @@ class MetaTFTDatabase:
                 attack_range=atk_range,
                 planner_code=code or (prev.planner_code if prev is not None else ""),
                 icon_path=icon_p if icon_p.exists() else (prev.icon_path if prev is not None else None),
+                raw_role=raw_role,
+                pos_archetype=pos_archetype,
             )
             new_champs[ck] = info
             if code:
@@ -782,7 +978,12 @@ class MetaTFTDatabase:
                     return comp.positioning, comp.early_options
             self._comp_details_cache[cache_key] = res
 
-        pos = parse_metatft_positioning(res.get("positioning") or {})
+        pos_weights = parse_metatft_positioning_weights(res.get("positioning") or {}, season=self.season)
+        pos = {
+            ck: sorted(w_map.keys(), key=lambda rc: (-w_map[rc], rc))
+            for ck, w_map in pos_weights.items()
+        }
+        pro_pos = parse_pro_comp_positioning(res.get("proComps") or [], season=self.season)
         early_raw = res.get("early_options") or {}
         early_clean: Dict[str, List[Dict[str, Any]]] = {}
         for lvl_str in ("4", "5", "6", "7"):
@@ -803,6 +1004,8 @@ class MetaTFTDatabase:
                 early_clean[lvl_str] = lvl_lines
 
         comp.positioning = pos
+        comp.positioning_weights = pos_weights
+        comp.pro_positioning = pro_pos
         comp.early_options = early_clean
 
         # Parse proComps recommended augments (top-level augments/augments2, variations[*].augments/augments2, & tierlist variations)
@@ -991,7 +1194,8 @@ class MetaTFTDatabase:
         # Core craftable & component items
         for ik, it in self.items_map.items():
             dst = ICONS_ITEM_DIR / f"{ik}.png"
-            if dst.exists() and dst.stat().st_size > 200:
+            dst_art = ICONS_ITEM_DIR / f"artifact{ik}.png"
+            if (dst.exists() and dst.stat().st_size > 200) or (dst_art.exists() and dst_art.stat().st_size > 200):
                 continue
             asset = it.get("asset", "")
             if asset:
@@ -1048,8 +1252,12 @@ class MetaTFTDatabase:
         return p if p.exists() and p.stat().st_size > 200 else None
 
     def get_item_icon_path(self, ik: str) -> Optional[Path]:
-        p = ICONS_ITEM_DIR / f"{normalize_item_key(ik)}.png"
-        return p if p.exists() and p.stat().st_size > 200 else None
+        nk = normalize_item_key(ik)
+        p = ICONS_ITEM_DIR / f"{nk}.png"
+        if p.exists() and p.stat().st_size > 200:
+            return p
+        p_art = ICONS_ITEM_DIR / f"artifact{nk}.png"
+        return p_art if p_art.exists() and p_art.stat().st_size > 200 else None
 
     def get_augment_icon_path(self, icon_or_api: str) -> Optional[Path]:
         aug = self.augment_catalog.resolve(icon_or_api)

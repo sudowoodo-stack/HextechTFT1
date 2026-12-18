@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter, deque
 import inspect
+import math
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -54,6 +55,12 @@ try:
     from ..data.game_constants import MAX_XP_TO_LEVEL
 except ImportError:
     MAX_XP_TO_LEVEL = {2: 2, 4: 3, 8: 4, 18: 5, 34: 6, 58: 7, 72: 8, 84: 9, 100: 10}
+
+try:
+    from .carousel import CarouselNavigator, CarouselRingTracker
+except ImportError:
+    CarouselRingTracker = None  # type: ignore[assignment,misc]
+    CarouselNavigator = None  # type: ignore[assignment,misc]
 
 VALID_PLAY_STYLES: Tuple[str, ...] = ("auto", "lvl 5", "lvl 6", "lvl 7", "Fast 8", "Fast 9")
 
@@ -179,7 +186,11 @@ class BotRunner(QObject):
             shop_scanner=self.shop_scanner,
             ocr=self.ocr,
             shadow_only=True,
+            event_stream=self.event_stream,
+            event_poll_fn=self._process_log_events,
         )
+        self.carousel_tracker = CarouselRingTracker() if CarouselRingTracker is not None else None
+        self.carousel_nav = CarouselNavigator() if CarouselNavigator is not None else None
 
         # Runtime state flags — NEVER arm live Autoplay on cold start (requires explicit F2 / UI toggle!)
         self._stop_event = threading.Event()
@@ -212,6 +223,15 @@ class BotRunner(QObject):
         self._carousel_prev_tac: Optional[Tuple[int, int]] = None
         self._carousel_barrier_until: float = 0.0
         self._carousel_clicked_since_tac: bool = False
+        self._carousel_locked_track_id: Optional[Any] = None
+        self._carousel_prev_orbit_dir: int = 0
+        self._carousel_last_click_ts: float = 0.0
+        self._carousel_last_wp: Optional[Tuple[int, int]] = None
+        self._carousel_last_mode: str = ""
+        self._carousel_last_log_ts: float = 0.0
+        self._carousel_active_start_ts: float = 0.0
+        self._carousel_active_stage_num: int = 0
+        self._carousel_last_target_key: str = ""
         self._auto_started_by_xa: bool = False
         self._lobby_exit_streak: int = 0
         self._round_timer_s: Optional[int] = None
@@ -258,6 +278,7 @@ class BotRunner(QObject):
         self._last_seen_aug_cards: List[Dict[str, Any]] = []
         self._user_clicked_aug_idx: Optional[int] = None
 
+        self._carousel_lock = threading.RLock()
         self.target_champs: List[str] = []
         self.active_comp: Optional[MetaComp] = None
         self.current_gold: Optional[int] = None
@@ -268,6 +289,45 @@ class BotRunner(QObject):
 
     def emit_log(self, msg: str) -> None:
         self.log_signal.emit(msg)
+
+    def _reset_carousel_runtime(
+        self,
+        stage_num: Optional[int] = None,
+        start_ts: Optional[float] = None,
+    ) -> None:
+        """Reset all Carousel tracker, navigator, lock, and click-gate runtime fields cleanly."""
+        with self._carousel_lock:
+            self._latest_carousel_ctx = None
+            self._carousel_prev_tac = None
+            self._carousel_barrier_until = 0.0
+            self._carousel_clicked_since_tac = False
+            self._carousel_locked_track_id = None
+            self._carousel_prev_orbit_dir = 0
+            self._carousel_last_click_ts = 0.0
+            self._carousel_last_wp = None
+            self._carousel_last_mode = ""
+            self._carousel_last_log_ts = 0.0
+            self._carousel_last_target_key = ""
+            self._carousel_active_start_ts = float(start_ts) if start_ts is not None else 0.0
+            self._carousel_active_stage_num = int(stage_num) if stage_num is not None else 0
+            if self.carousel_tracker is not None and callable(getattr(self.carousel_tracker, "reset", None)):
+                try:
+                    self.carousel_tracker.reset()
+                except Exception:
+                    pass
+            if self.carousel_nav is not None and callable(getattr(self.carousel_nav, "reset", None)):
+                try:
+                    if stage_num is not None and start_ts is not None:
+                        self.carousel_nav.reset(int(stage_num), float(start_ts), self.live_pool.get_players_snapshot())
+                    else:
+                        self.carousel_nav.reset(1, 0.0, [])
+                except TypeError:
+                    try:
+                        self.carousel_nav.reset()
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
 
     def reset_match_state(self, keep_log_stream: bool = False) -> None:
         """Reset all per-match memory cleanly between games."""
@@ -312,10 +372,7 @@ class BotRunner(QObject):
             self._orb_suppress_until.clear()
             self._orb_blacklist.clear()
         self._latest_agent_plan = []
-        self._latest_carousel_ctx = None
-        self._carousel_prev_tac = None
-        self._carousel_barrier_until = 0.0
-        self._carousel_clicked_since_tac = False
+        self._reset_carousel_runtime()
         self._lobby_exit_streak = 0
         self._round_timer_s = None
         self._overall_win_chance = 50.0
@@ -564,11 +621,18 @@ class BotRunner(QObject):
         if not self.active_comp:
             self.ghost_board_signal.emit({})
             return
-        layout = build_counter_positioning(
-            self.active_comp,
-            self.db,
-            mirror_side=self.mirror_flipped,
-            enemy_side=self.enemy_carry_side,
+        st_dict = self.state.to_dict()
+        directives = self._build_augment_directives(st_dict)
+        live_players = self.live_pool.get_players_snapshot()
+        layout = _call_compat(
+            build_counter_positioning,
+            (self.active_comp, self.db),
+            {"mirror_side": self.mirror_flipped, "enemy_side": self.enemy_carry_side},
+            {
+                "board_state": st_dict.get("board"),
+                "directives": directives,
+                "live_players": live_players,
+            },
         )
         display_map = {
             rc: (self.db.champions[ck].name if ck in self.db.champions else ck.title())
@@ -1052,24 +1116,34 @@ class BotRunner(QObject):
                 try:
                     swaps = self.controller.mirror_board_units(occupied, board_hexes)
                     mirrored_pairs = list(getattr(self.controller, "last_mirrored_pairs", []) or [])
+                    try:
+                        self.controller.last_mirrored_pairs = []
+                    except Exception:
+                        pass
                 finally:
                     self._action_in_flight = False
-                for src_rc, dst_rc in mirrored_pairs:
-                    self.state.move_unit(("board", src_rc), ("board", dst_rc))
+                if swaps <= 0:
+                    self.emit_log("⚠️ Đảo bài tự động (F10): Không đảo được cặp tướng nào (0 cặp — đang bận hoặc mất focus TFT).")
+                    return
                 if mirrored_pairs:
-                    self._round_mirrors_done += 1
-                    self._clear_llm_mirror_side()
-                if expected_pairs > 0 and len(mirrored_pairs) >= expected_pairs:
+                    try:
+                        self.state.mirror_board_state(pairs=mirrored_pairs)
+                    except TypeError:
+                        for src_rc, dst_rc in mirrored_pairs:
+                            self.state.move_unit(("board", src_rc), ("board", dst_rc))
+                else:
+                    self.state.mirror_board_state()
+                self._round_mirrors_done += 1
+                self._clear_llm_mirror_side()
+                if expected_pairs <= 0 or not mirrored_pairs or len(mirrored_pairs) >= expected_pairs:
                     self.mirror_flipped = not self.mirror_flipped
                     self.refresh_ghost_board()
-                    self.emit_log(f"🔄 Đảo bài tự động (F10): Đã đảo đủ {swaps}/{expected_pairs} cặp tướng trái ⇄ phải!")
-                elif mirrored_pairs:
+                    self.emit_log(f"🔄 Đảo bài tự động (F10): Đã đảo đủ {swaps}/{max(swaps, expected_pairs)} cặp tướng trái ⇄ phải!")
+                else:
                     self.refresh_ghost_board()
                     self.emit_log(
                         f"⚠️ Đảo bài tự động (F10): Chỉ đảo được {len(mirrored_pairs)}/{expected_pairs} cặp tướng (đã dừng giữa chừng)."
                     )
-                else:
-                    self.emit_log("⚠️ Đảo bài tự động (F10): Không đảo được cặp tướng nào (đang bận hoặc mất focus TFT).")
             finally:
                 close_mss()
 
@@ -1255,9 +1329,14 @@ class BotRunner(QObject):
                             self._round_spell_champs.clear()
                         st_val = d.get("streak")
                         self.state.update_hud(in_combat=False, streak=st_val if st_val is not None else None)
+                        if prev_ph == "carousel" or d.get("depart"):
+                            self._reset_carousel_runtime()
                     elif ph == "carousel":
                         self._round_spell_champs.clear()
                         self.state.update_hud(in_combat=False)
+                        c_stage = (parse_stage(self.state.stage) or (2, 4))[0]
+                        c_start = float(getattr(self.event_stream, "carousel_start_ts", 0.0) or time.time())
+                        self._reset_carousel_runtime(stage_num=c_stage, start_ts=c_start)
                         self.emit_log("🎠 [Sự kiện TFT.log] Bắt đầu vòng Đi Chợ — khóa Shop & chuyển sang điều hướng vòng tròn!")
                 elif k == "unit_purchase":
                     ck = normalize_champ_key(str(d.get("champ_key") or ""))
@@ -1739,7 +1818,9 @@ class BotRunner(QObject):
         if st_pair is not None:
             if st_pair == (1, 1) and es_phase == "unknown":
                 return "carousel"
-            if st_pair[0] >= 2 and st_pair[1] == 4 and es_phase == "unknown":
+            depart_ts = float(getattr(self.event_stream, "carousel_depart_ts", 0.0) or 0.0)
+            just_departed = depart_ts > 0.0 and (time.time() - depart_ts) < 6.0
+            if st_pair[0] >= 2 and st_pair[1] == 4 and es_phase == "unknown" and not just_departed:
                 return "carousel"
         if self.state.in_combat or lp_phase == "combat" or es_phase == "combat":
             return "combat"
@@ -1800,37 +1881,207 @@ class BotRunner(QObject):
             tags.append((rect, badge, col))
         self.armory_hud_signal.emit(tags)
 
+    def _score_carousel_candidates_safe(
+        self,
+        tracked_items: List[Dict[str, Any]],
+        comp_snap: Optional[MetaComp],
+        bench_comps: List[str],
+        eq_counts: Dict[str, int],
+        stage_num: int,
+        directives: AugmentDirectives,
+        owned_copies: Dict[str, int],
+        enemy_tacticians_xy: List[Tuple[int, int]],
+        tac_xy: Optional[Tuple[int, int]],
+        center_xy: Tuple[int, int],
+        scale: float,
+        eff_pandora: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """Invoke ItemCraftPlanner.score_carousel_candidates() defensively with legacy fallback."""
+        scorer = getattr(self.item_planner, "score_carousel_candidates", None)
+        if callable(scorer):
+            try:
+                sig = inspect.signature(scorer)
+                params = list(sig.parameters.values())
+                has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+                pool_vals: Dict[str, Any] = {
+                    "candidates": tracked_items,
+                    "items": tracked_items,
+                    "tracked_items": tracked_items,
+                    "target_comp": comp_snap,
+                    "comp": comp_snap,
+                    "bench_components": bench_comps,
+                    "bench_comps": bench_comps,
+                    "equipped_counts": eq_counts,
+                    "stage_num": stage_num,
+                    "stage": self.state.stage,
+                    "directives": directives,
+                    "owned_copies": owned_copies,
+                    "enemy_tacticians_xy": enemy_tacticians_xy,
+                    "enemies_xy": enemy_tacticians_xy,
+                    "locked_track_id": self._carousel_locked_track_id,
+                    "tactician_xy": tac_xy,
+                    "center_xy": center_xy,
+                    "scale": scale,
+                    "owned_champs": self.live_pool.get_own_board_keys(),
+                    "owned_board_champs": self.live_pool.get_own_board_keys(),
+                    "gold": int(self.state.gold or 0),
+                    "hp": int(self.state.hp or 100),
+                    "pandora_items": eff_pandora,
+                }
+                if has_varkw:
+                    res = scorer(
+                        tracked_items,
+                        target_comp=comp_snap,
+                        bench_components=bench_comps,
+                        equipped_counts=eq_counts,
+                        stage_num=stage_num,
+                        directives=directives,
+                        owned_copies=owned_copies,
+                        tactician_xy=tac_xy,
+                        enemy_tacticians_xy=enemy_tacticians_xy,
+                        scale=scale,
+                        locked_track_id=self._carousel_locked_track_id,
+                    )
+                else:
+                    call_kwargs: Dict[str, Any] = {}
+                    first_positional: List[Any] = []
+                    for idx_p, p in enumerate(params):
+                        if p.name in pool_vals:
+                            if p.kind == inspect.Parameter.POSITIONAL_ONLY:
+                                first_positional.append(pool_vals[p.name])
+                            else:
+                                call_kwargs[p.name] = pool_vals[p.name]
+                        elif idx_p == 0 and p.default is inspect.Parameter.empty:
+                            first_positional.append(tracked_items)
+                    res = scorer(*first_positional, **call_kwargs)
+                if res:
+                    return list(res)
+            except Exception:
+                pass
+
+        if not tracked_items:
+            return []
+        if stage_num >= 4 or any(normalize_item_key(it.get("key", "")) not in BASE_COMPONENTS_VI for it in tracked_items):
+            scored_c = _call_compat(
+                self.item_planner.score_armory_choices,
+                (tracked_items, comp_snap, bench_comps),
+                {"equipped_counts": eq_counts},
+                {"pandora_items": eff_pandora},
+            )
+            return scored_c if scored_c else list(tracked_items)
+        ranked = _call_compat(
+            self.item_planner.rank_carousel_priorities,
+            (comp_snap, bench_comps),
+            {"equipped_counts": eq_counts},
+            {"pandora_items": eff_pandora, "top_k": 10},
+        )
+        prio_rank = {str(row["key"]): i for i, row in enumerate(ranked)}
+        return sorted(
+            tracked_items,
+            key=lambda it: (prio_rank.get(str(it.get("key", "")), 99), -float(it.get("score", 0.0))),
+        )
+
     def _scan_carousel_context(
         self,
         win_bgr,
         eff_win: Dict[str, Any],
         comp_snap: Optional[MetaComp],
+        arena_origin: Optional[Tuple[int, int]] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Scan Carousel ring for Tactician + priority item; returns None if barrier-locked or uncertain (0 blind clicks)."""
+        """Run 8Hz Carousel vision -> ring tracker -> candidate scorer -> wave/barrier navigator (thread-safe!)."""
+        with self._carousel_lock:
+            return self._scan_carousel_context_unlocked(win_bgr, eff_win, comp_snap, arena_origin=arena_origin)
+
+    def _scan_carousel_context_unlocked(
+        self,
+        win_bgr,
+        eff_win: Dict[str, Any],
+        comp_snap: Optional[MetaComp],
+        arena_origin: Optional[Tuple[int, int]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Unlocked Carousel pipeline (caller MUST hold self._carousel_lock)."""
         now = time.time()
-        if now < self._carousel_barrier_until or win_bgr is None:
+        if win_bgr is None:
             return None
         stage_num = (parse_stage(self.state.stage) or (2, 1))[0]
-        scan = self.item_scanner.scan_carousel_ring(win_bgr, eff_win, stage_num=stage_num)
-        tac_xy = scan.get("tactician_xy")
-        items = scan.get("items") or []
-        center_xy = scan.get("center_xy")
-        if not tac_xy or not items or not center_xy:
+        sc = max(0.5, float(eff_win.get("scale") or 1.0))
+
+        # Reset tracker/navigator cleanly on a brand-new Carousel event or stage change
+        es_start = float(getattr(self.event_stream, "carousel_start_ts", 0.0) or 0.0)
+        if es_start > 0.0 and abs(es_start - self._carousel_active_start_ts) > 1.0:
+            self._reset_carousel_runtime(stage_num=stage_num, start_ts=es_start)
+        elif self._carousel_active_start_ts <= 0.0 or (
+            self._carousel_active_stage_num > 0 and stage_num != self._carousel_active_stage_num
+        ):
+            eff_start = es_start if es_start > 0.0 else (now - 12.0)
+            self._reset_carousel_runtime(stage_num=stage_num, start_ts=eff_start)
+
+        # 1) Vision scan on arena crop (or full frame fallback)
+        try:
+            scan = self.item_scanner.scan_carousel_ring(
+                win_bgr,
+                eff_win,
+                stage_num=stage_num,
+                arena_origin=arena_origin,
+                my_hp=int(self.state.hp or 100),
+            )
+        except TypeError:
+            scan = self.item_scanner.scan_carousel_ring(win_bgr, eff_win, stage_num=stage_num)
+        if not isinstance(scan, dict):
             return None
 
-        sc = max(0.5, float(eff_win.get("scale") or 1.0))
-        rx = max(120.0, 245.0 * sc)
-        ry = max(85.0, 172.0 * sc)
-        r_norm = (((tac_xy[0] - center_xy[0]) / rx) ** 2 + ((tac_xy[1] - center_xy[1]) / ry) ** 2) ** 0.5
-        if self._carousel_clicked_since_tac and self._carousel_prev_tac is not None and r_norm > 1.35:
-            moved = ((tac_xy[0] - self._carousel_prev_tac[0]) ** 2 + (tac_xy[1] - self._carousel_prev_tac[1]) ** 2) ** 0.5
-            if moved < 8.0 * sc:
-                self._carousel_barrier_until = now + 0.65
-                self._carousel_prev_tac = None
-                self._carousel_clicked_since_tac = False
-                return None
-        self._carousel_prev_tac = tac_xy
+        # 2) ALWAYS update CarouselRingTracker first so ring velocity & track IDs stay warm with 0 blind periods!
+        tracker_res: Dict[str, Any] = {}
+        if self.carousel_tracker is not None and callable(getattr(self.carousel_tracker, "update", None)):
+            try:
+                tracker_res = self.carousel_tracker.update(scan, now, sc) or {}
+            except Exception:
+                tracker_res = {}
 
+        # Audit Fix C2: explicit key checks — NEVER use truthiness `or` that resurrects purged static FPs or un-gated Tacticians!
+        tac_xy = tracker_res["tactician_xy"] if "tactician_xy" in tracker_res else scan.get("tactician_xy")
+        center_xy = tracker_res.get("center_xy") or scan.get("center_xy")
+        if "tracked_items" in tracker_res:
+            tracked_items = list(tracker_res["tracked_items"] or [])
+        elif "items" in tracker_res:
+            tracked_items = list(tracker_res["items"] or [])
+        else:
+            tracked_items = list(scan.get("items") or [])
+        omega = tracker_res.get("omega")
+        tactician_speed = tracker_res.get("tactician_speed")
+        ring_radii = (
+            tracker_res.get("ring_radii")
+            or scan.get("ring_radii")
+            or (max(120.0, 245.0 * sc), max(85.0, 172.0 * sc))
+        )
+        enemy_tacticians_xy = list(
+            (tracker_res["enemy_tacticians_xy"] if "enemy_tacticians_xy" in tracker_res else scan.get("enemy_tacticians_xy"))
+            or []
+        )
+
+        if not center_xy:
+            return None
+
+        # Measure barrier glow/gradient energy patch directly between Tactician and arena center
+        barrier_energy = (
+            scan.get("barrier_energy")
+            if scan.get("barrier_energy") is not None
+            else tracker_res.get("barrier_energy")
+        )
+        if barrier_energy is None and tac_xy is not None:
+            be_fn = scan.get("barrier_energy_patch_fn")
+            if (
+                callable(be_fn)
+                and self.carousel_nav is not None
+                and callable(getattr(self.carousel_nav, "barrier_sample_point", None))
+            ):
+                try:
+                    sample_pt = self.carousel_nav.barrier_sample_point(tac_xy, center_xy, ring_radii)
+                    barrier_energy = float(be_fn(sample_pt))
+                except Exception:
+                    barrier_energy = None
+
+        # 3) Score Carousel candidates (AugmentDirectives + owned copies + enemy steal risk + sticky track_id lock)
         st_snap = self.state.to_dict()
         bench_comps = [
             normalize_item_key(it.get("key", ""))
@@ -1838,33 +2089,194 @@ class BotRunner(QObject):
             if normalize_item_key(it.get("key", "")) in BASE_COMPONENTS_VI
         ]
         eq_counts = self._get_equipped_counts_snapshot()
-        directives_c = self._build_augment_directives(st_snap, equipped_counts=eq_counts)
-        eff_pandora = bool(directives_c.pandora_items or self._pandora_items_detected)
-        if stage_num >= 4 or any(normalize_item_key(it.get("key", "")) not in BASE_COMPONENTS_VI for it in items):
-            scored_c = _call_compat(
-                self.item_planner.score_armory_choices,
-                (items, comp_snap, bench_comps),
-                {"equipped_counts": eq_counts},
-                {"pandora_items": eff_pandora},
-            )
-            best_item = scored_c[0] if scored_c else items[0]
+        directives = self._build_augment_directives(st_snap, equipped_counts=eq_counts)
+        eff_pandora = bool(directives.pandora_items or self._pandora_items_detected)
+        owned_copies: Dict[str, int] = {}
+        for u_dict in list((st_snap.get("board") or {}).values()) + list((st_snap.get("bench") or {}).values()):
+            uk = normalize_champ_key(str(u_dict.get("key") or ""))
+            if uk and uk != "unknown":
+                st_u = int(u_dict.get("star", 1) or 1)
+                owned_copies[uk] = owned_copies.get(uk, 0) + (9 if st_u >= 3 else (3 if st_u == 2 else 1))
+
+        scored_items = self._score_carousel_candidates_safe(
+            tracked_items=tracked_items,
+            comp_snap=comp_snap,
+            bench_comps=bench_comps,
+            eq_counts=eq_counts,
+            stage_num=stage_num,
+            directives=directives,
+            owned_copies=owned_copies,
+            enemy_tacticians_xy=enemy_tacticians_xy,
+            tac_xy=tac_xy,
+            center_xy=center_xy,
+            scale=sc,
+            eff_pandora=eff_pandora,
+        )
+        best_item = scored_items[0] if scored_items else None
+        best_track_id = best_item.get("track_id", best_item.get("id")) if best_item else None
+        if best_track_id is not None:
+            self._carousel_locked_track_id = best_track_id
+
+        # 4) Update CarouselNavigator state machine (HP wave timing, barrier energy, encounter zoom, pickup detection)
+        encounter_zoom_active = bool(now < float(getattr(self.event_stream, "encounter_zoom_until", 0.0) or 0.0))
+        nav_res: Dict[str, Any] = {}
+        if self.carousel_nav is not None and callable(getattr(self.carousel_nav, "update_state", None)):
+            try:
+                if omega is not None:
+                    nav_res = self.carousel_nav.update_state(
+                        tac_xy,
+                        center_xy,
+                        ring_radii,
+                        now,
+                        sc,
+                        tracked_items,
+                        self._carousel_locked_track_id,
+                        barrier_energy=barrier_energy,
+                        encounter_zoom_active=encounter_zoom_active,
+                        omega=float(omega),
+                    ) or {}
+                else:
+                    nav_res = self.carousel_nav.update_state(
+                        tac_xy,
+                        center_xy,
+                        ring_radii,
+                        now,
+                        sc,
+                        tracked_items,
+                        self._carousel_locked_track_id,
+                        barrier_energy=barrier_energy,
+                        encounter_zoom_active=encounter_zoom_active,
+                    ) or {}
+            except TypeError:
+                try:
+                    nav_res = self.carousel_nav.update_state(
+                        tac_xy,
+                        center_xy,
+                        ring_radii,
+                        now,
+                        sc,
+                        tracked_items,
+                        self._carousel_locked_track_id,
+                        barrier_energy=barrier_energy,
+                        encounter_zoom_active=encounter_zoom_active,
+                    ) or {}
+                except Exception:
+                    nav_res = {}
+            except Exception:
+                nav_res = {}
+
+        nav_state = str(nav_res.get("nav_state") or nav_res.get("state") or "")
+        should_click = nav_res.get("should_click", True)
+        if nav_state == "PICKED_DONE":
+            return None
+
+        # Audit Fix M5: Legacy stationary-barrier backoff preserves barrier-probe test WITHOUT throttling CAGED_PROBE's 0.35s cadence!
+        rx = max(120.0, float(ring_radii[0]))
+        ry = max(85.0, float(ring_radii[1]))
+        nav_confirmed_open = nav_state in ("FREE_NAV", "OPEN", "INTERCEPT", "GRAB", "RUSH")
+        if nav_confirmed_open:
+            self._carousel_barrier_until = 0.0
         else:
-            ranked = _call_compat(
-                self.item_planner.rank_carousel_priorities,
-                (comp_snap, bench_comps),
-                {"equipped_counts": eq_counts},
-                {"pandora_items": eff_pandora, "top_k": 10},
-            )
-            prio_rank = {str(row["key"]): i for i, row in enumerate(ranked)}
-            best_item = min(items, key=lambda it: (prio_rank.get(str(it.get("key", "")), 99), -float(it.get("score", 0.0))))
-        best_xy = best_item["xy"]
-        obstacles = [it["xy"] for it in items if it.get("xy") != best_xy]
+            probe_cadence = float(getattr(self.carousel_nav, "PROBE_CADENCE_S", 0.35) or 0.35) if self.carousel_nav is not None else 0.35
+            if (
+                nav_state == "CAGED_PROBE"
+                and self._carousel_barrier_until > 0.0
+                and self._carousel_last_click_ts > 0.0
+                and now >= (self._carousel_last_click_ts + probe_cadence)
+            ):
+                self._carousel_barrier_until = 0.0
+            if now < self._carousel_barrier_until:
+                return None
+            if tac_xy is not None:
+                r_norm = (((tac_xy[0] - center_xy[0]) / rx) ** 2 + ((tac_xy[1] - center_xy[1]) / ry) ** 2) ** 0.5
+                if self._carousel_clicked_since_tac and self._carousel_prev_tac is not None and r_norm > 1.35:
+                    moved = math.hypot(tac_xy[0] - self._carousel_prev_tac[0], tac_xy[1] - self._carousel_prev_tac[1])
+                    if moved < 8.0 * sc:
+                        if nav_state == "CAGED_PROBE" and self.carousel_nav is not None:
+                            ref_click = float(
+                                self._carousel_last_click_ts
+                                or getattr(self.carousel_nav, "_last_probe_click_ts", 0.0)
+                                or now
+                            )
+                            rem_probe = max(0.0, (ref_click + probe_cadence) - now)
+                            backoff_s = min(probe_cadence, max(0.05, rem_probe))
+                        else:
+                            backoff_s = 0.65
+                        self._carousel_barrier_until = now + backoff_s
+                        self._carousel_prev_tac = None
+                        self._carousel_clicked_since_tac = False
+                        return None
+        if tac_xy is not None:
+            self._carousel_prev_tac = (int(round(tac_xy[0])), int(round(tac_xy[1])))
+
+        if should_click is False:
+            return None
+
+        mode_override = nav_res.get("mode_override")
+        override_wp = nav_res.get("override_wp") or nav_res.get("preposition_wp")
+        if mode_override is None and override_wp is not None and nav_state in ("CAGED_WAIT", "WAIT_BARRIER", "PREPOSITION"):
+            mode_override = "preposition"
+        elif mode_override is None and override_wp is not None and nav_state == "CAGED_PROBE":
+            mode_override = "probe"
+
+        best_xy_raw = (best_item.get("xy") or best_item.get("pos_xy")) if best_item else None
+        best_xy = (int(round(best_xy_raw[0])), int(round(best_xy_raw[1]))) if best_xy_raw else None
+        best_key = str(best_item.get("key") or best_item.get("name") or "") if best_item else ""
+        best_cost = int(best_item.get("champ_cost") or best_item.get("cost") or 0) if best_item else 0
+
+        obstacles: List[Tuple[int, int]] = []
+        for it in tracked_items:
+            it_xy = it.get("xy") or it.get("pos_xy")
+            if not it_xy:
+                continue
+            it_tid = it.get("track_id", it.get("id"))
+            if best_track_id is not None and it_tid == best_track_id:
+                continue
+            ix, iy = int(round(it_xy[0])), int(round(it_xy[1]))
+            if best_xy is not None and abs(ix - best_xy[0]) <= 8 and abs(iy - best_xy[1]) <= 8:
+                continue
+            obstacles.append((ix, iy))
+
+        if mode_override in ("preposition", "probe") and override_wp is not None:
+            return {
+                "tactician_xy": (int(round(tac_xy[0])), int(round(tac_xy[1]))) if tac_xy else None,
+                "target_xy": best_xy,
+                "center_xy": (int(round(center_xy[0])), int(round(center_xy[1]))),
+                "obstacles_xy": obstacles,
+                "target_name": best_key,
+                "target_cost": best_cost,
+                "track_id": best_track_id,
+                "omega": omega,
+                "ring_radii": (float(ring_radii[0]), float(ring_radii[1])),
+                "tactician_speed": tactician_speed,
+                "prev_orbit_dir": self._carousel_prev_orbit_dir,
+                "nav_state": nav_state or ("CAGED_WAIT" if mode_override == "preposition" else "CAGED_PROBE"),
+                "should_click": True,
+                "mode_override": mode_override,
+                "override_wp": (int(round(override_wp[0])), int(round(override_wp[1]))),
+                "reason": str(
+                    nav_res.get("reason")
+                    or ("Canh mép rào chờ mở cửa" if mode_override == "preposition" else "Thử cổng rào chờ mở cửa")
+                ),
+            }
+
+        if not tac_xy or not best_xy:
+            return None
+
         return {
-            "tactician_xy": tac_xy,
+            "tactician_xy": (int(round(tac_xy[0])), int(round(tac_xy[1]))),
             "target_xy": best_xy,
-            "center_xy": center_xy,
+            "center_xy": (int(round(center_xy[0])), int(round(center_xy[1]))),
             "obstacles_xy": obstacles,
-            "target_name": best_item["key"],
+            "target_name": best_key,
+            "target_cost": best_cost,
+            "track_id": best_track_id,
+            "omega": omega,
+            "ring_radii": (float(ring_radii[0]), float(ring_radii[1])),
+            "tactician_speed": tactician_speed,
+            "prev_orbit_dir": self._carousel_prev_orbit_dir,
+            "nav_state": nav_state or "FREE_NAV",
+            "should_click": bool(should_click),
         }
 
     def _sync_swap_round_memory(self) -> None:
@@ -1997,6 +2409,11 @@ class BotRunner(QObject):
             and not armory_items_snap
         )
         rerolled_slots = self._sync_augment_round_safe()
+        swap_cd_pairs = (
+            self.agent_executor.get_active_swap_cooldowns()
+            if callable(getattr(self.agent_executor, "get_active_swap_cooldowns", None))
+            else self.agent_executor.get_swap_cooldown_pairs()
+        )
         swap_cd_champs = getattr(self.agent_executor, "get_swap_cooldown_champs", lambda: set())()
         with self._orb_lock:
             orbs_snap = list(self._latest_orbs_xy)
@@ -2027,7 +2444,7 @@ class BotRunner(QObject):
             bench_full_hint=self.agent_executor.bench_full_detected,
             gold_known=gold_known,
             orb_blacklist=orb_blacklist_snap,
-            swap_cooldown_pairs=self.agent_executor.get_swap_cooldown_pairs(),
+            swap_cooldown_pairs=swap_cd_pairs,
             last_scout_ts=self.agent_executor.last_scout_ts,
             allow_carousel_fallback=False,
             anvil_opening_wait=anvil_wait,
@@ -2045,6 +2462,7 @@ class BotRunner(QObject):
             pandora_items_override=self._pandora_items_detected,
             tactician_xy=tac_xy_snap,
             swap_cooldown_champs=swap_cd_champs,
+            swap_cooldowns=swap_cd_pairs,
             round_swaps_done=self._round_swaps_done,
             free_roll_used_stage=self._free_roll_used_stage,
             round_mirrors_done=self._round_mirrors_done,
@@ -2114,17 +2532,20 @@ class BotRunner(QObject):
         self.unregister_hotkeys()
         self.llm_advisor.shutdown()
 
-    # ---- Worker Thread 1: Auto Buy / Roll / Xả Vàng / Orb Pickup ----
+    # ---- Worker Thread 1: Auto Buy / Roll / Xả Vàng / Orb Pickup / 8Hz Carousel ----
     def _auto_buy_loop(self) -> None:
         xa_fail_streak = 0
         last_roll_ts = 0.0
         last_orb_ts = 0.0
         last_agent_step_ts = 0.0
+        last_carousel_step_ts = 0.0
+        last_carousel_status_ts = 0.0
         last_hud_ocr_ts = 0.0
         was_tft_fg = False
 
         try:
             while not self._stop_event.is_set():
+                loop_sleep_s = 0.08
                 # Keep user cursor/keyboard idle tracker continuously updated
                 self.controller.poll_user_mouse_activity()
 
@@ -2165,6 +2586,135 @@ class BotRunner(QObject):
 
                     eff_win = self._make_effective_window(win)
                     shop_rect, shop_slots, gold_rect = self._get_active_shop_and_gold_rects(win)
+
+                    # Compute active phase BEFORE HUD OCR & step-interval gating (enables decoupled 8Hz Carousel!)
+                    self._process_log_events()
+                    cur_phase = self._compute_active_phase()
+                    if cur_phase != "carousel" and self._carousel_active_start_ts > 0.0:
+                        self._reset_carousel_runtime()
+
+                    # Pause planning board/shop actions during ~1.6s return fly-back after Carousel departure
+                    _ret_attr = getattr(self.event_stream, "is_carousel_returning", False)
+                    is_carousel_returning = bool(_ret_attr() if callable(_ret_attr) else _ret_attr)
+                    if cur_phase != "carousel" and is_carousel_returning:
+                        time.sleep(0.08)
+                        continue
+
+                    # ===================================================================
+                    # DECOUPLED 8 Hz CAROUSEL FAST LOOP (skips Gold/Level OCR & roll_delay_ms!)
+                    # ===================================================================
+                    if cur_phase == "carousel":
+                        loop_sleep_s = 0.015
+                        if (
+                            self.auto_running
+                            and self.agent_autoplay_enabled
+                            and not self.xa_running
+                            and not self._manual_scout_active
+                            and not self.safe_mode
+                            and not bool(getattr(self.controller, "abort_requested", False))
+                        ):
+                            now = time.time()
+                            carousel_step_s = 0.125
+                            if (now - last_carousel_step_ts) >= carousel_step_s:
+                                last_carousel_step_ts = now
+                                _targets_s, comp_snap = self._get_targets_snapshot()
+                                c_rect = eff_win.get("carousel_arena_rect") or win.get("carousel_arena_rect")
+                                if c_rect and len(c_rect) == 4:
+                                    arena_origin = (int(c_rect[0]), int(c_rect[1]))
+                                    win_bgr_c = grab_region_bgr(c_rect, reject_black=True)
+                                else:
+                                    arena_origin = (int(win["left"]), int(win["top"]))
+                                    win_bgr_c = grab_region_bgr([win["left"], win["top"], win["width"], win["height"]], reject_black=True)
+                                self._latest_carousel_ctx = self._scan_carousel_context(
+                                    win_bgr_c, eff_win, comp_snap, arena_origin=arena_origin
+                                )
+                                planned, eff_max_board = self._plan_with_context(eff_win, "carousel")
+                                self._latest_agent_plan = planned
+                                if self.shadow_hud_enabled:
+                                    self.shadow_plan_signal.emit({
+                                        "window": eff_win,
+                                        "actions": planned,
+                                        "phase": "carousel",
+                                        "safe_mode": self.safe_mode,
+                                        "foreground": True,
+                                    })
+
+                                if planned:
+                                    chosen = planned[0]
+                                    if (
+                                        chosen.action_type == ActionType.CAROUSEL_MOVE
+                                        and not self.agent_executor.is_in_cooldown(chosen.signature)
+                                        and self.auto_running
+                                        and self.agent_autoplay_enabled
+                                        and not self.safe_mode
+                                        and not bool(getattr(self.controller, "abort_requested", False))
+                                    ):
+                                        c_ctx = self._latest_carousel_ctx or {}
+                                        nav_state = str(c_ctx.get("nav_state") or "")
+                                        should_click = bool(c_ctx.get("should_click", True))
+                                        mode = str(chosen.params.get("mode") or "")
+                                        wp = chosen.params.get("waypoint_xy") or chosen.dst_xy
+                                        if chosen.params.get("orbit_dir") is not None:
+                                            self._carousel_prev_orbit_dir = int(chosen.params["orbit_dir"])
+                                        sc_c = max(0.5, float(eff_win.get("scale") or 1.0))
+                                        wp_moved = True
+                                        if wp is not None and self._carousel_last_wp is not None:
+                                            wp_moved = math.hypot(
+                                                float(wp[0]) - float(self._carousel_last_wp[0]),
+                                                float(wp[1]) - float(self._carousel_last_wp[1]),
+                                            ) >= (18.0 * sc_c)
+                                        click_min_dt = 0.14 if mode == "grab" else 0.24
+                                        gate_ok = (
+                                            nav_state != "PICKED_DONE"
+                                            and should_click
+                                            and wp is not None
+                                            and (
+                                                mode != self._carousel_last_mode
+                                                or wp_moved
+                                                or (now - self._carousel_last_click_ts) >= click_min_dt
+                                            )
+                                        )
+                                        if gate_ok:
+                                            self._action_in_flight = True
+                                            try:
+                                                res = self.agent_executor.step(
+                                                    chosen,
+                                                    eff_win,
+                                                    phase="carousel",
+                                                    max_board_size=eff_max_board,
+                                                    log_trajectory=False,
+                                                )
+                                            finally:
+                                                self._action_in_flight = False
+                                            if res.status == "executed":
+                                                click_now = time.time()
+                                                with self._carousel_lock:
+                                                    self._carousel_clicked_since_tac = True
+                                                    self._carousel_last_click_ts = click_now
+                                                    self._carousel_last_wp = (int(wp[0]), int(wp[1]))
+                                                    if self.carousel_nav is not None and callable(getattr(self.carousel_nav, "record_click", None)):
+                                                        try:
+                                                            self.carousel_nav.record_click(click_now, tac_xy=c_ctx.get("tactician_xy"))
+                                                        except Exception:
+                                                            pass
+                                                prev_mode_log = self._carousel_last_mode
+                                                self._carousel_last_mode = mode
+                                                cur_tgt_k = str(c_ctx.get("target_name") or chosen.params.get("target_name") or "")
+                                                changed = (mode != prev_mode_log) or (cur_tgt_k != self._carousel_last_target_key)
+                                                if changed or (click_now - self._carousel_last_log_ts) >= 1.0:
+                                                    self._carousel_last_log_ts = click_now
+                                                    self._carousel_last_target_key = cur_tgt_k
+                                                    self.emit_log(f"🎠 [Chợ {res.latency_ms}ms] {chosen.label} — {res.detail}")
+                                            elif res.status in ("failed_verify", "cooldown"):
+                                                err_now = time.time()
+                                                if (err_now - self._carousel_last_log_ts) >= 1.0:
+                                                    self._carousel_last_log_ts = err_now
+                                                    self.emit_log(f"⚠️ [Chợ] {chosen.label}: {res.detail}")
+                                if (now - last_carousel_status_ts) >= 0.45:
+                                    last_carousel_status_ts = now
+                                    self._emit_status()
+                        time.sleep(loop_sleep_s)
+                        continue
 
                     # Throttle Gold & Level ONNX OCR (~2Hz planning, ~0.5Hz combat, 0Hz while user busy) -> 15x lower CPU!
                     cap_now = time.time()
@@ -2226,13 +2776,14 @@ class BotRunner(QObject):
                                 continue
 
                             phase = self._compute_active_phase()
+                            if phase == "carousel":
+                                time.sleep(0.015)
+                                continue
                             _targets_s, comp_snap = self._get_targets_snapshot()
 
                             # Verify Shop HUD is actually visible (hides during Carousel / Loading screens -> 0 false buys!)
                             shop_hud_visible = True
-                            if phase == "carousel":
-                                shop_hud_visible = False
-                            elif win.get("xp_btn_rect") and win.get("roll_btn_rect"):
+                            if win.get("xp_btn_rect") and win.get("roll_btn_rect"):
                                 xp_b = grab_region_bgr(win["xp_btn_rect"], reject_black=True)
                                 rl_b = grab_region_bgr(win["roll_btn_rect"], reject_black=True)
                                 shop_hud_visible = ShopTemplateScanner.is_shop_hud_visible(xp_b, rl_b)
@@ -2280,15 +2831,6 @@ class BotRunner(QObject):
                                                 committed_armory = armory_found
                                         if committed_armory is not None:
                                             self._emit_armory_tags(committed_armory, comp_snap)
-
-                            # Live Carousel Ring + Tactician Vision Tracking (0 blind clicks if uncertain!)
-                            if phase == "carousel":
-                                win_bgr_c = grab_region_bgr([win["left"], win["top"], win["width"], win["height"]], reject_black=True)
-                                self._latest_carousel_ctx = self._scan_carousel_context(win_bgr_c, eff_win, comp_snap)
-                            else:
-                                self._latest_carousel_ctx = None
-                                self._carousel_prev_tac = None
-                                self._carousel_clicked_since_tac = False
 
                             # Immediate synchronous Augment scan if TFT.log signaled modal open before planning (Mode A never acts behind modal!)
                             with self._modal_lock:
@@ -2779,7 +3321,7 @@ class BotRunner(QObject):
                     self.emit_log(f"⚠️ Tự phục hồi luồng Auto sau lỗi tạm thời: {exc}")
                     time.sleep(0.4)
 
-                time.sleep(0.08)
+                time.sleep(loop_sleep_s)
         finally:
             close_mss()
 
@@ -2844,11 +3386,13 @@ class BotRunner(QObject):
                                 self.emit_log(w_msg)
 
                     now = time.time()
+                    cur_phase_lt = self._compute_active_phase()
                     own_board_keys = self.live_pool.get_own_board_keys()
-                    # Passive 5-slot shop badge & instant manual purchase detection (skip when Agent Autoplay already scanning!)
+                    # Passive 5-slot shop badge & instant manual purchase detection (skip during Carousel or active Agent Autoplay!)
                     if (
                         win.get("found")
                         and is_fg
+                        and cur_phase_lt != "carousel"
                         and self.cfg.show_pool_hud
                         and not (self.auto_running and self.agent_autoplay_enabled and not self.safe_mode)
                         and (now - last_shop_badge_scan) >= 0.65
@@ -3261,12 +3805,31 @@ class BotRunner(QObject):
                             ):
                                 self._clear_augment_state(force_emit=False)
 
-                    # Passive Shadow Dry-Run HUD emit (only when Agent Autoplay is NOT emitting, or TFT lost focus to hide HUD)
-                    if (self.shadow_hud_enabled or self.agent_autoplay_enabled) and (now - last_plan_ts) >= 0.85:
+                    # Passive Shadow Dry-Run HUD emit (including live Carousel intercept arrows in Safe Co-Pilot Mode!)
+                    shadow_plan_interval = 0.20 if (cur_phase_lt == "carousel" and self.shadow_hud_enabled) else 0.85
+                    if (self.shadow_hud_enabled or self.agent_autoplay_enabled) and (now - last_plan_ts) >= shadow_plan_interval:
                         if not (self.agent_autoplay_enabled and not self.safe_mode and is_fg):
                             last_plan_ts = now
                             if win.get("found") and is_fg:
                                 phase = self._compute_active_phase()
+                                if phase == "carousel" and self.shadow_hud_enabled:
+                                    c_rect_lt = eff_win.get("carousel_arena_rect") or win.get("carousel_arena_rect")
+                                    if c_rect_lt and len(c_rect_lt) == 4:
+                                        c_origin_lt = (int(c_rect_lt[0]), int(c_rect_lt[1]))
+                                        c_bgr_lt = grab_region_bgr(c_rect_lt, reject_black=True)
+                                    else:
+                                        c_origin_lt = (int(win["left"]), int(win["top"]))
+                                        c_bgr_lt = frame_bgr_cache
+                                        if c_bgr_lt is None:
+                                            c_bgr_lt = grab_region_bgr([win["left"], win["top"], win["width"], win["height"]], reject_black=True)
+                                    self._latest_carousel_ctx = self._scan_carousel_context(
+                                        c_bgr_lt, eff_win, comp_snap, arena_origin=c_origin_lt
+                                    )
+                                elif phase != "carousel":
+                                    if self._carousel_active_start_ts > 0.0:
+                                        self._reset_carousel_runtime()
+                                    else:
+                                        self._latest_carousel_ctx = None
                                 planned, _ = self._plan_with_context(eff_win, phase)
                                 self._latest_agent_plan = planned
                                 if self.shadow_hud_enabled:
@@ -3390,6 +3953,8 @@ class BotRunner(QObject):
                     time.sleep(0.75)
                 elif self.dnd_mode and not (self._last_fg_pair and self._last_fg_pair[0]):
                     time.sleep(0.60)
+                elif self.shadow_hud_enabled and self._compute_active_phase() == "carousel":
+                    time.sleep(0.12)
                 else:
                     time.sleep(0.20)
         finally:

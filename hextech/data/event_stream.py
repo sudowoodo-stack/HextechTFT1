@@ -86,6 +86,10 @@ class TFTLogEventStream:
         self.augment_open_ts: float = 0.0
         self.augment_rounds_seen: int = 0
         self._augment_open_log_ts: Optional[float] = None
+        self.carousel_start_ts: float = 0.0
+        self.carousel_depart_ts: float = 0.0
+        self.carousel_music_stopped_ts: float = 0.0
+        self.encounter_zoom_until: float = 0.0
         self.current_stage: str = ""
         self.armory_modal_open: bool = False
         self.armory_open_ts: float = 0.0
@@ -114,12 +118,25 @@ class TFTLogEventStream:
         self.augment_open_ts = 0.0
         self.augment_rounds_seen = 0
         self._augment_open_log_ts = None
+        self.carousel_start_ts = 0.0
+        self.carousel_depart_ts = 0.0
+        self.carousel_music_stopped_ts = 0.0
+        self.encounter_zoom_until = 0.0
         self.current_stage = ""
         self.armory_modal_open = False
         self.armory_open_ts = 0.0
         self._combat_spell_seen.clear()
         self._last_item_obtain_ts = 0.0
         self._last_item_obtain_is_log = False
+
+    @property
+    def is_carousel_returning(self) -> bool:
+        """True during the ~1.6s camera return flight after Carousel departure until home music resumes."""
+        if self.carousel_depart_ts <= 0.0:
+            return False
+        if self.carousel_music_stopped_ts >= self.carousel_depart_ts:
+            return False
+        return (time.time() - self.carousel_depart_ts) < 2.2
 
     def set_current_stage(self, stage: str) -> None:
         """Sync live HUD/round stage ('1-2', '2-7', '4-2', etc.) for exact PvE streak protection."""
@@ -285,6 +302,10 @@ class TFTLogEventStream:
             self._augment_open_log_ts = None
             self.armory_modal_open = False
             self.armory_open_ts = 0.0
+            self.carousel_start_ts = 0.0
+            self.carousel_depart_ts = 0.0
+            self.carousel_music_stopped_ts = 0.0
+            self.encounter_zoom_until = 0.0
             self._combat_spell_seen.clear()
             if emit_events and was_in_match:
                 return [TFTGameEvent("match_end", ts_str, {"victory": is_victory_widget})]
@@ -293,11 +314,19 @@ class TFTLogEventStream:
         if self._ended_until_next_match:
             return []
 
-        # 2) Exact Carousel Start & End (Music + Widget + Phase)
+        # 2) Exact Carousel Start, Departure, Music-Stop & Encounter Intro Zoom
+        if "Encounter intro zoom override started" in ln:
+            self.encounter_zoom_until = time.time() + 3.5
+            return []
+        if "Encounter intro zoom override has been cleared" in ln:
+            self.encounter_zoom_until = 0.0
+            return []
+
         if (
             "Switched to music [MS_Music_Set19_Carousel]" in ln
             or "Play started Sound[MS_Music_Set19_Carousel]" in ln
             or "leaf-most node [WB_Carousel_FG" in ln
+            or "ETFTPhaseType::DraftArrival" in ln
         ):
             prev = self.phase
             self.phase = "carousel"
@@ -309,17 +338,33 @@ class TFTLogEventStream:
             self._augment_open_log_ts = None
             self.armory_modal_open = False
             self.armory_open_ts = 0.0
+            if prev != "carousel":
+                self.carousel_start_ts = time.time()
+                self.carousel_depart_ts = 0.0
+                self.carousel_music_stopped_ts = 0.0
             if emit_events and prev != "carousel":
                 return [TFTGameEvent("phase_change", ts_str, {"phase": "carousel", "prev": prev})]
             return []
 
-        if "Stop music [MS_Music_Set19_Carousel]" in ln or "ETFTPhaseType::DraftDeparture" in ln:
+        if "ChronoDef: CD_Carousel_TetherBeam" in ln or "ETFTPhaseType::DraftDeparture" in ln:
             prev = self.phase
             if not self._ended_until_next_match:
                 self.in_match = True
+            self.carousel_depart_ts = time.time()
             self.phase = "planning"
             if emit_events and prev != "planning":
-                return [TFTGameEvent("phase_change", ts_str, {"phase": "planning", "prev": prev})]
+                return [TFTGameEvent("phase_change", ts_str, {"phase": "planning", "prev": prev, "depart": True})]
+            return []
+
+        if "Stop music [MS_Music_Set19_Carousel]" in ln or "Switched to music [MS_Music19]" in ln:
+            prev = self.phase
+            self.carousel_music_stopped_ts = time.time()
+            if "Stop music [MS_Music_Set19_Carousel]" in ln or prev == "carousel":
+                if not self._ended_until_next_match:
+                    self.in_match = True
+                self.phase = "planning"
+                if emit_events and prev != "planning":
+                    return [TFTGameEvent("phase_change", ts_str, {"phase": "planning", "prev": prev})]
             return []
 
         # 3) Exact Planning <-> Combat Phase Transitions + Loss Streak detection

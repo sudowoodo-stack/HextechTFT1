@@ -606,6 +606,39 @@ class AugmentDirectives:
     bonus_team_size: int = 0
     hero_augment_champ: str = ""         # e.g. 'annie'|'elise'|'kennen'|'lillia'|'olaf'|'renekton'|'sett'
     granted_emblem_traits: List[str] = field(default_factory=list)
+    # Set 19 Positioning directives
+    pos_tags: Set[str] = field(default_factory=set)
+    boxing_lessons: bool = False         # DA_BoxingLessons / Tập Chịu Đòn
+    hold_the_line: bool = False          # DA_HoldTheLine / Giữ Vững Hàng Ngũ
+    glass_cannon: bool = False           # DA_GlassCannon* / Lấy Công Bù Thủ
+    strange_duet: bool = False           # DA_DangerousDuet* / Song Ca Kỳ Lạ
+    solo_plate: bool = False             # DA_SoloPlate / Khiên Đơn Đấu
+    submit_to_pit: bool = False          # DA_SubmitToThePit / Quy Phục Đấu Trường
+    exiles_isolated: bool = False        # Legacy Exiles / Kẻ Lưu Đày (synced with exiles)
+
+    def __post_init__(self) -> None:
+        if self.exiles or self.exiles_isolated:
+            self.exiles = True
+            self.exiles_isolated = True
+
+    @property
+    def has_positioning_override(self) -> bool:
+        """Return True if any Set 19 positioning augment directive or positioning tag is active."""
+        return bool(
+            self.pos_tags
+            or self.boxing_lessons
+            or self.hold_the_line
+            or self.glass_cannon
+            or self.group_hug
+            or self.strange_duet
+            or self.twin_guardians
+            or self.solo_plate
+            or self.its_me_baby
+            or self.submit_to_pit
+            or self.solo_leveling
+            or self.exiles
+            or self.exiles_isolated
+        )
 
     @classmethod
     def from_augments(
@@ -747,24 +780,60 @@ class AugmentDirectives:
                 d.golden_egg_active = True
             if toks & {"thegoldendragon", "goldendragon"}:
                 d.golden_dragon = True
-            if toks & {"sololeveling", "toithangcapmotminh"}:
-                d.solo_leveling = True
             if toks & {
                 "builtdifferent", "builtdifferenti", "builtdifferentii", "builtdifferentiii",
                 "khacbiet", "khacbieti", "khacbietii", "khacbietiii",
             }:
                 d.built_different = True
-            if toks & {"twinguardians"}:
-                d.twin_guardians = True
-            if toks & {"itsmebaby"}:
-                d.its_me_baby = True
-            if toks & {
-                "grouphug", "grouphugi", "grouphugii",
-                "unifiedresistance", "unifiedresistancei", "unifiedresistanceii",
-            }:
+
+            # Set 19 Positioning tags & canonical rules
+            if aug is not None:
+                pt = str(getattr(aug, "positioning_tag", "") or "").strip().lower()
+                if pt:
+                    d.pos_tags.add(pt)
+                for tag_s in (getattr(aug, "tags", None) or []):
+                    if isinstance(tag_s, str) and tag_s.startswith("Augment.Category.Positioning."):
+                        sub_pt = tag_s.split(".")[-1].strip().lower()
+                        if sub_pt:
+                            d.pos_tags.add(sub_pt)
+
+            if any(t.startswith(("boxinglessons", "tapchiudon")) for t in toks):
+                d.boxing_lessons = True
+                d.pos_tags.add("line")
+            if any(t.startswith(("holdtheline", "giuvunghangngu")) for t in toks):
+                d.hold_the_line = True
+                d.pos_tags.add("line")
+            if any(t.startswith(("glasscannon", "laycongbuthu")) for t in toks):
+                d.glass_cannon = True
+                d.pos_tags.add("line")
+            if (
+                toks & {
+                    "grouphug", "grouphugi", "grouphugii",
+                    "unifiedresistance", "unifiedresistancei", "unifiedresistanceii",
+                }
+                or any(t.startswith(("grouphug", "omtapthe", "unifiedresistance")) for t in toks)
+            ):
                 d.group_hug = True
-            if toks & {"exiles", "exilesi", "exilesii", "luuday", "luudayi", "luudayii"}:
+                d.pos_tags.add("clump")
+            if any(t.startswith(("dangerousduet", "strangeduet", "songcakyla")) for t in toks):
+                d.strange_duet = True
+                d.pos_tags.add("pair")
+            if any(t.startswith(("twinguardian", "songve")) for t in toks):
+                d.twin_guardians = True
+            if any(t.startswith(("soloplate", "khiendondau")) for t in toks):
+                d.solo_plate = True
+            if any(t.startswith(("itsmebaby", "lataday")) for t in toks):
+                d.its_me_baby = True
+            if any(t.startswith(("submittothepit", "quyphucdautruong")) for t in toks):
+                d.submit_to_pit = True
+            if any(t.startswith(("sololeveling", "toithangcapmotminh")) for t in toks):
+                d.solo_leveling = True
+            if (
+                toks & {"exile", "exiles", "exilesi", "exilesii", "luuday", "luudayi", "luudayii"}
+                or any(t.startswith(("exiles", "keluuday", "luuday")) for t in toks)
+            ):
                 d.exiles = True
+                d.exiles_isolated = True
 
             # Team size bonuses (NEVER triggered by esports lore text in descriptions!)
             if toks & {"cursedcrown", "vuongmienhachoa"}:
@@ -791,6 +860,8 @@ class AugmentDirectives:
                             emblem_traits_seen.add(tr)
                             d.granted_emblem_traits.append(tr)
 
+        d.exiles_isolated = bool(d.exiles_isolated or d.exiles)
+        d.exiles = bool(d.exiles or d.exiles_isolated)
         d.interest_cap = 0 if no_interest else max_interest
         return d
 
@@ -3390,6 +3461,108 @@ class ItemCraftPlanner:
         scored.sort(key=lambda x: x["score"], reverse=True)
         return scored
 
+    _CAROUSEL_TOP_UNSET: Any = object()
+
+    def _emblem_matches_comp(
+        self,
+        ik: str,
+        entry_name: str,
+        comp_trait_tokens: Set[str],
+        comp_traits_lower: Set[str],
+    ) -> bool:
+        """Backward-compatible alias delegating to _matches_comp_emblem."""
+        return self._matches_comp_emblem(
+            ik,
+            comp_trait_tokens,
+            comp_traits_lower,
+            entry={"name": entry_name} if entry_name else None,
+        )
+
+    def _compute_missing_bis_and_bench(
+        self,
+        target_comp: Optional[MetaComp],
+        bench_components: List[str],
+        equipped_counts: Optional[Dict[str, int]] = None,
+        pandora_items: bool = False,
+    ) -> Tuple[Counter[str], Counter[str], Counter[str], Counter[str], Dict[str, Tuple[str, str]]]:
+        """Subtract BOTH equipped_counts AND already-bench-craftable BIS items from target_comp.items.
+
+        Returns:
+            (missing_carry_bis, missing_other_bis, bench_counts, bench_rem, emblem_recipes_by_key)
+        """
+        eq_rem: Counter[str] = Counter()
+        for raw_k, cnt in (equipped_counts or {}).items():
+            nk = normalize_item_key(str(raw_k))
+            c_val = max(0, int(cnt or 0))
+            if nk and c_val > 0:
+                base_k = self._base_bis_key(nk)
+                eq_rem[base_k] += c_val
+
+        bench_comp_list: List[str] = []
+        for raw_b in (bench_components or []):
+            bk = normalize_item_key(str(raw_b))
+            if not bk or bk in _ALL_CONSUMABLE_KEYS:
+                continue
+            if bk in BASE_COMPONENTS_VI:
+                bench_comp_list.append(bk)
+            else:
+                eq_rem[self._base_bis_key(bk)] += 1
+
+        bench_counts: Counter[str] = Counter(bench_comp_list)
+        bench_rem: Counter[str] = Counter(bench_comp_list)
+
+        # Collect ALL craftable Set 19 emblem recipes (static 16 + dynamic DB + db.items_map compositions)
+        emblem_recipes_by_key: Dict[str, Tuple[str, str]] = {}
+        for pair, emb_ik in self._emblem_recipes().items():
+            if emb_ik and emb_ik not in ITEM_TO_RECIPE:
+                emblem_recipes_by_key[emb_ik] = pair
+        for k_it, info in (getattr(self.db, "items_map", None) or {}).items():
+            if not isinstance(info, dict):
+                continue
+            comp_pair = info.get("composition") or []
+            if isinstance(comp_pair, (list, tuple)) and len(comp_pair) == 2:
+                c1 = normalize_item_key(str(comp_pair[0]))
+                c2 = normalize_item_key(str(comp_pair[1]))
+                if c1 in BASE_COMPONENTS_VI and c2 in BASE_COMPONENTS_VI:
+                    nk_it = normalize_item_key(k_it)
+                    if nk_it and nk_it not in ITEM_TO_RECIPE:
+                        emblem_recipes_by_key.setdefault(nk_it, tuple(sorted((c1, c2))))  # type: ignore[arg-type]
+
+        unequipped_bis: List[Tuple[str, bool]] = []
+        if target_comp and target_comp.items:
+            ordered = self._ordered_comp_items(target_comp.items, target_comp, set(), pandora_items=pandora_items)
+            for idx, (_raw_ck, items) in enumerate(ordered):
+                is_carry = idx < 2
+                for raw_it in (items or []):
+                    ik = self._base_bis_key(str(raw_it))
+                    if not ik or ik in BASE_COMPONENTS_VI:
+                        continue
+                    if eq_rem[ik] > 0:
+                        eq_rem[ik] -= 1
+                        continue
+                    unequipped_bis.append((ik, is_carry))
+
+        missing_carry_bis: Counter[str] = Counter()
+        missing_other_bis: Counter[str] = Counter()
+        for ik, is_carry in unequipped_bis:
+            rec = ITEM_TO_RECIPE.get(ik) or emblem_recipes_by_key.get(ik)
+            if rec:
+                c1, c2 = rec
+                can_craft = (
+                    (c1 == c2 and bench_rem[c1] >= 2)
+                    or (c1 != c2 and bench_rem[c1] >= 1 and bench_rem[c2] >= 1)
+                )
+                if can_craft:
+                    bench_rem[c1] -= 1
+                    bench_rem[c2] -= 1
+                    continue
+            if is_carry:
+                missing_carry_bis[ik] += 1
+            else:
+                missing_other_bis[ik] += 1
+
+        return missing_carry_bis, missing_other_bis, bench_counts, bench_rem, emblem_recipes_by_key
+
     def rank_carousel_priorities(
         self,
         target_comp: Optional[MetaComp],
@@ -3398,44 +3571,32 @@ class ItemCraftPlanner:
         pandora_items: bool = False,
         top_k: int = 4,
         thief_gloves_priority: bool = False,
+        top_n: Any = _CAROUSEL_TOP_UNSET,
     ) -> List[Dict[str, Any]]:
-        """Rank base components to prioritize on Carousel (default TOP 4; top_k <= 0 returns all)."""
-        equipped: Counter[str] = Counter()
-        for raw_k, cnt in (equipped_counts or {}).items():
-            nk = normalize_item_key(raw_k)
-            c_val = max(0, int(cnt or 0))
-            if nk and c_val > 0:
-                equipped[nk] += c_val
-                base_k = self._base_bis_key(nk)
-                if base_k != nk:
-                    equipped[base_k] += c_val
-
-        bis_items: List[str] = []
-        primary_bis_items: Set[str] = set()
-        if target_comp:
-            ordered = self._ordered_comp_items(target_comp.items, target_comp, set(), pandora_items=pandora_items)
-            for h_idx, (_ck, items) in enumerate(ordered):
-                for raw_it in items:
-                    ik = self._base_bis_key(raw_it)
-                    if ik and ik not in BASE_COMPONENTS_VI and equipped[ik] == 0:
-                        bis_items.append(ik)
-                        if h_idx < 2:
-                            primary_bis_items.add(ik)
-
+        """Rank base components (including Frying Pan) to prioritize on Carousel (default TOP 4; top_k <= 0 or top_n=None returns all)."""
+        missing_carry_bis, missing_other_bis, bench_counts, bench_rem, emblem_recipes = (
+            self._compute_missing_bis_and_bench(
+                target_comp,
+                bench_components,
+                equipped_counts=equipped_counts,
+                pandora_items=pandora_items,
+            )
+        )
+        all_missing_bis = missing_carry_bis + missing_other_bis
         comp_trait_tokens, comp_traits_lower = self._build_comp_trait_matchers(target_comp)
-        emblem_recipes = self._emblem_recipes()
-        matching_emblem_pairs: Set[Tuple[str, str]] = {
-            pair for pair, emb_ik in emblem_recipes.items()
-            if target_comp is not None and self._matches_comp_emblem(emb_ik, comp_trait_tokens, comp_traits_lower)
-        }
-        comp_uses_pan = any("fryingpan" in pair for pair in matching_emblem_pairs)
-        comp_uses_spat = any("spatula" in pair for pair in matching_emblem_pairs)
+        craftable_comp_emblems: Dict[Tuple[str, str], Tuple[str, str]] = {}
+        for ek, pair in emblem_recipes.items():
+            if ek in all_missing_bis or self._matches_comp_emblem(ek, comp_trait_tokens, comp_traits_lower):
+                craftable_comp_emblems[pair] = (ek, self._item_display_name(ek))
 
-        bench_set = {normalize_item_key(c) for c in bench_components if normalize_item_key(c)}
+        comp_uses_pan = any("fryingpan" in pair for pair in craftable_comp_emblems)
+        comp_uses_spat = any("spatula" in pair for pair in craftable_comp_emblems)
+        bench_set = set(bench_counts.keys())
+
         flex_weights = {
             "bfsword": 12, "recurvebow": 13, "needlesslylargerod": 11,
             "tearofthegoddess": 10, "giantsbelt": 10, "chainvest": 9,
-            "negatroncloak": 8, "sparringgloves": 11, "spatula": 14, "fryingpan": 13,
+            "negatroncloak": 8, "sparringgloves": 11, "spatula": 14, "fryingpan": 14,
         }
         rows: List[Dict[str, Any]] = []
         for ck, vi_name in BASE_COMPONENTS_VI.items():
@@ -3452,12 +3613,6 @@ class ItemCraftPlanner:
                 tag = "CHẢO VÀNG"
                 reason = "Chảo Vàng quý (mảnh thường Pandora không xoay ra được)" if pandora_items else "Chảo Vàng ghép Ấn chuẩn đội hình!"
 
-            # Tactician's Crown / Cape / Shield immediate +1 team size craft if partner Spatula/Pan on bench!
-            if ck in ("spatula", "fryingpan") and ({"spatula", "fryingpan"} & bench_set):
-                score += 105.0
-                tag = "VƯƠNG MIỆN +1"
-                reason = "Ghép ngay Vương Miện / Chảo Chiến Thuật (+1 Tướng)!"
-
             # Lucky Gloves: boost Sparring Gloves!
             if thief_gloves_priority and ck == "sparringgloves":
                 if "sparringgloves" in bench_set:
@@ -3469,33 +3624,69 @@ class ItemCraftPlanner:
                     tag = "ƯU TIÊN GĂNG"
                     reason = "Đo Ni Đóng Giày — ưu tiên gom Găng Đấu Tập!"
 
-            # Immediate BIS or comp-matching Emblem craft check (must craft THIS round before Pandora rerolls bench!)
-            for bc in bench_set:
+            # Immediate craft check against remaining unreserved bench components (plus Tactician +1 check on full bench)
+            best_craft_bonus = 0.0
+            if ck in ("spatula", "fryingpan") and ({"spatula", "fryingpan"} & bench_set):
+                best_craft_bonus = 160.0
+                tag = "VƯƠNG MIỆN +1"
+                reason = "Ghép ngay Vương Miện / Chảo Chiến Thuật (+1 Tướng)!"
+
+            for bc, bc_cnt in bench_rem.items():
+                if bc_cnt <= 0:
+                    continue
                 pair = tuple(sorted((ck, bc)))
                 rec = CRAFT_RECIPES.get(pair)
-                if rec and rec[0] in bis_items:
-                    if pandora_items:
-                        score += 115.0 if (not primary_bis_items or rec[0] in primary_bis_items) else 102.0
-                        reason = f"Ghép ngay thành {rec[1]} trong vòng này!"
-                    else:
-                        score += 95.0
-                        reason = f"Ghép ngay thành {rec[1]}"
-                    tag = "GHÉP NGAY"
-                    break
-                if pair in matching_emblem_pairs:
-                    emb_ik = emblem_recipes[pair]
-                    score += 105.0 if pandora_items else 92.0
+                if rec and rec[0] in TACTICIAN_ITEMS and 160.0 > best_craft_bonus:
+                    best_craft_bonus = 160.0
+                    tag = "VƯƠNG MIỆN +1"
+                    reason = f"Ghép ngay {rec[1]} (+1 Slot)"
+                elif pair in craftable_comp_emblems and 135.0 > best_craft_bonus:
+                    best_craft_bonus = 135.0
                     tag = "GHÉP ẤN"
-                    reason = f"Ghép ngay {self._item_display_name(emb_ik)} chuẩn bài!"
-                    break
+                    reason = f"Ghép ngay {craftable_comp_emblems[pair][1]} chuẩn bài!"
+                elif rec and missing_carry_bis[rec[0]] > 0:
+                    cand_b = 130.0 if pandora_items else 125.0
+                    if cand_b > best_craft_bonus:
+                        best_craft_bonus = cand_b
+                        tag = "GHÉP NGAY"
+                        reason = (
+                            f"Ghép ngay thành {rec[1]} trong vòng này!"
+                            if pandora_items
+                            else f"Ghép ngay {rec[1]} (Carry)"
+                        )
+                elif rec and missing_other_bis[rec[0]] > 0 and 102.0 > best_craft_bonus:
+                    best_craft_bonus = 102.0
+                    tag = "GHÉP NGAY"
+                    reason = (
+                        f"Ghép ngay thành {rec[1]} trong vòng này!"
+                        if pandora_items
+                        else f"Ghép ngay {rec[1]}"
+                    )
+            score += best_craft_bonus
 
-            # Count occurrences across missing BIS recipes
-            hits = sum(1 for bi in bis_items if ck in (ITEM_TO_RECIPE.get(bi) or ()))
-            if hits > 0:
-                score += hits * (18.0 if pandora_items else 42.0)
-                if tag not in ("GHÉP NGAY", "GHÉP ẤN", "VƯƠNG MIỆN +1", "XẺNG VÀNG", "CHẢO VÀNG", "GĂNG ĐẠO TẶC"):
-                    tag = "ƯU TIÊN"
-                    reason = f"Dùng trong {hits} món BIS còn thiếu"
+            # Weighted count across remaining missing BIS recipes (top-2 carries weighted higher, capped at 80)
+            carry_hits = sum(
+                cnt * (ITEM_TO_RECIPE.get(bi) or emblem_recipes.get(bi) or ()).count(ck)
+                for bi, cnt in missing_carry_bis.items()
+                if ck in (ITEM_TO_RECIPE.get(bi) or emblem_recipes.get(bi) or ())
+            )
+            other_hits = sum(
+                cnt * (ITEM_TO_RECIPE.get(bi) or emblem_recipes.get(bi) or ()).count(ck)
+                for bi, cnt in missing_other_bis.items()
+                if ck in (ITEM_TO_RECIPE.get(bi) or emblem_recipes.get(bi) or ())
+            )
+            total_hits = carry_hits + other_hits
+            if total_hits > 0:
+                if best_craft_bonus <= 0.0:
+                    if pandora_items:
+                        score += min(45.0, 18.0 * carry_hits + 12.0 * other_hits)
+                    else:
+                        score += min(80.0, 32.0 * carry_hits + 20.0 * other_hits)
+                    if tag not in ("GHÉP NGAY", "GHÉP ẤN", "VƯƠNG MIỆN +1", "XẺNG VÀNG", "CHẢO VÀNG", "GĂNG ĐẠO TẶC"):
+                        tag = "ƯU TIÊN"
+                        reason = f"Dùng trong {total_hits} món BIS còn thiếu"
+                else:
+                    score += min(12.0, 3.0 * carry_hits + 2.0 * other_hits)
             rows.append({
                 "key": ck,
                 "name": vi_name,
@@ -3505,7 +3696,330 @@ class ItemCraftPlanner:
             })
 
         rows.sort(key=lambda r: r["score"], reverse=True)
-        return rows[:top_k] if int(top_k) > 0 else rows
+        if top_n is not self._CAROUSEL_TOP_UNSET:
+            return rows[: int(top_n)] if (top_n is not None and int(top_n) > 0) else rows
+        return rows[: int(top_k)] if int(top_k) > 0 else rows
+
+    def score_carousel_candidates(
+        self,
+        candidates: List[Dict[str, Any]],
+        target_comp: Optional[MetaComp],
+        bench_components: List[str],
+        equipped_counts: Optional[Dict[str, int]] = None,
+        stage_num: int = 2,
+        directives: Optional[AugmentDirectives] = None,
+        owned_copies: Optional[Dict[str, int]] = None,
+        tactician_xy: Optional[Tuple[int, int]] = None,
+        enemy_tacticians_xy: Optional[List[Tuple[int, int]]] = None,
+        scale: float = 1.0,
+        locked_track_id: Optional[Any] = None,
+        hp: int = 100,
+    ) -> List[Dict[str, Any]]:
+        """Joint Challenger Carousel scorer: S_total = S_item + S_champ + S_tactical + S_hyst."""
+        if not candidates:
+            return []
+
+        d = directives or AugmentDirectives()
+        eff_pandora = bool(d.pandora_items) and int(hp) > PANDORA_PANIC_HP
+        missing_carry_bis, missing_other_bis, bench_counts, bench_rem, emblem_recipes = (
+            self._compute_missing_bis_and_bench(
+                target_comp,
+                bench_components,
+                equipped_counts=equipped_counts,
+                pandora_items=eff_pandora,
+            )
+        )
+        all_missing_bis = missing_carry_bis + missing_other_bis
+        comp_trait_tokens, comp_traits_lower = self._build_comp_trait_matchers(target_comp)
+
+        # Build craftable Comp Emblem lookup (including Set 19 Spatula / Frying Pan emblem recipes)
+        craftable_comp_emblems: Dict[Tuple[str, str], Tuple[str, str]] = {}
+        comp_emblem_uses_key: Set[str] = set()
+        for ek, pair in emblem_recipes.items():
+            if ek in all_missing_bis or self._matches_comp_emblem(ek, comp_trait_tokens, comp_traits_lower):
+                craftable_comp_emblems[pair] = (ek, self._item_display_name(ek))
+                comp_emblem_uses_key.add(pair[0])
+                comp_emblem_uses_key.add(pair[1])
+
+        # Determine top-2 carry roles & comp champion set
+        artifact_roles = {normalize_item_key(a["key"]): a["role"] for a in ORNN_ARTIFACTS}
+        top_carry_roles: Set[str] = set()
+        all_comp_roles: Set[str] = set()
+        comp_champ_set: Set[str] = set()
+        if target_comp is not None:
+            comp_champ_set = {normalize_champ_key(c) for c in (target_comp.champs or []) if normalize_champ_key(c)}
+            carry_keys = [normalize_champ_key(k) for k in (target_comp.items or {}).keys() if normalize_champ_key(k)][:2]
+            if not carry_keys:
+                sorted_c = sorted(
+                    list(comp_champ_set),
+                    key=lambda k: self.db.champions[k].cost if k in self.db.champions else 1,
+                    reverse=True,
+                )
+                carry_keys = sorted_c[:2]
+            for ck in carry_keys:
+                ch = self.db.champions.get(ck)
+                if ch and ch.role:
+                    top_carry_roles.add(ch.role)
+            for ck in comp_champ_set:
+                ch = self.db.champions.get(ck)
+                if ch and ch.role:
+                    all_comp_roles.add(ch.role)
+
+        owned_map: Dict[str, int] = {
+            normalize_champ_key(str(k)): max(0, int(v or 0))
+            for k, v in (owned_copies or {}).items()
+            if normalize_champ_key(str(k))
+        }
+
+        tactician_keys = TACTICIAN_ITEMS
+        sp_pan_keys = {"spatula", "fryingpan"}
+        flex_weights = {
+            "bfsword": 12.0,
+            "recurvebow": 13.0,
+            "needlesslylargerod": 11.0,
+            "tearofthegoddess": 10.0,
+            "giantsbelt": 10.0,
+            "chainvest": 9.0,
+            "negatroncloak": 8.0,
+            "sparringgloves": 11.0,
+            "spatula": 24.0,
+            "fryingpan": 24.0,
+        }
+
+        st_i = int(stage_num or 2)
+        if st_i <= 2:
+            cost_bonus_table = {1: 0.0, 2: 6.0, 3: 15.0, 4: 32.0, 5: 50.0}
+        elif st_i == 3:
+            cost_bonus_table = {1: 0.0, 2: 4.0, 3: 12.0, 4: 30.0, 5: 55.0}
+        else:
+            cost_bonus_table = {1: 0.0, 2: 3.0, 3: 8.0, 4: 22.0, 5: 48.0}
+
+        eff_scale = max(0.25, float(scale or 1.0))
+        v_tac = 310.0 * eff_scale
+        aspect = 172.0 / 245.0
+
+        scored: List[Dict[str, Any]] = []
+        for cand in candidates:
+            ik = normalize_item_key(str(cand.get("key") or cand.get("item_key") or ""))
+            base_ik = self._base_bis_key(ik) if ik else ""
+            cand_name = str(cand.get("name") or "")
+            item_disp = ITEM_VI_NAMES.get(ik, cand_name or self._item_display_name(ik) if ik else "")
+
+            # --------------------------------------------------------------
+            # 1) S_item: Completed/Emblem/Artifact/Tactician OR Base Component
+            # --------------------------------------------------------------
+            s_item = 0.0
+            item_reason = ""
+            if ik and ik not in BASE_COMPONENTS_VI:
+                if ik in tactician_keys:
+                    s_item = 165.0
+                    item_reason = f"{item_disp} (+1 Slot sân)"
+                elif missing_carry_bis[ik] > 0 or missing_carry_bis[base_ik] > 0:
+                    s_item = 145.0 + (6.0 if base_ik != ik else 0.0)
+                    item_reason = f"Chuẩn BIS Carry ({item_disp})"
+                elif "emblem" in ik and target_comp is not None and self._matches_comp_emblem(
+                    ik, comp_trait_tokens, comp_traits_lower, entry={"name": cand_name}
+                ):
+                    s_item = 138.0
+                    item_reason = f"Ấn tộc/hệ chuẩn bài ({item_disp})"
+                elif ik in artifact_roles and target_comp is not None and artifact_roles[ik] in top_carry_roles:
+                    s_item = 128.0
+                    item_reason = f"Tạo Tác Ornn hợp Carry ({artifact_roles[ik].upper()})"
+                elif missing_other_bis[ik] > 0 or missing_other_bis[base_ik] > 0:
+                    s_item = 120.0 + (4.0 if base_ik != ik else 0.0)
+                    item_reason = f"Chuẩn BIS đội hình ({item_disp})"
+                else:
+                    it_role = ITEM_ROLE_MAP.get(ik) or ITEM_ROLE_MAP.get(base_ik) or artifact_roles.get(ik) or ""
+                    if it_role and (it_role in top_carry_roles or it_role == "flex" or (not top_carry_roles and it_role in all_comp_roles)):
+                        s_item = 92.0
+                        item_reason = f"Trang bị hợp vai trò ({item_disp})"
+                    else:
+                        s_item = 65.0
+                        item_reason = f"Trang bị hoàn chỉnh đa dụng ({item_disp})"
+                if d.thief_gloves_priority and ik in ("thiefsgloves", "thiefsglovesradiant"):
+                    s_item = max(s_item, 145.0)
+                    item_reason = "Đo Ni Đóng Giày: Găng Đạo Tặc siêu mạnh!"
+            elif ik in BASE_COMPONENTS_VI:
+                carry_hits = 0
+                for bi, cnt in missing_carry_bis.items():
+                    rec = ITEM_TO_RECIPE.get(bi) or emblem_recipes.get(bi)
+                    if rec and ik in rec:
+                        carry_hits += cnt * rec.count(ik)
+                other_hits = 0
+                for bi, cnt in missing_other_bis.items():
+                    rec = ITEM_TO_RECIPE.get(bi) or emblem_recipes.get(bi)
+                    if rec and ik in rec:
+                        other_hits += cnt * rec.count(ik)
+                total_missing_hits = carry_hits + other_hits
+
+                # Check immediate crafts with unreserved bench components
+                immediate_tier = 0.0
+                immediate_reason = ""
+                if ik in sp_pan_keys and (sp_pan_keys & set(bench_counts.keys())):
+                    immediate_tier = 160.0
+                    immediate_reason = "Ghép ngay Vương Miện / Chảo Chiến Thuật (+1 Slot)"
+                for bc, bc_cnt in bench_rem.items():
+                    if bc_cnt <= 0:
+                        continue
+                    pair = tuple(sorted((ik, bc)))
+                    rec = CRAFT_RECIPES.get(pair)
+                    if rec and rec[0] in tactician_keys and 160.0 > immediate_tier:
+                        immediate_tier = 160.0
+                        immediate_reason = f"Ghép ngay {rec[1]} (+1 Slot)"
+                    elif pair in craftable_comp_emblems and 135.0 > immediate_tier:
+                        immediate_tier = 135.0
+                        immediate_reason = f"Ghép ngay {craftable_comp_emblems[pair][1]}"
+                    elif rec and missing_carry_bis[rec[0]] > 0 and 125.0 > immediate_tier:
+                        immediate_tier = 125.0
+                        immediate_reason = f"Ghép ngay {rec[1]} (Carry BIS)"
+                    elif rec and missing_other_bis[rec[0]] > 0 and 102.0 > immediate_tier:
+                        immediate_tier = 102.0
+                        immediate_reason = f"Ghép ngay {rec[1]} (BIS)"
+
+                if immediate_tier > 0.0:
+                    s_item = immediate_tier
+                    item_reason = immediate_reason
+                else:
+                    # Top-2 carries weighted higher (32 vs 20, reflecting 1.35x+ carry priority)
+                    hits_score = min(80.0, 32.0 * carry_hits + 20.0 * other_hits)
+                    flex_base = flex_weights.get(ik, 8.0)
+                    s_item = hits_score + flex_base
+                    if ik in sp_pan_keys and ik in comp_emblem_uses_key:
+                        s_item = max(s_item, 72.0 + flex_base)
+                        item_reason = f"{item_disp} ghép Ấn tộc/hệ mục tiêu"
+                    elif total_missing_hits > 0:
+                        item_reason = f"{item_disp} (còn thiếu {total_missing_hits} mảnh BIS)"
+                    else:
+                        item_reason = f"{item_disp} đa dụng"
+
+                # Over-saturation guard when bench already holds >= 2 copies with <= 1 missing BIS hit
+                bench_cnt = bench_counts.get(ik, 0)
+                if (
+                    bench_cnt >= 2
+                    and total_missing_hits <= 1
+                    and immediate_tier < 125.0
+                    and not (d.thief_gloves_priority and ik == "sparringgloves")
+                ):
+                    s_item -= 18.0 * (bench_cnt - 1)
+
+                # Augment directives (Lucky Gloves -> prioritize Sparring Gloves)
+                if d.thief_gloves_priority and ik == "sparringgloves":
+                    s_item += 60.0
+                    item_reason = "Đo Ni Đóng Giày: ưu tiên Găng Đấu Tập (+60)"
+
+            if eff_pandora:
+                if ik in tactician_keys:
+                    pass
+                elif ik in sp_pan_keys:
+                    s_item = max(s_item, 105.0)
+                else:
+                    s_item *= 0.30
+
+            # --------------------------------------------------------------
+            # 2) S_champ: Champion Cost-Tier pedestal bonus + champ_key synergy
+            # --------------------------------------------------------------
+            ck = normalize_champ_key(str(cand.get("champ_key") or cand.get("champ") or ""))
+            raw_cost = cand.get("champ_cost") if cand.get("champ_cost") is not None else cand.get("cost")
+            try:
+                champ_cost = int(raw_cost) if raw_cost is not None else 0
+            except (TypeError, ValueError):
+                champ_cost = 0
+            if champ_cost <= 0 and ck and ck in self.db.champions:
+                champ_cost = int(self.db.champions[ck].cost)
+
+            cost_tier = min(5, champ_cost) if champ_cost >= 1 else 0
+            cost_bonus = cost_bonus_table.get(cost_tier, 0.0)
+            if eff_pandora:
+                cost_bonus *= 2.2
+
+            champ_syn = 0.0
+            champ_reason = ""
+            if ck:
+                copies = owned_map.get(ck, 0)
+                ch_info = self.db.champions.get(ck)
+                c_disp = ch_info.name if ch_info else ck.title()
+                in_comp = ck in comp_champ_set
+                if copies == 8:
+                    champ_syn = 110.0
+                    champ_reason = f"Chốt {c_disp} 3★!"
+                elif in_comp and copies == 0 and cost_tier >= 5:
+                    champ_syn = 75.0
+                    champ_reason = f"Thiếu {c_disp} 5v của bài"
+                elif in_comp and copies == 0 and cost_tier == 4:
+                    champ_syn = 55.0
+                    champ_reason = f"Thiếu {c_disp} 4v của bài"
+                elif (copies in (2, 5)) and (in_comp or not comp_champ_set):
+                    champ_syn = 45.0
+                    champ_reason = f"Lên {c_disp} 2★"
+                elif in_comp:
+                    champ_syn = 22.0
+                    champ_reason = f"Tướng khung bài ({c_disp})"
+            elif cost_tier >= 4:
+                champ_reason = f"Tướng {cost_tier} vàng"
+
+            s_champ = cost_bonus + champ_syn
+
+            # --------------------------------------------------------------
+            # 3) S_tactical: Reachability tie-breaker + Enemy-Steal Risk
+            # --------------------------------------------------------------
+            s_tactical = 0.0
+            steal_pen = 0.0
+            cand_xy = cand.get("xy") or cand.get("pos")
+            if tactician_xy is not None and cand_xy is not None:
+                dx_u = float(cand_xy[0]) - float(tactician_xy[0])
+                dy_u = (float(cand_xy[1]) - float(tactician_xy[1])) / aspect
+                eta_us = math.hypot(dx_u, dy_u) / v_tac
+                reach_bonus = 12.0 * max(0.0, 1.0 - eta_us / 3.0)
+                for ex_xy in (enemy_tacticians_xy or []):
+                    if ex_xy is None:
+                        continue
+                    dx_e = float(cand_xy[0]) - float(ex_xy[0])
+                    dy_e = (float(cand_xy[1]) - float(ex_xy[1])) / aspect
+                    eta_e = math.hypot(dx_e, dy_e) / v_tac
+                    if eta_e < eta_us - 0.35:
+                        if eta_e < 0.45:
+                            steal_pen += 55.0
+                        else:
+                            steal_pen += 28.0 * max(0.0, 1.0 - eta_e / 1.2)
+                s_tactical = reach_bonus - steal_pen
+
+            # --------------------------------------------------------------
+            # 4) S_hyst: Anti-oscillation hysteresis on locked_track_id
+            # --------------------------------------------------------------
+            cand_tid = cand.get("track_id")
+            s_hyst = 12.0 if (locked_track_id is not None and cand_tid is not None and cand_tid == locked_track_id) else 0.0
+
+            total_score = s_item + s_champ + s_tactical + s_hyst
+
+            reason_parts: List[str] = []
+            if item_reason:
+                reason_parts.append(item_reason)
+            if champ_reason:
+                reason_parts.append(champ_reason)
+            if steal_pen >= 40.0:
+                reason_parts.append("⚠️ Địch sắp cướp!")
+            elif steal_pen >= 10.0:
+                reason_parts.append("⚠️ Địch đang áp sát")
+            reason = " • ".join(reason_parts) or "Lựa chọn Chợ khả dụng"
+
+            scored.append({
+                **cand,
+                "total_score": round(total_score, 1),
+                "item_score": round(s_item, 1),
+                "champ_score": round(s_champ, 1),
+                "steal_penalty": round(steal_pen, 1),
+                "reason": reason,
+            })
+
+        scored.sort(
+            key=lambda r: (
+                float(r["total_score"]),
+                float(r["item_score"]),
+                float(r["champ_score"]),
+            ),
+            reverse=True,
+        )
+        return scored
 
 
 class ArtifactAdvisor:
@@ -4376,15 +4890,170 @@ def is_frontline_champ(
 
 
 def build_counter_positioning(
-    comp: MetaComp,
+    comp: Optional[MetaComp],
     db: MetaTFTDatabase,
     mirror_side: bool = False,
     enemy_side: str = "center",
     anti_aoe_spread: bool = True,
     directives: Optional[AugmentDirectives] = None,
     board_items: Optional[Dict[str, Sequence[str]]] = None,
+    board_state: Optional[Dict[Any, Any]] = None,
+    live_players: Optional[List[Any]] = None,
 ) -> Dict[Tuple[int, int], str]:
-    """Build MetaTFT tactical board map {(row, col): champ_key} with Challenger counter & augment-aware rules."""
+    """Build tactical board map {(row, col): champ_key}, delegating to PositioningEngine when available with full Challenger fallback."""
+    exiles_active = bool(directives and (directives.exiles or directives.exiles_isolated))
+
+    try:
+        from .positioning import PositioningEngine
+
+        engine = PositioningEngine(db)
+        units: Any = None
+        if board_state:
+            try:
+                units = engine.build_unit_specs_from_board(board_state, target_comp=comp)
+            except TypeError:
+                units = engine.build_unit_specs_from_board(board_state)
+        if not units and comp is not None:
+            try:
+                units = engine.build_unit_specs_from_comp(comp, board_items=board_items)
+            except TypeError:
+                units = engine.build_unit_specs_from_comp(comp)
+
+        if units is not None:
+            # Apply explicit board_items overrides when provided
+            if board_items is not None:
+                norm_bi: Dict[str, Tuple[str, ...]] = {}
+                for k_bi, its_bi in (board_items or {}).items():
+                    nk_bi = normalize_champ_key(str(k_bi))
+                    if nk_bi:
+                        norm_bi[nk_bi] = tuple(
+                            ik for ik in (normalize_item_key(str(x)) for x in (its_bi or ())) if ik
+                        )
+                for sp in units:
+                    sp_key = normalize_champ_key(getattr(sp, "key", ""))
+                    if sp_key in norm_bi:
+                        sp.items = norm_bi[sp_key]
+                    elif not board_state:
+                        sp.items = ()
+
+            # Keep PositioningEngine 100% consistent with is_frontline_champ & range extenders (RFC / Sniper's Focus / Fishbones)
+            for sp in units:
+                sp_key = normalize_champ_key(getattr(sp, "key", ""))
+                sp_items_raw = getattr(sp, "items", ()) or ()
+                sp_items_base = {ItemCraftPlanner._base_bis_key(str(it)) for it in sp_items_raw if it}
+                sp_role = str(getattr(sp, "role", "") or "").lower()
+                if (sp_items_base & RANGE_EXTENDER_ITEMS) and sp_role != "tank":
+                    if int(getattr(sp, "attack_range", 4) or 4) <= 2:
+                        sp.attack_range = 4
+                    if str(getattr(sp, "archetype", "") or "") in ("bruiser", "assassin_diver", "midrange"):
+                        sp.archetype = "backline_carry"
+                elif sp_key and is_frontline_champ(sp_key, db, items=sp_items_raw) and not getattr(sp, "is_frontline_archetype", False):
+                    sp.attack_range = min(int(getattr(sp, "attack_range", 1) or 1), 2)
+                    if str(getattr(sp, "archetype", "") or "") not in ("tank", "bruiser", "assassin_diver", "midrange"):
+                        sp.archetype = "tank" if sp_role == "tank" else "bruiser"
+
+            if board_items is not None and hasattr(engine, "_annotate_roles_and_priorities"):
+                try:
+                    for sp in units:
+                        sp.is_primary_carry = False
+                        sp.is_main_tank = False
+                    engine._annotate_roles_and_priorities(units, target_comp=comp)
+                except Exception:
+                    pass
+
+            plan = engine.solve_board(
+                units,
+                target_comp=comp,
+                directives=directives,
+                live_players=live_players,
+                visual_enemy_side=enemy_side,
+                mirror_side=mirror_side,
+                anti_aoe_spread=anti_aoe_spread,
+                stability_weight=1.8 if board_state else 0.0,
+            )
+            # Audit Fix C1: PositioningPlan exposes `assignments` (and keep `board_map` compatibility)
+            bmap = getattr(plan, "assignments", None)
+            if not isinstance(bmap, dict) or (not bmap and units):
+                bmap = getattr(plan, "board_map", None)
+            if isinstance(bmap, dict) and (bmap or not units):
+                board_res = dict(bmap)
+                # Ensure 180-deg enemy_side Main Tank counter-shift (enemy left -> OUR right col 4; right -> col 2)
+                # whenever no conflicting positioning directive / isolation / solo Gargoyle override applies.
+                if (
+                    enemy_side in ("left", "right")
+                    and not (
+                        directives
+                        and (
+                            directives.solo_plate
+                            or directives.twin_guardians
+                            or directives.strange_duet
+                            or exiles_active
+                        )
+                    )
+                ):
+                    pref_col = 4 if enemy_side == "left" else 2
+                    front = [(rc, ck) for rc, ck in board_res.items() if rc[0] == 0]
+                    if front:
+                        comp_items_k = {
+                            normalize_champ_key(k)
+                            for k, v in ((comp.items if comp else {}) or {}).items()
+                            if normalize_champ_key(k) and v
+                        }
+                        spec_by_key = {normalize_champ_key(getattr(sp, "key", "")): sp for sp in units}
+
+                        def _rank_tank(item: Tuple[Tuple[int, int], str]) -> Tuple[int, int, int, int]:
+                            ck_t = normalize_champ_key(item[1])
+                            sp_t = spec_by_key.get(ck_t)
+                            ch_t = db.champions.get(ck_t) if (db is not None and getattr(db, "champions", None)) else None
+                            role_t = str(getattr(sp_t, "role", "") or (ch_t.role if ch_t else "")).lower()
+                            cost_t = int(getattr(sp_t, "cost", 0) or (ch_t.cost if ch_t else 1))
+                            return (
+                                1 if getattr(sp_t, "is_main_tank", False) else 0,
+                                1 if ck_t in comp_items_k else 0,
+                                1 if role_t == "tank" else 0,
+                                cost_t,
+                            )
+
+                        front.sort(key=_rank_tank, reverse=True)
+                        main_rc, main_ck = front[0]
+                        target_rc = (0, pref_col)
+                        if main_rc != target_rc:
+                            sp_m = spec_by_key.get(normalize_champ_key(main_ck))
+                            m_items = {
+                                ItemCraftPlanner._base_bis_key(str(it))
+                                for it in (getattr(sp_m, "items", None) or ())
+                                if it
+                            }
+                            is_iso_m = (normalize_champ_key(main_ck) == "amumu") or ("hullcrusher" in m_items)
+                            is_solo_garg = (len(front) == 1) and ("gargoylestoneplate" in m_items)
+                            if not is_solo_garg:
+                                if target_rc not in board_res:
+                                    adj_conflict = is_iso_m and any(
+                                        (0, pref_col + dc) in board_res and (0, pref_col + dc) != main_rc
+                                        for dc in (-1, 1)
+                                    )
+                                    if not adj_conflict:
+                                        del board_res[main_rc]
+                                        board_res[target_rc] = main_ck
+                                else:
+                                    other_ck = board_res[target_rc]
+                                    sp_o = spec_by_key.get(normalize_champ_key(other_ck))
+                                    o_items = {
+                                        ItemCraftPlanner._base_bis_key(str(it))
+                                        for it in (getattr(sp_o, "items", None) or ())
+                                        if it
+                                    }
+                                    is_iso_o = (normalize_champ_key(other_ck) == "amumu") or ("hullcrusher" in o_items)
+                                    if not is_iso_m and not is_iso_o:
+                                        board_res[target_rc] = main_ck
+                                        board_res[main_rc] = other_ck
+                return board_res
+    except Exception:
+        pass
+
+    # Graceful legacy fallback when PositioningEngine is unavailable
+    if comp is None:
+        return {}
     comp_items_norm: Dict[str, List[str]] = {
         normalize_champ_key(k): [ItemCraftPlanner._base_bis_key(str(x)) for x in (v or []) if x]
         for k, v in ((comp.items or {}).items())
@@ -4421,12 +5090,36 @@ def build_counter_positioning(
 
     frontline_keys = {ck for ck in comp.champs if is_frontline_champ(ck, db, items=_champ_items(ck))}
     if comp.positioning:
-        board = assign_unique_board_slots(
-            comp.positioning,
-            comp.champs,
-            mirror_side=mirror_side,
-            frontline_keys=frontline_keys,
-        )
+        try:
+            board = assign_unique_board_slots(
+                comp.positioning,
+                comp.champs,
+                mirror_side=mirror_side,
+                frontline_keys=frontline_keys,
+                db=db,
+            )
+        except TypeError:
+            try:
+                board = assign_unique_board_slots(
+                    comp.positioning,
+                    comp.champs,
+                    mirror_side=mirror_side,
+                    frontline_keys=frontline_keys,
+                )
+            except TypeError:
+                try:
+                    board = assign_unique_board_slots(
+                        comp.positioning,
+                        comp.champs,
+                        mirror_side=mirror_side,
+                        db=db,
+                    )
+                except TypeError:
+                    board = assign_unique_board_slots(
+                        comp.positioning,
+                        comp.champs,
+                        mirror_side=mirror_side,
+                    )
         # If range-extender turned a non-tank melee into backline, pull them off Row 0/1 to backline
         for rc, ck in list(board.items()):
             if rc[0] <= 1 and ck not in frontline_keys and (set(_champ_items(ck)) & RANGE_EXTENDER_ITEMS):
@@ -4475,6 +5168,29 @@ def build_counter_positioning(
                     del board[mc_rc]
                 board[(3, 6)] = mc_ck
 
+    # Solo Plate: keep 1 main tank solo on Row 0 at (0, 3); overflow frontline shifts to Row 1
+    if directives and directives.solo_plate and not directives.twin_guardians:
+        row0 = [(rc, ck) for rc, ck in board.items() if rc[0] == 0]
+        if row0:
+            row0.sort(
+                key=lambda x: (
+                    1 if "gargoylestoneplate" in set(_champ_items(x[1])) else 0,
+                    _has_comp_bis(x[1]),
+                    1 if _role(x[1]) == "tank" else 0,
+                    _cost(x[1]),
+                ),
+                reverse=True,
+            )
+            solo_rc, solo_ck = row0[0]
+            for ov_rc, ov_ck in row0[1:]:
+                dst = next(((r, c) for r in (1, 2) for c in (3, 2, 4, 1, 5, 0, 6) if (r, c) not in board), None)
+                if dst is not None:
+                    del board[ov_rc]
+                    board[dst] = ov_ck
+            if solo_rc != (0, 3) and (0, 3) not in board:
+                del board[solo_rc]
+                board[(0, 3)] = solo_ck
+
     # Twin Guardians: at most 2 Main Tanks on Row 0; overflow tanks shift to Row 1
     if directives and directives.twin_guardians:
         row0 = [(rc, ck) for rc, ck in board.items() if rc[0] == 0]
@@ -4487,7 +5203,7 @@ def build_counter_positioning(
                     board[dst] = ov_ck
 
     # Ionic Spark / Evenshroud (spectralgauntlet) holder priority at center frontline (0, 3)
-    if not (directives and directives.exiles):
+    if not exiles_active:
         aura_holders = [
             (rc, ck) for rc, ck in board.items()
             if rc[0] in (0, 1) and bool({"ionicspark", "spectralgauntlet"} & set(_champ_items(ck)))
@@ -4496,18 +5212,20 @@ def build_counter_positioning(
             aura_holders.sort(key=lambda x: (1 if x[0][0] == 0 else 0, _has_comp_bis(x[1]), _cost(x[1])), reverse=True)
             a_rc, a_ck = aura_holders[0]
             if a_rc != (0, 3):
-                # Respect Twin Guardians cap if pulling from Row 1 onto Row 0
+                # Respect Twin Guardians / Solo Plate cap if pulling from Row 1 onto Row 0
                 row0_count = sum(1 for rc in board if rc[0] == 0)
                 if (0, 3) in board:
                     board[a_rc] = board[(0, 3)]
                     board[(0, 3)] = a_ck
-                elif not (directives and directives.twin_guardians and a_rc[0] != 0 and row0_count >= 2):
+                elif not (directives and directives.twin_guardians and a_rc[0] != 0 and row0_count >= 2) and not (
+                    directives and directives.solo_plate and a_rc[0] != 0 and row0_count >= 1
+                ):
                     del board[a_rc]
                     board[(0, 3)] = a_ck
 
     # Hullcrusher / Amumu / Exiles: isolated spacing on Row 0 [0, 2, 4, 6]
     iso_row0_units = [(rc, ck) for rc, ck in board.items() if rc[0] == 0 and _is_isolated_tank(ck)]
-    if directives and directives.exiles:
+    if exiles_active:
         row0_all = [(rc, ck) for rc, ck in board.items() if rc[0] == 0]
         if row0_all:
             iso_cols = [2, 4, 0, 6]
@@ -4528,7 +5246,7 @@ def build_counter_positioning(
         if 2 <= len(row3_all) <= 4:
             has_adj_r3 = any((3, rc[1] + 1) in board for rc, _ in row3_all)
             if has_adj_r3:
-                r3_cols = [6, 4, 2, 0] if (directives.its_me_baby or mirror_side) else [0, 2, 4, 6]
+                r3_cols = [6, 4, 2, 0] if ((directives and directives.its_me_baby) or mirror_side) else [0, 2, 4, 6]
                 row3_all.sort(key=lambda x: (_has_comp_bis(x[1]), _cost(x[1])), reverse=True)
                 for old_rc, _ in row3_all:
                     del board[old_rc]
@@ -4597,7 +5315,7 @@ def build_counter_positioning(
 
     # Frontline Main Tank counter-shift toward enemy carry landing side (180° rotated TFT board!)
     # enemy_side == "left" -> enemy carry lands on OUR RIGHT -> Main Tank at col 4; "right" -> col 2!
-    if enemy_side in ("left", "right"):
+    if enemy_side in ("left", "right") and not (directives and directives.solo_plate):
         pref_col = 4 if enemy_side == "left" else 2
         front = [(rc, ck) for rc, ck in board.items() if rc[0] == 0]
         if front:
@@ -4614,7 +5332,7 @@ def build_counter_positioning(
             if main_rc != target_rc:
                 if target_rc not in board:
                     adj_conflict = (
-                        (bool(directives and directives.exiles) or _is_isolated_tank(main_ck))
+                        (exiles_active or _is_isolated_tank(main_ck))
                         and any((0, pref_col + dc) in board and (0, pref_col + dc) != main_rc for dc in (-1, 1))
                     )
                     if not adj_conflict:
@@ -4636,44 +5354,159 @@ def plan_carousel_orbit(
     obstacles_xy: List[Tuple[int, int]],
     scale: float = 1.0,
     apply_lead: bool = True,
+    omega: float = -0.33,
+    tactician_speed: Optional[float] = None,
+    ring_radii: Optional[Tuple[float, float]] = None,
+    prev_orbit_dir: int = 0,
+    latency_s: float = 0.08,
 ) -> Tuple[str, Tuple[int, int]]:
-    """2-phase collision-avoidance Carousel navigator ('orbit' outer ring vs direct 'grab' with CCW motion-lead)."""
-    cx, cy = center_xy
-    tx, ty = tactician_xy
-    gx, gy = target_xy
-    rx_safe = 348.0 * scale
-    ry_safe = 248.0 * scale
+    """Exact-TOF intercept & dynamic swept-time collision-avoidance Carousel navigator ('orbit' | 'grab')."""
+    cx, cy = float(center_xy[0]), float(center_xy[1])
+    tx, ty = float(tactician_xy[0]), float(tactician_xy[1])
+    gx, gy = float(target_xy[0]), float(target_xy[1])
+    s = max(0.25, float(scale or 1.0))
 
-    ang_t = math.atan2((ty - cy) / max(1.0, ry_safe), (tx - cx) / max(1.0, rx_safe))
-    ang_g = math.atan2((gy - cy) / max(1.0, ry_safe), (gx - cx) / max(1.0, rx_safe))
-    diff = (ang_g - ang_t + math.pi) % (2 * math.pi) - math.pi
+    if ring_radii is not None and len(ring_radii) == 2 and ring_radii[0] > 1.0 and ring_radii[1] > 1.0:
+        rx = float(ring_radii[0])
+        ry = float(ring_radii[1])
+    else:
+        rx = 245.0 * s
+        ry = 172.0 * s
 
-    # Check if any obstacle unit lies within 76*scale px of straight path
-    blocked = False
-    dx, dy = gx - tx, gy - ty
-    seg_len_sq = max(1.0, float(dx * dx + dy * dy))
-    for ox, oy in obstacles_xy:
-        t = max(0.0, min(1.0, ((ox - tx) * dx + (oy - ty) * dy) / seg_len_sq))
-        px, py = tx + t * dx, ty + t * dy
-        if math.hypot(ox - px, oy - py) < 76.0 * scale:
-            blocked = True
-            break
+    aspect = max(0.35, min(1.5, ry / max(1.0, rx)))
+    v_tac = (
+        float(tactician_speed)
+        if (tactician_speed is not None and float(tactician_speed) > 1.0)
+        else (310.0 * s)
+    )
+    lat = max(0.0, float(latency_s))
+    w = float(omega)
 
-    if abs(diff) > 0.85 or blocked:
-        step_ang = ang_t + (0.45 if diff >= 0 else -0.45)
-        wp = (int(cx + math.cos(step_ang) * rx_safe), int(cy + math.sin(step_ang) * ry_safe))
-        return "orbit", wp
+    def _world_dist(p1: Tuple[float, float], p2: Tuple[float, float]) -> float:
+        dx = p1[0] - p2[0]
+        dy = (p1[1] - p2[1]) / aspect
+        return math.hypot(dx, dy)
+
+    def _wrap_angle(ang: float) -> float:
+        return (ang + math.pi) % (2.0 * math.pi) - math.pi
+
+    # Elliptical normalized polar coordinates on champion ring (rx, ry)
+    tx_n, ty_n = (tx - cx) / rx, (ty - cy) / ry
+    r_norm_t = math.hypot(tx_n, ty_n)
+    theta_t = math.atan2(ty_n, tx_n)
+
+    gx_n, gy_n = (gx - cx) / rx, (gy - cy) / ry
+    rho_g = math.hypot(gx_n, gy_n)
+    theta_g = math.atan2(gy_n, gx_n)
+
+    # 1) 3-iteration Exact Time-of-Flight (TOF) Intercept
+    t_star = max(0.05, min(1.80, _world_dist((tx, ty), (gx, gy)) / v_tac + lat))
     if apply_lead:
-        # Apply -0.18 rad perspective-elliptical CCW motion-lead around carousel center to stay on the oval ring
-        theta = -0.18
-        c, s = math.cos(theta), math.sin(theta)
-        aspect = 172.0 / 245.0
-        vx, vy = float(gx - cx), float(gy - cy)
-        lx = vx * c - (vy / aspect) * s
-        ly = (vx * aspect) * s + vy * c
-        lead_xy = (
-            int(round(cx + lx)),
-            int(round(cy + ly)),
+        theta_lead = theta_g
+        p_lead = (gx, gy)
+        for _ in range(3):
+            theta_lead = theta_g + w * t_star
+            p_lead = (
+                cx + 0.94 * rho_g * rx * math.cos(theta_lead),
+                cy + 0.94 * rho_g * ry * math.sin(theta_lead),
+            )
+            t_star = max(0.05, min(1.80, _world_dist(p_lead, (tx, ty)) / v_tac + lat))
+        grab_wp = (int(round(p_lead[0])), int(round(p_lead[1])))
+    else:
+        theta_lead = theta_g
+        p_lead = (gx, gy)
+        grab_wp = (int(round(gx)), int(round(gy)))
+
+    # Precompute obstacle elliptical polar coordinates
+    obs_polar: List[Tuple[float, float]] = []
+    for ox, oy in (obstacles_xy or []):
+        ox_n = (float(ox) - cx) / rx
+        oy_n = (float(oy) - cy) / ry
+        obs_polar.append((math.hypot(ox_n, oy_n), math.atan2(oy_n, ox_n)))
+
+    # 2) 7-Sample Dynamic Swept-Time Perspective-Corrected Obstacle Clearance
+    _samples_u = (0.15, 0.30, 0.45, 0.60, 0.75, 0.90, 1.00)
+
+    def _min_swept_clearance(
+        p0: Tuple[float, float],
+        p1: Tuple[float, float],
+        travel_t: float,
+    ) -> float:
+        if not obs_polar:
+            return 1e9
+        min_d = 1e9
+        for u in _samples_u:
+            px = p0[0] + u * (p1[0] - p0[0])
+            py = p0[1] + u * (p1[1] - p0[1])
+            dt = u * travel_t
+            for rho_j, theta_j in obs_polar:
+                ang_u = theta_j + w * dt
+                ox_u = cx + rho_j * rx * math.cos(ang_u)
+                oy_u = cy + rho_j * ry * math.sin(ang_u)
+                d = _world_dist((px, py), (ox_u, oy_u))
+                if d < min_d:
+                    min_d = d
+        return min_d
+
+    # 3) Clear-to-Grab check
+    ang_diff_lead = _wrap_angle(theta_lead - theta_t)
+    min_d = _min_swept_clearance((tx, ty), p_lead, t_star)
+    if min_d >= 68.0 * s and (r_norm_t < 0.82 or abs(ang_diff_lead) <= 0.52):
+        return "grab", grab_wp
+
+    # 4) Inner-Ring Safe Wait / Orbit (NEVER click outward across the ring of champions!)
+    if r_norm_t < 0.82:
+        rx_in = 0.42 * rx
+        ry_in = 0.42 * ry
+        if r_norm_t < 0.15:
+            step_ang_in = theta_lead
+        else:
+            step_ang_in = theta_t + max(-0.55, min(0.55, ang_diff_lead))
+        wp_in = (
+            int(round(cx + rx_in * math.cos(step_ang_in))),
+            int(round(cy + ry_in * math.sin(step_ang_in))),
         )
-        return "grab", lead_xy
-    return "grab", target_xy
+        return "orbit", wp_in
+
+    # 5) Time-Optimal Outer-Ring Orbit (exact rendezvous T_+ vs T_-, head-on preference + 0.20s hysteresis)
+    rx_out = 1.40 * rx
+    ry_out = 1.40 * ry
+    omega_tac = v_tac / max(1.0, rx_out)
+
+    delta_pos = (theta_g - theta_t) % (2.0 * math.pi)
+    delta_neg = (theta_t - theta_g) % (2.0 * math.pi)
+    rate_pos = omega_tac - w
+    rate_neg = omega_tac + w
+    t_pos = (delta_pos / rate_pos) if rate_pos > 1e-6 else float("inf")
+    t_neg = (delta_neg / rate_neg) if rate_neg > 1e-6 else float("inf")
+
+    if prev_orbit_dir > 0:
+        orbit_dir = 1 if t_pos <= t_neg + 0.20 else -1
+    elif prev_orbit_dir < 0:
+        orbit_dir = -1 if t_neg <= t_pos + 0.20 else 1
+    else:
+        if abs(t_pos - t_neg) <= 1e-6:
+            orbit_dir = 1 if w <= 0.0 else -1
+        else:
+            orbit_dir = 1 if t_pos < t_neg else -1
+
+    step_ang_out = theta_t + orbit_dir * 0.45
+    wp_out = (cx + rx_out * math.cos(step_ang_out), cy + ry_out * math.sin(step_ang_out))
+    t_chord = max(0.05, min(1.50, _world_dist((tx, ty), wp_out) / v_tac + lat))
+    chord_clear = _min_swept_clearance((tx, ty), wp_out, t_chord)
+
+    if chord_clear < 62.0 * s:
+        if r_norm_t < 1.24:
+            # Step radially outward first before orbiting so chord never clips champion ring
+            wp_rad = (cx + rx_out * math.cos(theta_t), cy + ry_out * math.sin(theta_t))
+            return "orbit", (int(round(wp_rad[0])), int(round(wp_rad[1])))
+        # Already on outer ring: try shorter step at wider radius vs radial escape, choose safer
+        wp_wide = (
+            cx + 1.46 * rx * math.cos(theta_t + orbit_dir * 0.28),
+            cy + 1.46 * ry * math.sin(theta_t + orbit_dir * 0.28),
+        )
+        t_wide = max(0.05, min(1.50, _world_dist((tx, ty), wp_wide) / v_tac + lat))
+        if _min_swept_clearance((tx, ty), wp_wide, t_wide) >= chord_clear:
+            wp_out = wp_wide
+
+    return "orbit", (int(round(wp_out[0])), int(round(wp_out[1])))

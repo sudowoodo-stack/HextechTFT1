@@ -69,6 +69,8 @@ class ClosedLoopExecutor:
         shadow_only: bool = True,
         cooldown_seconds: float = 5.0,
         max_failures_before_cooldown: int = 3,
+        event_stream: Any = None,
+        event_poll_fn: Optional[Callable[[], Any]] = None,
     ) -> None:
         self.controller = controller
         self.grounder = grounder
@@ -80,6 +82,8 @@ class ClosedLoopExecutor:
         self.shadow_only = bool(shadow_only)
         self.cooldown_seconds = float(cooldown_seconds)
         self.max_failures_before_cooldown = int(max_failures_before_cooldown)
+        self.event_stream = event_stream
+        self._event_poll_fn = event_poll_fn
 
         self._max_board_override: Optional[int] = None
         self._max_board_override_lvl: int = 0
@@ -143,13 +147,30 @@ class ClosedLoopExecutor:
             self._bench_full_until = 0.0
             self._bench_full_miss_streak = 0
 
-    def get_swap_cooldown_pairs(self, now: Optional[float] = None) -> set[Tuple[Tuple[int, int], Tuple[int, int]]]:
+    def get_swap_cooldown_pairs(self, now: Optional[float] = None) -> Set[Tuple[Tuple[int, int], Tuple[int, int]]]:
         """Return currently active recently-swapped hex pairs to suppress ping-pong swaps."""
         t = time.time() if now is None else now
         expired = [k for k, exp in self._swap_cooldowns.items() if t >= exp]
         for k in expired:
             del self._swap_cooldowns[k]
         return set(self._swap_cooldowns.keys())
+
+    def get_active_swap_cooldowns(self, now: Optional[float] = None) -> Set[Tuple[Tuple[int, int], Tuple[int, int]]]:
+        """Alias returning active swap cooldown pairs for PositioningEngine.plan_next_swap()."""
+        return self.get_swap_cooldown_pairs(now=now)
+
+    def _poll_event_stream(self) -> None:
+        if self._event_poll_fn is not None:
+            try:
+                self._event_poll_fn()
+                return
+            except Exception:
+                pass
+        if self.event_stream is not None and callable(getattr(self.event_stream, "poll", None)):
+            try:
+                self.event_stream.poll()
+            except Exception:
+                pass
 
     def get_swap_cooldown_champs(self, now: Optional[float] = None) -> Set[str]:
         """Return currently active recently-swapped champion keys to suppress per-round board shuffling."""
@@ -180,9 +201,23 @@ class ClosedLoopExecutor:
         self._cooldowns.clear()
         self.history.clear()
 
+    @staticmethod
+    def _is_carousel_signature(signature: str) -> bool:
+        return str(signature or "").startswith(ActionType.CAROUSEL_MOVE.value)
+
+    def _effective_cooldown_s(self, signature: str) -> float:
+        if self._is_carousel_signature(signature):
+            return min(0.25, self.cooldown_seconds)
+        return self.cooldown_seconds
+
     def is_in_cooldown(self, signature: str, now: Optional[float] = None) -> bool:
         t = time.time() if now is None else now
         exp = self._cooldowns.get(signature, 0.0)
+        if exp > 0.0 and self._is_carousel_signature(signature):
+            max_exp = t + min(0.25, self.cooldown_seconds)
+            if exp > max_exp:
+                exp = max_exp
+                self._cooldowns[signature] = exp
         if t < exp:
             return True
         if signature in self._cooldowns:
@@ -194,7 +229,7 @@ class ClosedLoopExecutor:
         t = time.time() if now is None else now
         cnt = self._fail_counts.get(signature, 0) + 1
         if cnt >= self.max_failures_before_cooldown:
-            self._cooldowns[signature] = t + self.cooldown_seconds
+            self._cooldowns[signature] = t + self._effective_cooldown_s(signature)
             self._fail_counts[signature] = 0
             return True
         self._fail_counts[signature] = cnt
@@ -333,12 +368,14 @@ class ClosedLoopExecutor:
 
         # 1) Anti-Loop Watchdog gate
         if self.is_in_cooldown(sig):
+            eff_cd = self._effective_cooldown_s(sig)
+            cd_txt = f"{eff_cd:.2f}s" if eff_cd < 1.0 else f"{eff_cd:.0f}s"
             return self._record_history(
                 ActionResult(
                     action=action,
                     status="cooldown",
                     verified=False,
-                    detail=f"Tạm khóa {self.cooldown_seconds:.0f}s (Anti-Loop Watchdog)",
+                    detail=f"Tạm khóa {cd_txt} (Anti-Loop Watchdog)",
                     latency_ms=int((time.perf_counter() - t0) * 1000),
                 )
             )
@@ -760,6 +797,14 @@ class ClosedLoopExecutor:
                 orb_verify_rect = [rx0, ry0, rx1 - rx0, ry1 - ry0]
                 pre_orb_img = self._grab_rect(orb_verify_rect)
 
+        # Capture pre-action TFT.log cursor drag timestamp for zero-overhead drag verification
+        pre_drag_ts: float = 0.0
+        if self.event_stream is not None and action.action_type in (
+            ActionType.SWAP_BOARD_UNITS,
+            ActionType.DEPLOY_BENCH_TO_BOARD,
+        ):
+            pre_drag_ts = float(getattr(self.event_stream, "last_drag_ts", 0.0) or 0.0)
+
         # 6) Dispatch symbolic action to TFTActionController
         dispatched, dispatch_detail = self._dispatch(action, win)
         if not dispatched:
@@ -862,6 +907,7 @@ class ClosedLoopExecutor:
             pre_deploy_dst_img=pre_deploy_dst_img,
             deploy_dst_rect=deploy_dst_rect,
             pre_lock_state=pre_lock_state,
+            pre_drag_ts=pre_drag_ts,
         )
         triggered = False
         if verified:
@@ -937,21 +983,24 @@ class ClosedLoopExecutor:
                     expected_pair_keys.add((r, min(col, 6 - col)))
             expected_pairs = len(expected_pair_keys)
             swaps = c.mirror_board_units(occ, b_hexes)
-            swapped_pairs = list(getattr(c, "last_mirrored_pairs", []) or [])
+            mirrored_pairs = list(getattr(c, "last_mirrored_pairs", []) or [])
             try:
                 c.last_mirrored_pairs = []
             except Exception:
                 pass
-            if swapped_pairs:
-                for src_rc, dst_rc in swapped_pairs:
-                    self.state.move_unit(
-                        ("board", (int(src_rc[0]), int(src_rc[1]))),
-                        ("board", (int(dst_rc[0]), int(dst_rc[1]))),
-                    )
-                if expected_pairs > 0 and len(swapped_pairs) < expected_pairs:
-                    return False, f"Lật cánh dở dang ({len(swapped_pairs)}/{expected_pairs} cặp)"
-                return True, f"Lật cánh {len(swapped_pairs)} cặp tướng"
             if swaps > 0:
+                if mirrored_pairs:
+                    try:
+                        self.state.mirror_board_state(pairs=mirrored_pairs)
+                    except TypeError:
+                        for src_rc, dst_rc in mirrored_pairs:
+                            self.state.move_unit(
+                                ("board", (int(src_rc[0]), int(src_rc[1]))),
+                                ("board", (int(dst_rc[0]), int(dst_rc[1]))),
+                            )
+                    if expected_pairs > 0 and len(mirrored_pairs) < expected_pairs:
+                        return False, f"Lật cánh dở dang ({len(mirrored_pairs)}/{expected_pairs} cặp)"
+                    return True, f"Lật cánh {len(mirrored_pairs)} cặp tướng"
                 self.state.mirror_board_state()
                 return True, f"Lật cánh {swaps} cặp tướng"
             return False, "Không thể lật cánh đội hình"
@@ -1050,6 +1099,7 @@ class ClosedLoopExecutor:
         pre_deploy_dst_img: Optional[np.ndarray] = None,
         deploy_dst_rect: Optional[List[int]] = None,
         pre_lock_state: Optional[bool] = None,
+        pre_drag_ts: float = 0.0,
     ) -> Tuple[bool, str]:
         at = action.action_type
         p = action.params
@@ -1110,16 +1160,36 @@ class ClosedLoopExecutor:
                 self.state.record_buy(ck)
             return True, f"Đã xác minh mua {ck or f'ô {slot_idx + 1}'}"
 
-        # Verify DEPLOY_BENCH_TO_BOARD via green HP bar count increase (3 x 90ms poll + TTL-scoped override) or 64x64 swap patch diff
+        # Verify DEPLOY_BENCH_TO_BOARD via green HP bar count increase + ETFTCursorStyle::Drag corroboration or 64x64 swap patch diff
         if at == ActionType.DEPLOY_BENCH_TO_BOARD:
             b_idx = int(p.get("bench_idx", 0))
             rc = (int(p.get("row", 0)), int(p.get("col", 0)))
             is_swap = f"{rc[0]},{rc[1]}" in (self.state.to_dict().get("board") or {})
+            drag_track_active = bool(
+                self.event_stream is not None
+                and bool(getattr(self.event_stream, "in_match", False))
+                and pre_drag_ts > 0.0
+            )
+            if is_swap and drag_track_active:
+                drag_seen = float(getattr(self.event_stream, "last_drag_ts", 0.0) or 0.0) > pre_drag_ts
+                if not drag_seen:
+                    for _ in range(2):
+                        time.sleep(0.045)
+                        self._poll_event_stream()
+                        if float(getattr(self.event_stream, "last_drag_ts", 0.0) or 0.0) > pre_drag_ts:
+                            drag_seen = True
+                            break
+                if not drag_seen:
+                    return False, "TFT.log không ghi nhận sự kiện kéo chuột khi thay tướng (drag trượt) — giữ nguyên vị trí"
             if self._grab_fn is not None and win.get("found"):
                 if not is_swap and pre_board_count is not None:
                     increased = False
                     last_count = pre_board_count
                     valid_polls = 0
+                    drag_seen = bool(
+                        drag_track_active
+                        and float(getattr(self.event_stream, "last_drag_ts", 0.0) or 0.0) > pre_drag_ts
+                    )
                     for _ in range(3):
                         time.sleep(0.090)
                         b_img = self._grab_rect(win.get("board_scan_rect"))
@@ -1129,9 +1199,18 @@ class ClosedLoopExecutor:
                             if last_count > pre_board_count:
                                 increased = True
                                 break
+                        if drag_track_active and not drag_seen:
+                            self._poll_event_stream()
+                            if float(getattr(self.event_stream, "last_drag_ts", 0.0) or 0.0) > pre_drag_ts:
+                                drag_seen = True
                     if not increased:
                         if valid_polls == 0:
                             return False, "Không chụp được ảnh sân đấu sau khi kéo tướng (valid_polls=0)"
+                        if pre_board_count == 0:
+                            # Never clamp max_board_override=1 for 8s on transiently empty post-combat frames!
+                            return False, f"Chưa thấy thanh máu tướng trên sân ({last_count}) sau giao tranh — không khóa max_board"
+                        if drag_track_active and not drag_seen:
+                            return False, "TFT.log không ghi nhận sự kiện kéo tướng từ Bench (drag trượt)"
                         if last_count >= max(1, pre_board_count):
                             with self.state._lock:
                                 tracked_board_n = len(self.state.board)
@@ -1380,6 +1459,21 @@ class ClosedLoopExecutor:
             src_rc = (int(p.get("src_row", 0)), int(p.get("src_col", 0)))
             dst_rc = (int(p.get("dst_row", 0)), int(p.get("dst_col", 0)))
             ck_sw = str(p.get("champ_key") or "").strip().lower()
+            if (
+                self.event_stream is not None
+                and bool(getattr(self.event_stream, "in_match", False))
+                and pre_drag_ts > 0.0
+            ):
+                drag_seen = float(getattr(self.event_stream, "last_drag_ts", 0.0) or 0.0) > pre_drag_ts
+                if not drag_seen:
+                    for _ in range(2):
+                        time.sleep(0.045)
+                        self._poll_event_stream()
+                        if float(getattr(self.event_stream, "last_drag_ts", 0.0) or 0.0) > pre_drag_ts:
+                            drag_seen = True
+                            break
+                if not drag_seen:
+                    return False, "TFT.log không ghi nhận sự kiện kéo chuột (drag trượt) — giữ nguyên vị trí"
             if self._grab_fn is not None and win.get("found"):
                 sc_sw = max(0.35, float(win.get("scale") or 1.0))
                 b_rect = win.get("board_scan_rect")

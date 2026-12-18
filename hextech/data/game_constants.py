@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import math
 import re
 import unicodedata
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, FrozenSet, List, Optional, Set, Tuple
 
 # Official TFT Set 19 pool counts per champion cost tier
 POOL_SIZES: Dict[int, int] = {
@@ -196,6 +197,60 @@ ORNN_ARTIFACTS: List[Dict[str, str]] = [
 ]
 _ORNN_ARTIFACT_KEYS = {a["key"] for a in ORNN_ARTIFACTS}
 
+# All 33 Set 19 Artifact keys + legacy/alias ORNN_ARTIFACTS keys for reliable power scoring
+ARTIFACT_ITEM_KEYS: FrozenSet[str] = frozenset({
+    # All 33 Set 19 Artifact keys
+    "aegisofdawn",
+    "aegisofdusk",
+    "artifactstatikkshiv",
+    "blightingjewel",
+    "cappajuice",
+    "dawncore",
+    "deathsdefiance",
+    "eternalpact",
+    "fishbones",
+    "forbiddenidol",
+    "gamblersblade",
+    "goldcollector",
+    "hellfirehatchet",
+    "horizonfocus",
+    "hullcrusher",
+    "infinityforce",
+    "lichbane",
+    "lightshieldcrest",
+    "ludenstempest",
+    "manazane",
+    "mittens",
+    "mogulsmail",
+    "navoriflickerblade",
+    "rapidfirecannon",
+    "seekersarmguard",
+    "silvermeredawn",
+    "snipersfocus",
+    "talismanofascension",
+    "theindomitable",
+    "titanichydra",
+    "voidgauntlet",
+    "witsend",
+    "zhonyasparadox",
+    # Legacy / canonical alias ORNN_ARTIFACTS keys
+    "trinityforce",
+    "ludensecho",
+    "eternalwinter",
+    "animavisage",
+    "witend",
+    "obsidiancleaver",
+    "randuinsomen",
+    "diamondhands",
+    "suspicioustrenchcoat",
+    "corruptedvampiricscepter",
+    "prowlersclaw",
+    "unendingdespair",
+    "innervatinglocket",
+    "spectralcutlass",
+    "flickerblade",
+})
+
 ITEM_VI_NAMES: Dict[str, str] = {
     **BASE_COMPONENTS_VI,
     **{v[0]: v[1] for v in CRAFT_RECIPES.values()},
@@ -209,6 +264,7 @@ ITEM_VI_NAMES: Dict[str, str] = {
     "ludenstempest": "Vọng Âm Luden",
     "navoriflickerblade": "Đao Chớp",
     "witend": "Đao Tím",
+    "artifactstatikkshiv": "Dao Điện Statikk",
     "magneticremover": "Nam Châm Ma Thuật",
     "reforger": "Búa Rèn",
     "championduplicator": "Máy Nhân Bản Lớn (1-5v)",
@@ -349,6 +405,7 @@ TACTICIAN_ITEMS: Set[str] = {
 }
 
 
+@lru_cache(maxsize=2048)
 def strip_accents(text: str) -> str:
     if not text:
         return ""
@@ -357,6 +414,7 @@ def strip_accents(text: str) -> str:
     return "".join(ch for ch in nfkd if not unicodedata.combining(ch))
 
 
+@lru_cache(maxsize=2048)
 def normalize_champ_key(raw: str) -> str:
     """Normalize any Riot/MetaTFT/filename champion ID to canonical lowercase key.
 
@@ -408,16 +466,27 @@ def normalize_champ_key(raw: str) -> str:
     return aliases.get(s, s)
 
 
+@lru_cache(maxsize=2048)
 def normalize_item_key(raw: str) -> str:
     """Normalize Riot/MetaTFT item apiName to canonical lowercase key."""
     if not raw:
         return ""
     s = str(raw).strip()
     s = re.sub(r"\.(png|jpg|bin|webp)$", "", s, flags=re.I)
-    s = re.sub(r"^(?:DA_Component_|DA_Item_|DA_Consumable_|DA_|TFT\d*_Item_|TFT_Item_|Component_|Consumable_)", "", s, flags=re.I)
+    s = re.sub(
+        r"^(?:DA_Component_|DA_Item_|DA_Consumable_|DA_|TFT\d*_Item_|TFT_Item_|Component_|Consumable_)",
+        "",
+        s,
+        flags=re.I,
+    )
     s = strip_accents(s).lower()
     s = re.sub(r"[^a-z0-9]", "", s)
-    if s.startswith("artifact") and len(s) > 8 and s != "artifactanvil" and not s.endswith("anvil"):
+    if (
+        s.startswith("artifact")
+        and len(s) > 8
+        and s not in ("artifactanvil", "artifactstatikkshiv")
+        and not s.endswith("anvil")
+    ):
         s = s[8:]
     aliases = {
         "powergauntlet": "strikersflail",
@@ -429,6 +498,8 @@ def normalize_item_key(raw: str) -> str:
         "edgeofnight": "guardianangel",
         "handofjustice": "unstableconcoction",
         "evenshroud": "spectralgauntlet",
+        "spectralgauntletradiant": "evenshroudradiant",
+        "radiantevenshroud": "evenshroudradiant",
         "nightharvester": "steadfastheart",
         "infinityforce": "trinityforce",
         "ludenstempest": "ludensecho",
@@ -455,7 +526,7 @@ def classify_item_power(api_name: str) -> float:
     if "radiant" in s:
         return 34.0
     norm = normalize_item_key(s)
-    if "artifact" in s or "ornn" in s or norm in _ORNN_ARTIFACT_KEYS:
+    if "artifact" in s or "ornn" in s or norm in ARTIFACT_ITEM_KEYS or norm in _ORNN_ARTIFACT_KEYS:
         return 27.0
     if "tactician" in s:
         return 24.0
@@ -466,23 +537,83 @@ def classify_item_power(api_name: str) -> float:
     return 21.5
 
 
+_ASSASSIN_DIVER_KEYS: FrozenSet[str] = frozenset({
+    "evelynn",
+    "briar",
+    "locke",
+    "akali",
+    "pyke",
+    "rakan",
+    "kayn",
+})
+
+_BACKLINE_SUPPORT_KEYS: FrozenSet[str] = frozenset({
+    "sona",
+    "lulu",
+    "janna",
+    "yuumi",
+    "bard",
+    "twistedfate",
+})
+
+
 def classify_champion_role(role_str: str, traits: List[str], attack_range: int = 1) -> str:
-    """Classify champion as 'tank' | 'ap' | 'ad' | 'bruiser'."""
+    """Classify champion as 'tank' | 'ap' | 'ad' | 'bruiser' (Set 19 melee/R2 safe)."""
     r = (role_str or "").lower()
+    rng = int(attack_range or 1)
     if "tank" in r:
         return "tank"
-    if "magic" in r or "caster" in r:
+    if "fighter" in r or "assassin" in r or "reaper" in r:
+        return "bruiser" if rng <= 2 else ("ap" if "magic" in r else "ad")
+    if rng <= 2:
+        if not r:
+            t_join = " ".join(strip_accents(t).lower() for t in (traits or []))
+            if any(w in t_join for w in ("ve si", "dung si", "ho ve", "do don", "giam sat", "bodyguard", "juggernaut", "sentinel", "warden", "bastion")):
+                return "tank"
+        return "bruiser"
+    if "magic" in r:
         return "ap"
-    if "fighter" in r or "reaper" in r or "assassin" in r:
-        return "bruiser" if attack_range <= 2 else "ad"
-    if "attack" in r or "marksman" in r or "carry" in r:
+    if "attack" in r:
         return "ad"
-    t_join = " ".join(strip_accents(t).lower() for t in traits)
-    if any(w in t_join for w in ("ve si", "dung si", "dau si", "ho ve", "do don", "giam sat", "bodyguard", "juggernaut", "bruiser", "sentinel")):
-        return "tank"
+    if "caster" in r:
+        return "ap"
+    if "marksman" in r or "carry" in r:
+        return "ad"
+    t_join = " ".join(strip_accents(t).lower() for t in (traits or []))
     if any(w in t_join for w in ("phap su", "hoc gia", "thuat su", "arcanist", "spellweaver", "mage", "evoker")):
         return "ap"
-    return "ad" if attack_range >= 3 else "bruiser"
+    return "ad" if rng >= 3 else "bruiser"
+
+
+def classify_positioning_archetype(
+    raw_role: str,
+    traits: List[str],
+    attack_range: int = 1,
+    champ_key: str = "",
+) -> str:
+    """Classify champion into a Challenger Set 19 positioning archetype.
+
+    Returns one of:
+        'tank' | 'assassin_diver' | 'bruiser' | 'midrange' | 'backline_support' | 'backline_carry'
+    """
+    r = (raw_role or "").lower()
+    rng = int(attack_range or 1)
+    ck = normalize_champ_key(champ_key)
+    if "tank" in r:
+        return "tank"
+    if not r and rng <= 1:
+        t_join = " ".join(strip_accents(t).lower() for t in (traits or []))
+        if any(w in t_join for w in ("ve si", "dung si", "ho ve", "do don", "giam sat", "bodyguard", "juggernaut", "sentinel", "warden", "bastion")):
+            return "tank"
+    if "assassin" in r or ck in _ASSASSIN_DIVER_KEYS:
+        return "assassin_diver"
+    if rng <= 1:
+        return "bruiser"
+    if rng == 2:
+        return "midrange"
+    if "support" in r or ck in _BACKLINE_SUPPORT_KEYS:
+        return "backline_support"
+    return "backline_carry"
 
 
 def calc_roll_odds(

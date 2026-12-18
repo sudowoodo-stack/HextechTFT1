@@ -31,6 +31,14 @@
   - **Lõi, Đi Chợ, Nhặt Đồ, Camera & Set-of-Marks VLM (7)**: `PICK_AUGMENT`, `REROLL_AUGMENT`, `CAROUSEL_MOVE` (nhận diện vị trí Linh Thú + vòng tròn trang bị thật với dẫn góc quỹ đạo elip ngược chiều kim đồng hồ, không click mù), `PICKUP_ORB`, `SCOUT_NEXT_BOARD`, `RETURN_HOME_BOARD`, `SOM_CLICK` (kèm Set-of-Marks grounder & VLM fallback Ollama/Gemini tùy chọn).
   - **Xoay bài tự động (`Auto-Flex Comp Pivot`)**: Tự chuyển sang bài S-Tier rộng khi bị `≥2` nhà tranh trước Stage 3-5 và chưa khóa đồ Carry.
   - Tích hợp **Phase-Gated FSM Planner**, **Closed-Loop Post-Action Verification**, **Anti-Loop Watchdog (khóa 5s sau 3 lỗi)**, nhận diện chuẩn thanh bán tướng tối màu UE 5.7 (`Sell for Xg`), hỗ trợ đa màn hình **Per-Monitor V2 DPI** (`SendInput` tọa độ ảo âm), và bảo vệ đọc OCR 2 khung hình.
+- **🎯 Động cơ Xếp Tướng Mùa 19 bậc Thách Đấu (`hextech/engine/positioning.py` — giải `<1ms`)**:
+  - Phân tích đe dọa lobby theo trọng số `next_opp_prob` (Sát thủ/Áp sát, Bắn góc, AoE), tối ưu sa bàn 28 ô bằng tiềm năng đơn vị + 2-opt từng cặp trên hình học lưới lục giác odd-r.
+  - Hỗ trợ đầy đủ 20 Lõi xếp bài Mùa 19 (`Twin Guardians`, `Solo Plate`, `Strange Duet` ghép cặp tách biệt `adj==1`, `It's Me, Baby` góc `(3,6)`, `Solo Leveling`, `Glass Cannon`, `Hold the Line`, `Boxing Lessons`, `Group Hug`, `Exiles`, `No Scout No Pivot`), hào quang trang bị (`Ionic Spark`, `Evenshroud`, `Gargoyle`, `Hullcrusher`, `Sniper's Focus`, `Randuin`, `Zeke`, `Chalice`), luật riêng từng tướng (`Amumu`, `Janna`, `Twisted Fate`, `Choreographer`), lọc triệt để dữ liệu Set 18 ghi đè, thả tướng trực tiếp vào ô tối ưu (`pick_deploy_hex`) và đổi chỗ theo chu trình nhỏ nhất (`plan_next_swap`).
+- **🎠 Động cơ Đi Chợ 8 Hz chính xác cao (`hextech/engine/carousel.py` + `scanners.py`)**:
+  - Vòng lặp Đi Chợ độc lập 8 Hz (`0.125s`, cắt riêng `carousel_arena_rect`, quét `<95ms` @ 1920×1200), nhận diện Linh Thú bất biến theo máu xuống tới **1 HP** + 7 Linh Thú địch + vòng bậc tướng `1–5v` + bong bóng đồ Stage 5+ (Ấn, Tạo Tác Ornn, Chảo Vàng).
+  - Bộ theo dõi đa khung `CarouselRingTracker` (tự học chiều quay & tốc độ góc `ω`, lọc điểm giả đứng yên, giữ dấu vết khi bị che khuất) kết hợp máy trạng thái lồng 4 tầng `CarouselNavigator` (`CAGED_WAIT` → `CAGED_PROBE` → `FREE_NAV` → `PICKED_DONE`), đón đầu TOF 3 bước & tránh va chạm đồ khác trên quỹ đạo elip.
+- **🖱️ Chuột mượt không dịch chuyển tức thời (`hextech/engine/controller.py`)**:
+  - Quỹ đạo cubic-Bezier + minimum-jerk easing (chậm → nhanh → chậm) với timer 1ms (`timeBeginPeriod(1)`), chịu trễ 2-tick OS & đa màn hình không báo nhầm giật chuột, kèm dừng khẩn cấp toàn cục (`Pause`).
 - **Sa bàn chiến thuật 28 ô (`⬡ Sa bàn`) & Đảo bài (`F10`)**:
   - Quét thanh máu xanh nhận diện tướng trên sân (<3ms), tinh chỉnh lưới `±4px`, đảo vị trí trái ⇄ phải (`col <-> 6 - col`).
 - **Tự động hóa & AI cố vấn**:

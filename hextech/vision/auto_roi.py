@@ -341,6 +341,7 @@ class TFTAutoROI:
         bench_scan_rect = arena_rect(-620, 652, 1240, 183)
         combat_scan_rect = arena_rect(-620, 68, 1240, 622)
         orb_scan_rect = arena_rect(-580, 95, 1160, 650)
+        carousel_arena_rect = arena_rect(-620, 110, 1240, 810)
 
         board_hexes = self.compute_board_hexes(left, top, width, height)
         bench_slots = self.compute_bench_slots(left, top, width, height)
@@ -373,6 +374,7 @@ class TFTAutoROI:
             "bench_scan_rect": bench_scan_rect,
             "combat_scan_rect": combat_scan_rect,
             "orb_scan_rect": orb_scan_rect,
+            "carousel_arena_rect": carousel_arena_rect,
             "board_hexes": board_hexes,
             "bench_slots": bench_slots,
             "item_slots": item_slots,
