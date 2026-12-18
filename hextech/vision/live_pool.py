@@ -157,17 +157,17 @@ class TFTLivePoolTracker:
                     norm[ck] += cnt
         with self._lock:
             prev_bench = self._own_bench_copies
-            # Reconcile midround_delta against freshly synced bench copy changes so vision/state sync
-            # never double-counts buys/sells while preserving unsynced manual buys or board-unit sells.
+            # Authoritative bench sync: reset any leftover positive midround_delta[ck] to 0 because all
+            # prior completed buys are now already reflected in live_own_board_copies (merged) or norm (bench),
+            # preventing phantom 9/9 reached_3star when holding 2★ board (3) + 2★ bench (3) = 6 copies.
+            # Preserve negative midround_delta for board-unit sells while reconciling bench-unit sells.
             for ck in list(self.midround_delta.keys()):
                 delta = self.midround_delta[ck]
-                if delta == 0:
+                if delta >= 0:
                     del self.midround_delta[ck]
                     continue
                 bench_diff = norm.get(ck, 0) - prev_bench.get(ck, 0)
-                if delta > 0 and bench_diff > 0:
-                    delta -= min(delta, bench_diff)
-                elif delta < 0 and bench_diff < 0:
+                if bench_diff < 0:
                     delta -= max(delta, bench_diff)
                 if delta == 0:
                     del self.midround_delta[ck]
@@ -324,17 +324,121 @@ class TFTLivePoolTracker:
         zero_puuid = "00000000-0000-0000-0000-000000000000"
         found_rid = ""
         found_puuid = ""
+
+        def _scan_chunk_text(raw_chunk: str) -> None:
+            nonlocal found_rid, found_puuid
+            if not raw_chunk:
+                return
+            norm_chunk = raw_chunk.replace('\\"', '"')
+
+            # 1) Exact UE 5.7 champ-select / match-start localPlayerCellId -> matching cellId entry
+            if (need_rid and not found_rid) or (need_puuid and not found_puuid):
+                cell_matches = list(re.finditer(r'"localPlayerCellId"\s*:\s*(\d+)', norm_chunk))
+                for cm in reversed(cell_matches):
+                    cid = cm.group(1)
+                    win_s = max(0, cm.start() - 8192)
+                    win_e = min(len(norm_chunk), cm.end() + 512)
+                    sub = norm_chunk[win_s:win_e]
+                    m_cell = re.search(
+                        rf'\{{\s*[^{{}}]*?"cellId"\s*:\s*{re.escape(cid)}\b[^{{}}]*?\}}',
+                        sub,
+                    )
+                    if not m_cell:
+                        continue
+                    cell_obj = m_cell.group(0)
+                    if need_rid and not found_rid:
+                        m_gn = re.search(
+                            r'"gameName"\s*:\s*"([^"]+)"[^}]{0,120}"tagLine"\s*:\s*"([^"]+)"',
+                            cell_obj,
+                        )
+                        if m_gn:
+                            found_rid = f"{m_gn.group(1).strip()}#{m_gn.group(2).strip()}"
+                    if need_puuid and not found_puuid:
+                        m_cp = re.search(r'"puuid"\s*:\s*"([a-zA-Z0-9_-]{20,})"', cell_obj)
+                        if m_cp and m_cp.group(1) != zero_puuid:
+                            found_puuid = m_cp.group(1)
+                    if (not need_rid or found_rid) and (not need_puuid or found_puuid):
+                        return
+
+            # 2) Explicit local-player Riot ID markers
+            if need_rid and not found_rid:
+                m = re.search(r'"game_name"\s*:\s*"([^"]+)"[^}]{0,120}"tag_line"\s*:\s*"([^"]+)"', norm_chunk)
+                if m:
+                    found_rid = f"{m.group(1).strip()}#{m.group(2).strip()}"
+                else:
+                    m_dn = re.search(r"Player display name update received:\s*([^\r\n]+)", raw_chunk)
+                    if m_dn:
+                        cand_dn = m_dn.group(1).strip()
+                        if cand_dn and cand_dn != zero_puuid:
+                            found_rid = cand_dn
+
+            # 3) Explicit local-player PUUID markers (Parties / RMS / Presence) + safe non-team fallback
+            if need_puuid and not found_puuid:
+                for p_pat in (
+                    r'"player"\s*:\s*\{[^}]{0,160}"puuid"\s*:\s*"([a-zA-Z0-9_-]{20,})"',
+                    r"notifying REST of presence UPDATE for ([a-zA-Z0-9_-]{20,})@",
+                ):
+                    mp_loc = re.search(p_pat, norm_chunk)
+                    if mp_loc and mp_loc.group(1) != zero_puuid:
+                        found_puuid = mp_loc.group(1)
+                        break
+                if not found_puuid:
+                    for line in norm_chunk.splitlines():
+                        if '"cellId"' in line or '"myTeam"' in line:
+                            continue
+                        mp = re.search(r'"puuid"\s*:\s*"([a-zA-Z0-9_-]{20,})"', line)
+                        if mp and mp.group(1) != zero_puuid:
+                            found_puuid = mp.group(1)
+                            break
+
         try:
             with log_p.open("rb") as f:
-                chunk = f.read(65536).decode("utf-8", "ignore")
-            if need_rid:
-                m = re.search(r'"game_name"\s*:\s*"([^"]+)"[^}]{0,120}"tag_line"\s*:\s*"([^"]+)"', chunk)
-                if m:
-                    found_rid = f"{m.group(1)}#{m.group(2)}"
-            if need_puuid:
-                mp = re.search(r'"puuid"\s*:\s*"([a-zA-Z0-9_-]{20,})"', chunk)
-                if mp and mp.group(1) != zero_puuid:
-                    found_puuid = mp.group(1)
+                head_bytes = f.read(65536)
+                _scan_chunk_text(head_bytes.decode("utf-8", "ignore"))
+
+                if (need_rid and not found_rid) or (need_puuid and not found_puuid):
+                    f.seek(0, 2)
+                    fsize = int(f.tell())
+                    if fsize > 65536:
+                        # Scan last 256KB tail first
+                        tail_start = max(0, fsize - 262144)
+                        f.seek(tail_start)
+                        tail_bytes = f.read(262144)
+                        _scan_chunk_text(tail_bytes.decode("utf-8", "ignore"))
+
+                    # If mid-match log grew >256KB past match start, scan backwards for match-start / identity anchors
+                    # and inspect 256KB windows around them (up to 16MB cap -> <2ms on disk cache).
+                    if ((need_rid and not found_rid) or (need_puuid and not found_puuid)) and fsize > 262144:
+                        markers = (
+                            b"localPlayerCellId",
+                            b"MatchId[",
+                            b"Player display name update received:",
+                            b'"game_name"',
+                        )
+                        step = 262144
+                        overlap = 1024
+                        cursor_end = max(0, fsize - 262144 + overlap)
+                        min_pos = max(0, fsize - 16 * 1024 * 1024)
+                        checked_starts: Set[int] = set()
+                        while cursor_end > min_pos and ((need_rid and not found_rid) or (need_puuid and not found_puuid)):
+                            blk_start = max(min_pos, cursor_end - step)
+                            f.seek(blk_start)
+                            blk = f.read(cursor_end - blk_start)
+                            for mk in markers:
+                                idx_m = blk.rfind(mk)
+                                if idx_m >= 0:
+                                    abs_pos = blk_start + idx_m
+                                    win_start = max(0, abs_pos - 229376)
+                                    if win_start not in checked_starts:
+                                        checked_starts.add(win_start)
+                                        f.seek(win_start)
+                                        win_bytes = f.read(262144)
+                                        _scan_chunk_text(win_bytes.decode("utf-8", "ignore"))
+                                    if (not need_rid or found_rid) and (not need_puuid or found_puuid):
+                                        break
+                            if blk_start <= min_pos:
+                                break
+                            cursor_end = blk_start + overlap
         except Exception:
             return
         if found_rid or found_puuid:

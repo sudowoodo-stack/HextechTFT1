@@ -2167,6 +2167,88 @@ class BoardVisionScanner:
             score = (fill + 0.35) * float(eff_w * h)
             scored.append((score, (int(bar_cx), int(bar_cy), int(eff_w), int(h))))
 
+        # Pass 3: Low-HP (<=30 HP) Amber-Orange (H=8..26, S>=80, V>=120) & Olive-Yellow / Gold-skin (H=24..38, S>=75, V>=115)
+        # Strictly gated by flat uniformity + dark top/bottom borders + mandatory dark square left level-badge + bright digit!
+        k_close_sm = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 1))
+        warm_bar_specs = (
+            (np.array([8, 140, 140], np.uint8), np.array([19, 255, 255], np.uint8)),
+            (np.array([23, 135, 145], np.uint8), np.array([38, 255, 255], np.uint8)),
+            (np.array([8, 80, 120], np.uint8), np.array([26, 255, 255], np.uint8)),
+            (np.array([24, 75, 115], np.uint8), np.array([38, 255, 255], np.uint8)),
+        )
+        for w_lo, w_hi in warm_bar_specs:
+            wb_mask = cv2.inRange(hsv, w_lo, w_hi)
+            wb_mask = cv2.morphologyEx(wb_mask, cv2.MORPH_CLOSE, k_close_sm)
+            # Zero dark border pixels so 2px dark bar borders never bridge into H=20..22 warm sandy arena dirt
+            wb_mask[v_chan < 85] = 0
+            cnts_wb, _ = cv2.findContours(wb_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            for c in cnts_wb:
+                x, y, w, h = cv2.boundingRect(c)
+                if not (min_w <= w <= max_w and min_h <= float(h) <= max_h):
+                    continue
+                if (w / max(1.0, float(h))) < 1.3:
+                    continue
+                fill = cv2.contourArea(c) / max(1.0, float(w * h))
+                if fill < 0.58:
+                    continue
+                col_h = float(np.median(wb_mask[y : y + h, x : x + w].sum(axis=0) / 255.0))
+                if col_h < 8.5 * s:
+                    continue
+                if float(h_chan[y : y + h, x : x + w].std()) > 5.5 or float(s_chan[y : y + h, x : x + w].std()) > 26.0:
+                    continue
+                if y < pad_y or (y + h + 1) >= ih:
+                    continue
+                top_v = float(v_chan[max(0, y - max(2, pad_y)) : y, x : x + w].mean(axis=1).min())
+                bot_v = float(v_chan[y + h : min(ih, y + h + max(2, pad_y)), x : x + w].mean(axis=1).min())
+                if top_v >= 82.0 or bot_v >= 82.0:
+                    continue
+
+                # Mandatory dark square level-badge immediately on the left edge + bright level digit
+                lx0 = max(0, x - int(round(28.0 * s)))
+                lx1 = max(0, x - max(1, int(round(2.0 * s))))
+                ly0 = max(0, y - int(round(4.0 * s)))
+                ly1 = min(ih, y + h + int(round(4.0 * s)))
+                if (lx1 - lx0) < max(6, int(round(9.0 * s))) or (ly1 - ly0) < max(6, int(round(9.0 * s))):
+                    continue
+                lb_v = v_chan[ly0:ly1, lx0:lx1]
+                lb_s = s_chan[ly0:ly1, lx0:lx1]
+                lb_dark = float((lb_v < 78).mean())
+                lb_bright = float(((lb_v >= 135) & (lb_s <= 95)).mean())
+                if lb_dark < 0.42 or lb_bright < 0.025:
+                    continue
+
+                eff_w = w
+                if float(w) < 74.0 * s:
+                    rx0 = min(iw, x + w)
+                    rx1 = min(iw, x + int(round(120.0 * s)))
+                    ry0 = max(0, y + h // 4)
+                    ry1 = min(ih, max(ry0 + 1, y + h - h // 4))
+                    dark_run = 0
+                    if rx1 - rx0 >= min_dark_ext and ry1 > ry0:
+                        right_v = v_chan[ry0:ry1, rx0:rx1].mean(axis=0)
+                        start_idx = 0
+                        while start_idx < min(2, right_v.size) and right_v[start_idx] >= 75.0:
+                            start_idx += 1
+                        gap = 0
+                        for val_c in right_v[start_idx:].tolist():
+                            if val_c < 75.0:
+                                dark_run += 1
+                                gap = 0
+                            else:
+                                gap += 1
+                                if gap > 2:
+                                    break
+                    if dark_run < min_dark_ext:
+                        continue
+                    eff_w = min(int(round(108.0 * s)), w + dark_run)
+                if float(eff_w) < 72.0 * s:
+                    continue
+
+                bar_cx = origin_x + x + eff_w // 2
+                bar_cy = origin_y + y + h // 2
+                score = (fill + 0.35) * float(eff_w * h)
+                scored.append((score, (int(bar_cx), int(bar_cy), int(eff_w), int(h))))
+
         scored.sort(key=lambda t: t[0], reverse=True)
         # Deduplicate overlapping detections within 28*s
         dedup_r2 = (28.0 * s) ** 2
@@ -2280,20 +2362,23 @@ class BoardVisionScanner:
         ]
         raw: List[Tuple[float, int, int, str]] = []
         max_dim = 116.0 * sc
+        max_dim_giant = 152.0 * sc
 
         for color_name, lo, hi, min_a_base, max_a_base, min_dim_base, max_dx_base, mk in orb_specs:
             min_area = min_a_base * (sc ** 2)
             max_area = max_a_base * (sc ** 2)
+            max_area_eff = 16000.0 * (sc ** 2) if color_name in ("gold", "prismatic") else max_area
             min_dim = min_dim_base * sc
+            eff_max_dim = max_dim_giant if color_name in ("gold", "prismatic") else max_dim
             raw_mask = cv2.inRange(hsv, lo, hi)
             mask = cv2.morphologyEx(raw_mask, cv2.MORPH_CLOSE, mk)
             cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             for c in cnts:
                 area = cv2.contourArea(c)
-                if not (min_area <= area <= max_area):
+                if not (min_area <= area <= max_area_eff):
                     continue
                 x, y, w, h = cv2.boundingRect(c)
-                if w > max_dim or h > max_dim or w < min_dim or h < min_dim:
+                if w > eff_max_dim or h > eff_max_dim or w < min_dim or h < min_dim:
                     continue
                 cx_rel = x + w // 2
                 cy_rel = y + h // 2
@@ -2341,6 +2426,9 @@ class BoardVisionScanner:
                 hull_circ = (4.0 * math.pi * hull_area) / (hull_perim * hull_perim)
                 hull_fill = hull_area / max(1.0, float(w * h))
                 solidity = area / hull_area
+                # Giant Stage 5-7 / 6-1 Boss Gold/Prismatic orbs (>4800*sc^2 up to 16000*sc^2) must be well-formed round spheres
+                if (area > max_area or w > max_dim or h > max_dim) and not (circ >= 0.65 and solidity >= 0.78):
+                    continue
                 if hull_circ < 0.66 or hull_fill < 0.50:
                     continue
 
@@ -2470,6 +2558,131 @@ class BoardVisionScanner:
                         continue
 
                 raw.append((area, sx, sy, color_name))
+
+        # Pass 2: Frosted-glass UE 5.7 Silver '?' Orb detector around compact white '?' glyph cores (100..950 * sc^2)
+        # Verifies a circular low-saturation (median S <= 68) translucent disk (mean V in 118..195, r ~ 22..36*sc)
+        # clearly distinct from green/brown arena background and strictly gated by unit HP-bar & pillar exclusions.
+        glyph_raw = cv2.inRange(hsv, np.array([0, 0, 190], np.uint8), np.array([180, 58, 255], np.uint8))
+        kg_sz = max(7, int(round(8.0 * sc)) | 1)
+        k_glyph = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kg_sz, kg_sz))
+        glyph_closed = cv2.morphologyEx(glyph_raw, cv2.MORPH_CLOSE, k_glyph)
+        cnts_fs, _ = cv2.findContours(glyph_closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        min_g_area = 100.0 * (sc ** 2)
+        max_g_area = 950.0 * (sc ** 2)
+        r_disk = 25.0 * sc
+        r_ring_in = 31.0 * sc
+        r_ring_out = 40.0 * sc
+        r_patch = max(18, int(round(r_ring_out)))
+
+        for cg in cnts_fs:
+            g_area = cv2.contourArea(cg)
+            if not (min_g_area <= g_area <= max_g_area):
+                continue
+            gx, gy, gw, gh = cv2.boundingRect(cg)
+            if not (8.0 * sc <= gw <= 56.0 * sc and 10.0 * sc <= gh <= 58.0 * sc):
+                continue
+            if not (0.52 <= (gw / max(1.0, float(gh))) <= 1.65):
+                continue
+            raw_w_px = int(np.count_nonzero(glyph_raw[gy : gy + gh, gx : gx + gw]))
+            if not (45.0 * (sc ** 2) <= raw_w_px <= 780.0 * (sc ** 2)):
+                continue
+
+            cx_rel = gx + gw // 2
+            cy_rel = gy + gh // 2
+            px0, py0 = max(0, cx_rel - r_patch), max(0, cy_rel - r_patch)
+            px1, py1 = min(iw, cx_rel + r_patch + 1), min(ih, cy_rel + r_patch + 1)
+            p_hsv = hsv[py0:py1, px0:px1]
+            if p_hsv.size == 0:
+                continue
+
+            frosted_m = (((p_hsv[:, :, 1] <= 72) & (p_hsv[:, :, 2] >= 115)).astype(np.uint8)) * 255
+            frosted_m = cv2.morphologyEx(frosted_m, cv2.MORPH_CLOSE, k3)
+            rel_gx, rel_gy = cx_rel - px0, cy_rel - py0
+            best_dc: Optional[Tuple[int, int, int, int]] = None
+            best_da = 0.0
+            cnts_dc, _ = cv2.findContours(frosted_m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            for dc in cnts_dc:
+                da = cv2.contourArea(dc)
+                if not (1050.0 * (sc ** 2) <= da <= 4600.0 * (sc ** 2)):
+                    continue
+                dx_b, dy_b, dw_b, dh_b = cv2.boundingRect(dc)
+                if not (dx_b <= rel_gx <= dx_b + dw_b and dy_b <= rel_gy <= dy_b + dh_b):
+                    continue
+                if not (34.0 * sc <= dw_b <= 82.0 * sc and 34.0 * sc <= dh_b <= 82.0 * sc):
+                    continue
+                if not (0.72 <= (dw_b / max(1.0, float(dh_b))) <= 1.38):
+                    continue
+                d_per = max(1.0, cv2.arcLength(dc, True))
+                d_circ = (4.0 * math.pi * da) / (d_per * d_per)
+                d_sol = da / max(1.0, cv2.contourArea(cv2.convexHull(dc)))
+                if d_circ >= 0.56 and d_sol >= 0.78 and da > best_da:
+                    best_da = da
+                    best_dc = (dx_b, dy_b, dw_b, dh_b)
+            if best_dc is None:
+                continue
+
+            dx_b, dy_b, dw_b, dh_b = best_dc
+            cx_rel = px0 + dx_b + dw_b // 2
+            cy_rel = py0 + dy_b + dh_b // 2
+            sx = origin_x + cx_rel
+            sy = origin_y + cy_rel
+
+            if is_full_arena:
+                dx_norm = (sx - cx_arena) / sc
+                yr_norm = (sy - top_win) / sc
+                if abs(dx_norm) > 540.0 or yr_norm > 696.0:
+                    continue
+                if (
+                    (dx_norm < -395.0 and yr_norm < 208.0)
+                    or (dx_norm > 310.0 and yr_norm < 228.0)
+                    or (dx_norm < -450.0 and yr_norm > 565.0)
+                    or (dx_norm > 455.0 and yr_norm > 620.0)
+                    or (-495.0 <= dx_norm <= -425.0 and 220.0 <= yr_norm <= 415.0)
+                ):
+                    continue
+
+            if tbars:
+                if any(
+                    abs(sx - tbx) <= 62.0 * sc and -36.0 * sc <= (sy - tby) <= 130.0 * sc
+                    for tbx, tby, *_rest in tbars
+                ):
+                    continue
+            elif tactician_xy_fallback is not None:
+                tx_f, ty_f = tactician_xy_fallback
+                if abs(sx - tx_f) <= 58.0 * sc and abs(sy - ty_f) <= 68.0 * sc:
+                    continue
+
+            px0, py0 = max(0, cx_rel - r_patch), max(0, cy_rel - r_patch)
+            px1, py1 = min(iw, cx_rel + r_patch + 1), min(ih, cy_rel + r_patch + 1)
+            p_hsv = hsv[py0:py1, px0:px1]
+            yy, xx = np.ogrid[py0 - cy_rel : py1 - cy_rel, px0 - cx_rel : px1 - cx_rel]
+            d2 = xx * xx + yy * yy
+            in_m = d2 <= (r_disk * r_disk)
+            ring_m = (d2 >= (r_ring_in * r_ring_in)) & (d2 <= (r_ring_out * r_ring_out))
+            if int(np.count_nonzero(in_m)) < 30 or int(np.count_nonzero(ring_m)) < 30:
+                continue
+            s_in, v_in = p_hsv[:, :, 1][in_m], p_hsv[:, :, 2][in_m]
+            s_ring, v_ring = p_hsv[:, :, 1][ring_m], p_hsv[:, :, 2][ring_m]
+            disk_med_s = float(np.median(s_in))
+            disk_mean_v = float(v_in.mean())
+            disk_p90_v = float(np.percentile(v_in, 90))
+            disk_ls = float(((s_in <= 72) & (v_in >= 115)).mean())
+            ring_med_s = float(np.median(s_ring))
+            ring_ls = float(((s_ring <= 72) & (v_ring >= 115)).mean())
+            if not (disk_med_s <= 68.0 and 118.0 <= disk_mean_v <= 195.0 and disk_p90_v >= 182.0 and disk_ls >= 0.55):
+                continue
+            if (ring_med_s - disk_med_s) < 16.0 or (disk_ls - ring_ls) < 0.30:
+                continue
+
+            if exclude_bars:
+                if any(
+                    (abs(sx - bar[0]) <= 28.0 * sc and -28.0 * sc <= (sy - bar[1]) <= 0.0)
+                    or (abs(sx - bar[0]) <= 52.0 * sc and 0.0 < (sy - bar[1]) <= 96.0 * sc)
+                    for bar in exclude_bars
+                ):
+                    continue
+
+            raw.append((best_da, int(sx), int(sy), "silver"))
 
         # Cross-tier spatial Non-Maximum Suppression (42px @1080p) keeping highest loot tier
         tier_prio = {"prismatic": 4, "gold": 3, "blue": 2, "silver": 1}

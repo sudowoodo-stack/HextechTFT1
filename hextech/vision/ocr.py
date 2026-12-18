@@ -842,6 +842,399 @@ class TFTOcrEngine:
             return str(ck), sc
         return None
 
+    @staticmethod
+    def _estimate_inspect_star_level(
+        panel_hsv: np.ndarray,
+        sc: float,
+        exclude_box: Optional[Tuple[int, int, int, int]] = None,
+    ) -> int:
+        """Estimate star level (1, 2, or 3; default 1) from aligned gold/silver star pip contours in Inspect header."""
+        ph, pw = panel_hsv.shape[:2]
+        hdr_h = min(ph, max(16, int(round(ph * 0.76))))
+        hdr = panel_hsv[:hdr_h, :]
+        if hdr.size == 0:
+            return 1
+
+        # Separate gold (3★ / gold 2★) and silver/platinum (2★) pip masks so coins + white letters never mix
+        gold_mask = cv2.inRange(
+            hdr,
+            np.array([12, 90, 160], dtype=np.uint8),
+            np.array([38, 255, 255], dtype=np.uint8),
+        )
+        silver_mask = cv2.inRange(
+            hdr,
+            np.array([0, 0, 175], dtype=np.uint8),
+            np.array([180, 82, 255], dtype=np.uint8),
+        )
+        if exclude_box is not None:
+            ex0, ey0, ex1, ey1 = exclude_box
+            pad_e = max(2, int(round(3.0 * sc)))
+            bx0, by0 = max(0, ex0 - pad_e), max(0, ey0 - pad_e)
+            bx1, by1 = min(pw, ex1 + pad_e), min(hdr_h, ey1 + pad_e)
+            if bx1 > bx0 and by1 > by0:
+                # Only suppress silver mask on the nameplate letters (gold pips are saturation-separated from white text)
+                silver_mask[by0:by1, bx0:bx1] = 0
+
+        min_dim = max(4, int(round(5.0 * sc)))
+        max_dim = max(min_dim + 4, int(round(30.0 * sc)))
+        min_area = 15.0 * (sc ** 2)
+        max_area = 580.0 * (sc ** 2)
+        max_dy = max(3.5, 4.5 * sc)
+        min_edge_gap = max(1.0, 1.5 * sc)
+        max_edge_gap = max(12.0, 22.0 * sc)
+        min_pitch = max(6.0, 7.0 * sc)
+        max_pitch = max(20.0, 38.0 * sc)
+
+        best_star = 1
+        for pip_mask in (gold_mask, silver_mask):
+            cnts, _ = cv2.findContours(pip_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            pips: List[Tuple[float, float, int, int, int, int]] = []
+            all_row_blobs: List[Tuple[float, float, int, int]] = []
+            for c in cnts:
+                bx, by, bw, bh = cv2.boundingRect(c)
+                if min_dim <= bh <= max_dim and 2 <= bw <= int(max_dim * 1.4):
+                    all_row_blobs.append((bx + 0.5 * bw, by + 0.5 * bh, bw, bh))
+                area = float(cv2.contourArea(c))
+                if not (min_area <= area <= max_area and min_dim <= bw <= max_dim and min_dim <= bh <= max_dim):
+                    continue
+                ar = bw / float(max(1, bh))
+                if not (0.58 <= ar <= 1.62):
+                    continue
+                fill = area / float(max(1, bw * bh))
+                if not (0.22 <= fill <= 0.88):
+                    continue
+                pips.append((bx + 0.5 * bw, by + 0.5 * bh, bx, by, bw, bh))
+
+            if len(pips) < 2:
+                continue
+            pips.sort(key=lambda t: t[0])
+            n_p = len(pips)
+
+            # Evaluate aligned 3-pip and 2-pip horizontal groups with clear separation & non-word guard
+            for i in range(n_p):
+                for j in range(i + 1, n_p):
+                    pi, pj = pips[i], pips[j]
+                    if abs(pi[1] - pj[1]) > max_dy:
+                        continue
+                    if max(pi[5], pj[5]) / float(max(1, min(pi[5], pj[5]))) > 1.45:
+                        continue
+                    if max(pi[4], pj[4]) / float(max(1, min(pi[4], pj[4]))) > 1.55:
+                        continue
+                    gap_ij = pj[2] - (pi[2] + pi[4])
+                    pitch_ij = pj[0] - pi[0]
+                    if not (min_edge_gap <= gap_ij <= max_edge_gap and min_pitch <= pitch_ij <= max_pitch):
+                        continue
+
+                    # Reject text words (>= 4 glyph blobs along the same baseline near this span)
+                    base_y = 0.5 * (pi[1] + pj[1])
+                    ref_h = 0.5 * (pi[5] + pj[5])
+                    span_lo = pi[0] - max_pitch * 1.4
+                    span_hi = pj[0] + max_pitch * 2.4
+                    line_blobs = sum(
+                        1
+                        for cx_b, cy_b, _bw_b, bh_b in all_row_blobs
+                        if span_lo <= cx_b <= span_hi
+                        and abs(cy_b - base_y) <= max_dy * 1.25
+                        and 0.55 <= (bh_b / max(1.0, ref_h)) <= 1.65
+                    )
+                    if line_blobs >= 4:
+                        continue
+
+                    # Try extending to a 3rd evenly spaced aligned pip
+                    found_three = False
+                    for k in range(j + 1, n_p):
+                        pk = pips[k]
+                        if abs(pk[1] - base_y) > max_dy:
+                            continue
+                        if max(pi[5], pj[5], pk[5]) / float(max(1, min(pi[5], pj[5], pk[5]))) > 1.45:
+                            continue
+                        if max(pi[4], pj[4], pk[4]) / float(max(1, min(pi[4], pj[4], pk[4]))) > 1.55:
+                            continue
+                        gap_jk = pk[2] - (pj[2] + pj[4])
+                        pitch_jk = pk[0] - pj[0]
+                        if (
+                            min_edge_gap <= gap_jk <= max_edge_gap
+                            and min_pitch <= pitch_jk <= max_pitch
+                            and abs(pitch_jk - pitch_ij) <= max(3.5, 5.5 * sc)
+                        ):
+                            found_three = True
+                            break
+                    if found_three:
+                        return 3
+                    best_star = max(best_star, 2)
+        return best_star
+
+    def read_inspect_panel_champion(
+        self,
+        panel_bgr: np.ndarray,
+        name_index: Any,
+        champ_costs: Optional[Dict[str, int]] = None,
+    ) -> Tuple[Optional[str], int, float]:
+        """Identify champion & star level (1..3) from UE 5.7 right-side Champion Inspect Card header (~275x220 scaled).
+
+        Returns (champ_key, star, score) when score >= 0.78 and margin >= 0.06 (or exact match),
+        else (None, 1, 0.0).
+        """
+        if self._ocr_inst is None or panel_bgr is None or panel_bgr.size == 0 or not name_index:
+            return None, 1, 0.0
+        ph, pw = panel_bgr.shape[:2]
+        if ph < 14 or pw < 28:
+            return None, 1, 0.0
+        entries = self._normalize_name_index_entries(name_index, champ_costs=champ_costs)
+        if not entries:
+            return None, 1, 0.0
+
+        sc = max(0.5, min(2.5, float(pw) / 275.0))
+        hsv = cv2.cvtColor(panel_bgr, cv2.COLOR_BGR2HSV)
+        digit_trans = str.maketrans({"0": "o", "1": "i", "5": "s"})
+
+        def _score_raw_candidate(raw_txt: str) -> Optional[Tuple[str, float, float, bool]]:
+            if not raw_txt or len(raw_txt) < 2:
+                return None
+            q_raw = re.sub(r"[^a-z0-9]", "", strip_accents(raw_txt).lower())
+            if len(q_raw) < 2 or len(re.sub(r"[0-9]", "", q_raw)) < 2:
+                return None
+            candidates_q = [q_raw.translate(digit_trans)]
+            q_trim_digits = re.sub(r"^\d+|\d+$", "", q_raw)
+            if len(q_trim_digits) >= 2:
+                q_td_tr = q_trim_digits.translate(digit_trans)
+                if q_td_tr not in candidates_q:
+                    candidates_q.append(q_td_tr)
+
+            best_cand: Optional[Tuple[str, float, float, bool]] = None
+            for q_idx, q in enumerate(candidates_q):
+                q_base = q_raw if q_idx == 0 else q_trim_digits
+                per_ck: Dict[str, Tuple[float, bool]] = {}
+                for ck, norm_name, _cost in entries:
+                    is_exact = (q == norm_name or q_base == norm_name)
+                    if is_exact:
+                        raw_r = 1.0
+                    else:
+                        raw_r = difflib.SequenceMatcher(None, q, norm_name).ratio()
+                        min_len = min(len(q), len(norm_name))
+                        max_len = max(len(q), len(norm_name))
+                        if min_len >= 4 and (min_len / max(1, max_len)) >= 0.65 and (q in norm_name or norm_name in q):
+                            raw_r = max(raw_r, 0.86)
+                    prev = per_ck.get(ck)
+                    if prev is None or raw_r > prev[0] or (raw_r == prev[0] and is_exact and not prev[1]):
+                        per_ck[ck] = (raw_r, is_exact)
+                if not per_ck:
+                    continue
+                ranked = sorted(per_ck.items(), key=lambda kv: (1 if kv[1][1] else 0, kv[1][0]), reverse=True)
+                top_ck, (top_s, top_ex) = ranked[0]
+                runner_s = max((v[0] for _, v in ranked[1:]), default=0.0)
+                margin = max(0.0, top_s - runner_s)
+                if top_ex or (top_s >= 0.78 and margin >= 0.06):
+                    cur = (top_ck, top_s, margin, top_ex)
+                    if best_cand is None or (1 if cur[3] else 0, cur[1], cur[2]) > (
+                        1 if best_cand[3] else 0,
+                        best_cand[1],
+                        best_cand[2],
+                    ):
+                        best_cand = cur
+            return best_cand
+
+        best_hit: Optional[Tuple[str, float, float, bool, Tuple[int, int, int, int]]] = None
+
+        def _eval_mask_box(mask_crop: np.ndarray, bgr_crop: np.ndarray, box_xyxy: Tuple[int, int, int, int]) -> None:
+            nonlocal best_hit
+            if mask_crop is None or mask_crop.size == 0 or float(mask_crop.mean()) < 2.0:
+                return
+            mh, mw = mask_crop.shape[:2]
+            if mh < 5 or mw < 8:
+                return
+            ocr_m = (
+                cv2.resize(
+                    mask_crop,
+                    (max(12, int(round(mw * (34.0 / mh)))), 34),
+                    interpolation=cv2.INTER_CUBIC,
+                )
+                if mh < 28
+                else mask_crop
+            )
+            raw_s = self._classify_mask_ocr(ocr_m)
+            cand = _score_raw_candidate(raw_s)
+            if cand is not None:
+                hit = (cand[0], cand[1], cand[2], cand[3], box_xyxy)
+                if best_hit is None or (1 if hit[3] else 0, hit[1], hit[2]) > (
+                    1 if best_hit[3] else 0,
+                    best_hit[1],
+                    best_hit[2],
+                ):
+                    best_hit = hit
+                if hit[3]:
+                    return
+
+            # Soft antialiased grayscale word-split fallback (handles multi-word / Vietnamese diacritic names)
+            if bgr_crop is not None and bgr_crop.size > 0:
+                bh_c, bw_c = bgr_crop.shape[:2]
+                up_sc = 36.0 / max(1.0, float(bh_c))
+                up_w = max(12, int(round(bw_c * up_sc)))
+                up_bgr = cv2.resize(bgr_crop, (up_w, 36), interpolation=cv2.INTER_CUBIC)
+                up_hsv = cv2.cvtColor(up_bgr, cv2.COLOR_BGR2HSV)
+                s_r = up_hsv[:, :, 1].astype(np.float32)
+                v_r = up_hsv[:, :, 2].astype(np.float32)
+                clean = np.where((v_r >= 100.0) & (s_r <= 110.0), v_r, 0.0)
+                inv = np.clip((255.0 - clean - 25.0) * (255.0 / 160.0), 0.0, 255.0).astype(np.uint8)
+                col_ink = (inv < 215).any(axis=0)
+                words: List[Tuple[int, int]] = []
+                in_w = False
+                ws = 0
+                gaps = 0
+                for x_i, has_i in enumerate(col_ink.tolist()):
+                    if has_i:
+                        if not in_w:
+                            ws = x_i
+                            in_w = True
+                        gaps = 0
+                    elif in_w:
+                        gaps += 1
+                        if gaps >= 6:
+                            words.append((ws, x_i - gaps + 1))
+                            in_w = False
+                if in_w:
+                    words.append((ws, up_w))
+                if 1 <= len(words) <= 4:
+                    toks: List[str] = []
+                    for wx0, wx1 in words:
+                        if wx1 - wx0 < 3:
+                            continue
+                        t = self._classify_gray_ocr(inv[:, max(0, wx0 - 2) : min(up_w, wx1 + 2)], pad=8)
+                        if t:
+                            toks.append(t)
+                    if toks:
+                        cand_w = _score_raw_candidate(" ".join(toks))
+                        if cand_w is not None:
+                            hit_w = (cand_w[0], cand_w[1], cand_w[2], cand_w[3], box_xyxy)
+                            if best_hit is None or (1 if hit_w[3] else 0, hit_w[1], hit_w[2]) > (
+                                1 if best_hit[3] else 0,
+                                best_hit[1],
+                                best_hit[2],
+                            ):
+                                best_hit = hit_w
+
+        # Pass 1 & 2: Multi-band horizontal row projection across bright & slightly dimmed white text masks
+        merge_gap = max(2, int(round(3.5 * sc)))
+        min_band_h = max(6, int(round(7.0 * sc)))
+        max_band_h = max(26, int(round(46.0 * sc)))
+        min_row_px = max(2, int(round(3.0 * sc)))
+        pad_y = max(2, int(round(3.0 * sc)))
+        pad_x = max(3, int(round(4.0 * sc)))
+        cluster_gap = max(12, int(round(16.0 * sc)))
+
+        for val_min, sat_max in ((155, 88), (115, 105)):
+            full_mask = cv2.inRange(
+                hsv,
+                np.array([0, 0, val_min], dtype=np.uint8),
+                np.array([180, sat_max, 255], dtype=np.uint8),
+            )
+            if int(cv2.countNonZero(full_mask)) < 16:
+                continue
+
+            if ph <= int(round(48.0 * sc)):
+                _eval_mask_box(full_mask, panel_bgr, (0, 0, pw, ph))
+                if best_hit is not None and best_hit[3]:
+                    break
+
+            row_nz = (full_mask > 0).sum(axis=1)
+            runs: List[Tuple[int, int]] = []
+            in_r = False
+            r0 = 0
+            for y_i, cnt_i in enumerate(row_nz.tolist()):
+                if cnt_i >= min_row_px:
+                    if not in_r:
+                        r0 = y_i
+                        in_r = True
+                elif in_r:
+                    runs.append((r0, y_i - 1))
+                    in_r = False
+            if in_r:
+                runs.append((r0, ph - 1))
+
+            merged_bands: List[Tuple[int, int]] = []
+            for y0, y1 in runs:
+                if merged_bands and (y0 - merged_bands[-1][1] - 1) <= merge_gap:
+                    merged_bands[-1] = (merged_bands[-1][0], y1)
+                else:
+                    merged_bands.append((y0, y1))
+
+            # Split overly tall merged bands (e.g. splash highlight touching two text lines) at local row minima
+            bands: List[Tuple[int, int]] = []
+            for y0, y1 in merged_bands:
+                bh_m = y1 - y0 + 1
+                if bh_m < min_band_h:
+                    continue
+                if bh_m <= max_band_h:
+                    bands.append((y0, y1))
+                else:
+                    step_h = max(14, int(round(24.0 * sc)))
+                    stride_h = max(10, int(round(16.0 * sc)))
+                    yy = y0
+                    while yy + min_band_h <= y1 + 1:
+                        bands.append((yy, min(y1, yy + step_h - 1)))
+                        if yy + step_h > y1:
+                            break
+                        yy += stride_h
+
+            for y0, y1 in bands[:10]:
+                by0 = max(0, y0 - pad_y)
+                by1 = min(ph, y1 + 1 + pad_y)
+                band_m = full_mask[by0:by1, :]
+                col_nz = (band_m > 0).sum(axis=0)
+                xs = np.where(col_nz > 0)[0]
+                if xs.size < 4:
+                    continue
+                bx0 = max(0, int(xs[0]) - pad_x)
+                bx1 = min(pw, int(xs[-1]) + 1 + pad_x)
+                _eval_mask_box(full_mask[by0:by1, bx0:bx1], panel_bgr[by0:by1, bx0:bx1], (bx0, by0, bx1, by1))
+                if best_hit is not None and best_hit[3]:
+                    break
+
+                # Horizontal sub-cluster fallback when icons/stars/cost digits sit on the same row as the name
+                clusters: List[Tuple[int, int]] = []
+                in_c = False
+                cs = 0
+                cg = 0
+                for x_i, v_c in enumerate(col_nz.tolist()):
+                    if v_c > 0:
+                        if not in_c:
+                            cs = x_i
+                            in_c = True
+                        cg = 0
+                    elif in_c:
+                        cg += 1
+                        if cg >= cluster_gap:
+                            clusters.append((cs, x_i - cg + 1))
+                            in_c = False
+                if in_c:
+                    clusters.append((cs, pw))
+                if len(clusters) >= 2:
+                    for cx0, cx1 in clusters:
+                        if (cx1 - cx0) < max(14, int(round(18.0 * sc))):
+                            continue
+                        sx0 = max(0, cx0 - pad_x)
+                        sx1 = min(pw, cx1 + pad_x)
+                        _eval_mask_box(
+                            full_mask[by0:by1, sx0:sx1],
+                            panel_bgr[by0:by1, sx0:sx1],
+                            (sx0, by0, sx1, by1),
+                        )
+                        if best_hit is not None and best_hit[3]:
+                            break
+                if best_hit is not None and best_hit[3]:
+                    break
+
+            if best_hit is not None and best_hit[1] >= 0.88:
+                break
+
+        if best_hit is None:
+            return None, 1, 0.0
+
+        champ_key, top_score, _margin, is_exact, name_box = best_hit
+        star = self._estimate_inspect_star_level(hsv, sc, exclude_box=name_box)
+        out_score = 1.0 if is_exact else min(0.99, round(float(top_score), 3))
+        return str(champ_key), int(star), float(out_score)
+
     def read_augment_title(self, title_bgr: np.ndarray, hud_scale: float = 1.0) -> str:
         """Read 1-line or 2-line Vietnamese/English Augment title using diacritic-safe row split + soft grayscale invert."""
         if self._ocr_inst is None or title_bgr is None or title_bgr.size == 0:

@@ -44,6 +44,10 @@ _RE_AUG_LOAD_DONE = re.compile(
 _RE_AUG_UNLOAD = re.compile(r"TFTLoadingSubsystem_\d+:\s*Unload RequestId\[(\d+)\]")
 
 
+CAROUSEL_RETURN_WINDOW_S: float = 3.2
+CAROUSEL_MUSIC_STOP_MIN_REM_S: float = 2.0
+
+
 def _parse_ue_ts_seconds(ts_str: str) -> Optional[float]:
     if not ts_str:
         return None
@@ -52,6 +56,13 @@ def _parse_ue_ts_seconds(ts_str: str) -> Optional[float]:
         return dt.timestamp()
     except ValueError:
         return None
+
+
+def _parse_stage_pair(stage_str: str) -> Optional[Tuple[int, int]]:
+    m = re.match(r"^\s*([1-8])\s*-\s*([1-7])\s*$", str(stage_str or ""))
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2))
 
 
 class TFTLogEventStream:
@@ -77,6 +88,8 @@ class TFTLogEventStream:
         self.win_streak: int = 0  # positive = win streak, negative = loss streak
         self._won_current_combat: bool = False
         self._combat_rounds_seen: int = 0
+        self._draft_departures_seen: int = 0
+        self._combat_departures_seen: int = 0
         self.purchased_counts: Dict[str, int] = {}
         self._last_purchase_ts: Dict[Tuple[str, str], Tuple[bool, float]] = {}
         self.starred_3_champs: set[str] = set()
@@ -86,6 +99,7 @@ class TFTLogEventStream:
         self._augment_request_ids: set[int] = set()
         self.augment_open_ts: float = 0.0
         self.augment_rounds_seen: int = 0
+        self._augment_rounds_seen: int = 0
         self._augment_open_log_ts: Optional[float] = None
         self.carousel_start_ts: float = 0.0
         self.carousel_depart_ts: float = 0.0
@@ -110,6 +124,8 @@ class TFTLogEventStream:
         self.win_streak = 0
         self._won_current_combat = False
         self._combat_rounds_seen = 0
+        self._draft_departures_seen = 0
+        self._combat_departures_seen = 0
         self.purchased_counts.clear()
         self._last_purchase_ts.clear()
         self.starred_3_champs.clear()
@@ -119,6 +135,7 @@ class TFTLogEventStream:
         self._augment_request_ids.clear()
         self.augment_open_ts = 0.0
         self.augment_rounds_seen = 0
+        self._augment_rounds_seen = 0
         self._augment_open_log_ts = None
         self.carousel_start_ts = 0.0
         self.carousel_depart_ts = 0.0
@@ -131,20 +148,79 @@ class TFTLogEventStream:
         self._last_item_obtain_ts = 0.0
         self._last_item_obtain_is_log = False
 
+    def reset(self) -> None:
+        """Full telemetry reset alias (clears match counters, stage_floor & in_match flag)."""
+        self.reset_match_telemetry()
+        self.in_match = False
+
+    def _compute_stage_floor(self) -> str:
+        """Return deterministic minimum stage_floor guaranteed by TFT.log phase & augment milestones."""
+        best_pair: Optional[Tuple[int, int]] = None
+        best_str = ""
+
+        def _consider(st_s: str) -> None:
+            nonlocal best_pair, best_str
+            p = _parse_stage_pair(st_s)
+            if p is not None and (best_pair is None or p > best_pair):
+                best_pair = p
+                best_str = f"{p[0]}-{p[1]}"
+
+        if self._draft_departures_seen >= 1:
+            _consider("1-2")
+        if self._combat_departures_seen == 1:
+            _consider("1-3")
+        elif self._combat_departures_seen == 2:
+            _consider("1-4")
+        elif self._combat_departures_seen >= 3:
+            _consider("2-1")
+
+        if self._augment_rounds_seen == 1:
+            _consider("2-1")
+        elif self._augment_rounds_seen == 2:
+            _consider("3-2")
+        elif self._augment_rounds_seen >= 3:
+            _consider("4-2")
+        return best_str
+
+    @property
+    def stage_floor(self) -> str:
+        """Current deterministic minimum stage floor inferred from TFT.log departures & augment loads."""
+        return self._compute_stage_floor()
+
+    def _sync_stage_floor(self, explicit_floor: str = "") -> str:
+        """Monotonically advance self.current_stage to at least deterministic stage_floor and return stage_floor."""
+        sf = explicit_floor or self._compute_stage_floor()
+        comp_sf = self._compute_stage_floor()
+        sf_p = _parse_stage_pair(sf)
+        comp_p = _parse_stage_pair(comp_sf)
+        if comp_p is not None and (sf_p is None or comp_p > sf_p):
+            sf_p = comp_p
+            sf = comp_sf
+        if sf_p is not None:
+            cur_p = _parse_stage_pair(self.current_stage)
+            if cur_p is None or cur_p < sf_p:
+                self.current_stage = f"{sf_p[0]}-{sf_p[1]}"
+            return f"{sf_p[0]}-{sf_p[1]}"
+        return ""
+
     @property
     def is_carousel_returning(self) -> bool:
-        """True during the ~1.6s camera return flight after Carousel departure until home music resumes."""
+        """True during the full 3.2s camera return flight after Carousel departure back to home board."""
         if self.carousel_depart_ts <= 0.0:
             return False
-        if self.carousel_music_stopped_ts >= self.carousel_depart_ts:
-            return False
-        return (time.time() - self.carousel_depart_ts) < 2.2
+        return (time.time() - self.carousel_depart_ts) < CAROUSEL_RETURN_WINDOW_S
 
     def set_current_stage(self, stage: str) -> None:
-        """Sync live HUD/round stage ('1-2', '2-7', '4-2', etc.) for exact PvE streak protection."""
+        """Sync live HUD/round stage ('1-2', '2-7', '4-2', etc.) clamped against deterministic stage_floor."""
         s = str(stage or "").strip()
-        if re.match(r"^[1-8]-[1-7]$", s):
-            self.current_stage = s
+        s_p = _parse_stage_pair(s)
+        if s_p is not None:
+            sf = self._compute_stage_floor()
+            sf_p = _parse_stage_pair(sf)
+            if sf_p is not None and s_p < sf_p:
+                self.current_stage = f"{sf_p[0]}-{sf_p[1]}"
+            else:
+                self.current_stage = f"{s_p[0]}-{s_p[1]}"
 
     def _is_pve_round(self) -> bool:
         """Return True on Stage 1 minions or Stage X-7 PvE monster rounds (Krugs/Wolves/Raptors/Dragon)."""
@@ -351,28 +427,59 @@ class TFTLogEventStream:
                 self.carousel_depart_ts = 0.0
                 self.carousel_music_stopped_ts = 0.0
             if emit_events and prev != "carousel":
-                return [TFTGameEvent("phase_change", ts_str, {"phase": "carousel", "prev": prev})]
+                ev_data_car: Dict[str, Any] = {"phase": "carousel", "prev": prev}
+                sf_car = self._sync_stage_floor()
+                if sf_car:
+                    ev_data_car["stage_floor"] = sf_car
+                return [TFTGameEvent("phase_change", ts_str, ev_data_car)]
             return []
 
         if "ChronoDef: CD_Carousel_TetherBeam" in ln or "ETFTPhaseType::DraftDeparture" in ln:
             prev = self.phase
             if not self._ended_until_next_match:
                 self.in_match = True
-            self.carousel_depart_ts = time.time()
+            if emit_events:
+                self.carousel_depart_ts = time.time()
             self.phase = "planning"
-            if emit_events and prev != "planning":
-                return [TFTGameEvent("phase_change", ts_str, {"phase": "planning", "prev": prev, "depart": True})]
+            prev_stage = self.current_stage
+            rule_sf = ""
+            if self._combat_departures_seen == 0:
+                self._draft_departures_seen += 1
+                rule_sf = "1-2"
+            sf = self._sync_stage_floor(rule_sf)
+            if emit_events and (prev != "planning" or (sf and self.current_stage != prev_stage)):
+                ev_data_dd: Dict[str, Any] = {"phase": "planning", "prev": prev, "depart": True}
+                if sf:
+                    ev_data_dd["stage_floor"] = sf
+                return [TFTGameEvent("phase_change", ts_str, ev_data_dd)]
             return []
 
         if "Stop music [MS_Music_Set19_Carousel]" in ln or "Switched to music [MS_Music19]" in ln:
             prev = self.phase
-            self.carousel_music_stopped_ts = time.time()
+            now_ts = time.time()
+            self.carousel_music_stopped_ts = now_ts
+            # Keep is_carousel_returning active for the full 3.2s window after DraftDeparture;
+            # if Stop music fires while carousel_depart_ts > 0, clamp remaining return time to >= 2.0s (never 0.0!).
+            min_depart_for_2s = now_ts - (CAROUSEL_RETURN_WINDOW_S - CAROUSEL_MUSIC_STOP_MIN_REM_S)
+            if emit_events:
+                if self.carousel_depart_ts > 0.0 and (now_ts - self.carousel_depart_ts) < CAROUSEL_RETURN_WINDOW_S:
+                    self.carousel_depart_ts = max(self.carousel_depart_ts, min_depart_for_2s)
+                elif prev == "carousel" and self.carousel_depart_ts <= 0.0:
+                    self.carousel_depart_ts = min_depart_for_2s
             if "Stop music [MS_Music_Set19_Carousel]" in ln or prev == "carousel":
                 if not self._ended_until_next_match:
                     self.in_match = True
                 self.phase = "planning"
+                rule_sf_m = ""
+                if prev == "carousel" and self._combat_departures_seen == 0:
+                    self._draft_departures_seen = max(self._draft_departures_seen, 1)
+                    rule_sf_m = "1-2"
+                sf_m = self._sync_stage_floor(rule_sf_m)
                 if emit_events and prev != "planning":
-                    return [TFTGameEvent("phase_change", ts_str, {"phase": "planning", "prev": prev})]
+                    ev_data_m: Dict[str, Any] = {"phase": "planning", "prev": prev}
+                    if sf_m:
+                        ev_data_m["stage_floor"] = sf_m
+                    return [TFTGameEvent("phase_change", ts_str, ev_data_m)]
             return []
 
         # 3) Exact Planning <-> Combat Phase Transitions + Loss Streak detection
@@ -381,6 +488,7 @@ class TFTLogEventStream:
             if not self._ended_until_next_match:
                 self.in_match = True
             self.phase = "combat"
+            self.carousel_depart_ts = 0.0
             self.cursor_dragging = False
             self._won_current_combat = False
             self._combat_rounds_seen += 1
@@ -411,7 +519,11 @@ class TFTLogEventStream:
                             TFTGameEvent("augment_close", ts_str, {"request_id": closed_req, "reason": "planning_departure"})
                         )
             if emit_events and prev != "combat":
-                out_evs.append(TFTGameEvent("phase_change", ts_str, {"phase": "combat", "prev": prev}))
+                ev_data_pd: Dict[str, Any] = {"phase": "combat", "prev": prev}
+                sf_pd = self._sync_stage_floor()
+                if sf_pd:
+                    ev_data_pd["stage_floor"] = sf_pd
+                out_evs.append(TFTGameEvent("phase_change", ts_str, ev_data_pd))
             return out_evs
 
         if "ETFTPhaseType::CombatDeparture" in ln:
@@ -419,12 +531,20 @@ class TFTLogEventStream:
             if not self._ended_until_next_match:
                 self.in_match = True
             self.phase = "planning"
-            # If PvP combat ended without a UnitCombatVictory event (excluding Stage 1 & X-7 PvE), count as loss!
+            self.carousel_depart_ts = 0.0
+            # Evaluate PvE/PvP loss against the stage of the combat round that JUST ended BEFORE advancing stage_floor!
             if prev == "combat" and not self._won_current_combat and not self._is_pve_round():
                 self.win_streak = -1 if self.win_streak >= 0 else (self.win_streak - 1)
             self._won_current_combat = False
-            if emit_events and prev != "planning":
-                return [TFTGameEvent("phase_change", ts_str, {"phase": "planning", "prev": prev, "streak": self.win_streak})]
+            prev_stage_cd = self.current_stage
+            self._combat_departures_seen += 1
+            cd_floor = {1: "1-3", 2: "1-4", 3: "2-1"}.get(self._combat_departures_seen, "")
+            sf_cd = self._sync_stage_floor(cd_floor)
+            if emit_events and (prev != "planning" or (sf_cd and self.current_stage != prev_stage_cd)):
+                ev_data_cd: Dict[str, Any] = {"phase": "planning", "prev": prev, "streak": self.win_streak}
+                if sf_cd:
+                    ev_data_cd["stage_floor"] = sf_cd
+                return [TFTGameEvent("phase_change", ts_str, ev_data_cd)]
             return []
 
         # 4) Exact Local Champion Purchase (Trigger OR InterruptChannel-blocked, deduplicated within <=0.18s)
@@ -624,15 +744,19 @@ class TFTLogEventStream:
                     if emit_events:
                         self.augment_open_ts = time.time()
                     self._augment_open_log_ts = _parse_ue_ts_seconds(ts_str)
-                    self.augment_rounds_seen += 1
+                    self._augment_rounds_seen += 1
+                    self.augment_rounds_seen = self._augment_rounds_seen
+                    aug_floor = {1: "2-1", 2: "3-2", 3: "4-2"}.get(self._augment_rounds_seen, "")
+                    sf_aug = self._sync_stage_floor(aug_floor)
                     if emit_events:
-                        return [
-                            TFTGameEvent(
-                                "augment_open",
-                                ts_str,
-                                {"request_id": req_id, "asset_count": n_assets, "round_idx": self.augment_rounds_seen},
-                            )
-                        ]
+                        ev_data_aug: Dict[str, Any] = {
+                            "request_id": req_id,
+                            "asset_count": n_assets,
+                            "round_idx": self._augment_rounds_seen,
+                        }
+                        if sf_aug:
+                            ev_data_aug["stage_floor"] = sf_aug
+                        return [TFTGameEvent("augment_open", ts_str, ev_data_aug)]
             elif self.augment_modal_open and "Unload RequestId[" in ln:
                 m_aug_close = _RE_AUG_UNLOAD.search(ln)
                 if m_aug_close:

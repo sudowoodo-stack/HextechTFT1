@@ -129,6 +129,8 @@ class ClosedLoopExecutor:
         self._shop_slot_fail_counts: Dict[Tuple[int, str], int] = {}
         self._shop_slot_cooldowns: Dict[Tuple[int, str], float] = {}
         self._shop_cd_stage: str = ""
+        self._bench_inspect_fails: Dict[int, int] = {}
+        self._bench_inspect_cd: Dict[int, float] = {}
         self.history: List[ActionResult] = []
         self._fail_counts: Dict[str, int] = {}
         self._cooldowns: Dict[str, float] = {}
@@ -284,6 +286,8 @@ class ClosedLoopExecutor:
         self._shop_slot_fail_counts.clear()
         self._shop_slot_cooldowns.clear()
         self._shop_cd_stage = ""
+        self._bench_inspect_fails.clear()
+        self._bench_inspect_cd.clear()
         self._fail_counts.clear()
         self._cooldowns.clear()
         self.history.clear()
@@ -451,9 +455,20 @@ class ClosedLoopExecutor:
                 del store[k]
 
     def _clear_all_shop_slot_cooldowns(self) -> None:
-        """Clear all per-slot shop fail counts & cooldowns (e.g. after verified ROLL_SHOP)."""
+        """Clear all per-slot shop fail counts & cooldowns (e.g. after verified ROLL_SHOP or freeing bench space)."""
         self._shop_slot_fail_counts.clear()
         self._shop_slot_cooldowns.clear()
+        for store in (self._fail_counts, self._cooldowns):
+            for sig_k in [k for k in store if str(k).startswith("buy_shop:")]:
+                del store[sig_k]
+
+    def get_uninspectable_bench_slots(self, now_mono: Optional[float] = None) -> Set[int]:
+        """Return active bench slot indices cooling down after failed INSPECT_UNIT OCR."""
+        t = time.monotonic() if now_mono is None else float(now_mono)
+        expired = [idx for idx, exp in self._bench_inspect_cd.items() if t >= exp]
+        for idx in expired:
+            del self._bench_inspect_cd[idx]
+        return set(self._bench_inspect_cd.keys())
 
     @staticmethod
     def _validate_with_unlock_guard(
@@ -657,6 +672,26 @@ class ClosedLoopExecutor:
                         latency_ms=int((time.perf_counter() - t0) * 1000),
                     )
                 )
+        if action.action_type == ActionType.INSPECT_UNIT and str(action.params.get("zone", "board")) == "bench":
+            try:
+                b_loc_cd = int(action.params.get("loc", -1))
+            except (TypeError, ValueError):
+                b_loc_cd = -1
+            now_mono_cd = time.monotonic()
+            exp_b_cd = self._bench_inspect_cd.get(b_loc_cd, 0.0)
+            if exp_b_cd > now_mono_cd:
+                rem_b_cd = exp_b_cd - now_mono_cd
+                return self._record_history(
+                    ActionResult(
+                        action=action,
+                        status="cooldown",
+                        verified=False,
+                        detail=f"Tạm khóa {rem_b_cd:.1f}s soi Bench #{b_loc_cd + 1} sau khi OCR chưa đọc được",
+                        latency_ms=int((time.perf_counter() - t0) * 1000),
+                    )
+                )
+            if b_loc_cd in self._bench_inspect_cd:
+                del self._bench_inspect_cd[b_loc_cd]
         if self.is_in_cooldown(sig):
             eff_cd = self._effective_cooldown_s(sig)
             cd_txt = f"{eff_cd:.2f}s" if eff_cd < 1.0 else f"{eff_cd:.0f}s"
@@ -1580,11 +1615,17 @@ class ClosedLoopExecutor:
         at = action.action_type
         p = action.params
 
-        # Verify BUY_SHOP via multi-step polling (empty slot OR disappearance delta)
+        # Verify BUY_SHOP via multi-step polling (empty slot OR disappearance delta + single-slot card-gone check)
         if at == ActionType.BUY_SHOP:
             self.clear_post_roll_shop_bgr()
             ck = str(p.get("champ_key", ""))
             slot_idx = int(p.get("slot", 0))
+            expected_ck = normalize_champ_key(ck)
+            if not expected_ck:
+                with self.state._lock:
+                    sh_cur = list(self.state.shop or [])
+                if 0 <= slot_idx < len(sh_cur) and sh_cur[slot_idx]:
+                    expected_ck = normalize_champ_key(str(sh_cur[slot_idx]))
             post_rect = self._shop_slot_capture_rect(win, slot_idx)
             if self._grab_fn is not None and post_rect is not None and win.get("found"):
                 bought_ok = False
@@ -1592,7 +1633,7 @@ class ClosedLoopExecutor:
                 pre_f = pre_slot_bgr.astype(np.float32) if pre_slot_bgr is not None else None
                 pre_mean = float(pre_f.mean()) if pre_f is not None else 0.0
                 pre_std = float(pre_f.std()) if pre_f is not None else 0.0
-                for poll_wait in (0.0, 0.035, 0.060, 0.080):
+                for poll_wait in (0.040, 0.065, 0.090):
                     if poll_wait > 0.0:
                         time.sleep(poll_wait)
                     slot_bgr = self._grab_rect(post_rect)
@@ -1608,22 +1649,34 @@ class ClosedLoopExecutor:
                         post_mean = float(post_f.mean())
                         post_std = float(post_f.std())
                         if mean_abs_diff >= 18.0 and (post_std < pre_std * 0.60 or post_mean < pre_mean - 16.0):
-                            bought_ok = True
-                            break
+                            still_same = False
+                            if (
+                                expected_ck
+                                and self.shop_scanner is not None
+                                and hasattr(self.shop_scanner, "verify_single_slot")
+                                and callable(getattr(self.shop_scanner, "verify_single_slot", None))
+                            ):
+                                try:
+                                    v_chk = self.shop_scanner.verify_single_slot(
+                                        slot_bgr, expected_ck, use_nameplate_ocr=False
+                                    )
+                                    still_same = bool(v_chk[0]) if isinstance(v_chk, (tuple, list)) else bool(v_chk)
+                                except Exception:
+                                    still_same = False
+                            if not still_same:
+                                bought_ok = True
+                                break
                 if valid_grabs == 0:
                     return False, "Không chụp được ảnh ô shop sau khi click (valid_grabs=0)"
                 if not bought_ok:
-                    # P0-3 / Bug 1B: Trigger bench_full_detected (6s TTL) when gold >= cost AND (len >= 8 or 2 consecutive misses at len >= 5)
+                    # Trigger bench_full_detected (6s TTL) when gold >= cost AND (len >= 8 or >= 2 misses at ANY bench len)
                     cost_chk = int(p.get("cost") or 0)
                     with self.state._lock:
                         cur_gold = int(self.state.gold)
                         cur_bench_len = len(self.state.bench)
-                    if cur_gold >= cost_chk and cur_bench_len >= 8:
+                    if cur_gold >= cost_chk:
                         self._bench_full_miss_streak += 1
-                        self.bench_full_detected = True
-                    elif cur_gold >= cost_chk and cur_bench_len >= 5:
-                        self._bench_full_miss_streak += 1
-                        if self._bench_full_miss_streak >= 2:
+                        if cur_bench_len >= 8 or self._bench_full_miss_streak >= 2:
                             self.bench_full_detected = True
                     else:
                         self._bench_full_miss_streak = 0
@@ -1710,7 +1763,10 @@ class ClosedLoopExecutor:
                     if not swapped_ok:
                         return False, f"Hoán đổi tướng từ Bench #{b_idx + 1} vào ({rc[0]},{rc[1]}) không tạo thay đổi trên sân"
             self.state.move_unit(("bench", b_idx), ("board", rc))
+            self._bench_inspect_fails.pop(b_idx, None)
+            self._bench_inspect_cd.pop(b_idx, None)
             self.bench_full_detected = False
+            self._clear_all_shop_slot_cooldowns()
             return True, f"Đã đưa tướng từ Bench #{b_idx + 1} lên ({rc[0]},{rc[1]})"
 
         # Verify ROLL_SHOP via progressive polling + single calibrated Roll button click fallback on UE5 focus drop
@@ -1892,7 +1948,10 @@ class ClosedLoopExecutor:
                         return False, "Không chụp được ảnh hàng chờ sau khi bán tướng (valid_polls=0)"
                     return False, f"Hàng chờ chưa giảm tướng sau phím E & kéo bán ({pre_bench_count} tướng)"
             removed = self.state.remove_bench_unit(b_idx)
+            self._bench_inspect_fails.pop(b_idx, None)
+            self._bench_inspect_cd.pop(b_idx, None)
             self.bench_full_detected = False
+            self._clear_all_shop_slot_cooldowns()
             if removed is not None:
                 if removed.items:
                     self.state.return_items_to_bench(list(removed.items))
@@ -2285,6 +2344,189 @@ class ClosedLoopExecutor:
                 self.camera_away = True
         elif at == ActionType.RETURN_HOME_BOARD:
             self.camera_away = False
+        elif at == ActionType.INSPECT_UNIT:
+            zone_ins = str(p.get("zone", "board"))
+            loc_ins = p.get("loc")
+            ocr_eng = getattr(self, "ocr", None) or (
+                getattr(self.shop_scanner, "ocr", None) if self.shop_scanner is not None else None
+            )
+            read_panel_fn = getattr(ocr_eng, "read_inspect_panel_champion", None) if ocr_eng is not None else None
+            if zone_ins == "bench" and not self.enable_vision_verify and self._grab_fn is None:
+                return True, f"Đã thực thi {action.label or at.value}"
+            if zone_ins == "bench" or (self._grab_fn is not None and callable(read_panel_fn)):
+                time.sleep(0.090)
+                hs_ins = float(win.get("hud_scale") or win.get("scale") or 1.0)
+                w_ins = int(win.get("width", 1920))
+                panel_rect = [
+                    int(win.get("left", 0) + w_ins - 295 * hs_ins),
+                    int(win.get("top", 0) + 135 * hs_ins),
+                    int(280 * hs_ins),
+                    int(230 * hs_ins),
+                ]
+                panel_bgr = self._grab_rect(panel_rect)
+                name_idx = (
+                    (
+                        getattr(self.shop_scanner, "name_index", None)
+                        or getattr(self.shop_scanner, "_name_index", None)
+                        or []
+                    )
+                    if self.shop_scanner is not None
+                    else []
+                )
+                champ_costs = (
+                    (
+                        getattr(self.shop_scanner, "champ_costs", None)
+                        or getattr(self.shop_scanner, "_champ_costs", None)
+                        or {}
+                    )
+                    if self.shop_scanner is not None
+                    else {}
+                )
+                champ_key_det: Optional[str] = None
+                star_det: int = 1
+                if panel_bgr is not None and getattr(panel_bgr, "size", 0) > 0 and callable(read_panel_fn):
+                    try:
+                        ins_res = read_panel_fn(panel_bgr, name_idx, champ_costs)
+                    except TypeError:
+                        try:
+                            ins_res = read_panel_fn(panel_bgr, name_idx)
+                        except TypeError:
+                            ins_res = read_panel_fn(panel_bgr)
+                    except Exception:
+                        ins_res = None
+                    if isinstance(ins_res, dict):
+                        raw_k = ins_res.get("champ_key") or ins_res.get("key") or ""
+                        ck_cand = normalize_champ_key(str(raw_k))
+                        if ck_cand and ck_cand != "unknown":
+                            champ_key_det = ck_cand
+                        try:
+                            star_det = max(1, min(3, int(ins_res.get("star") or 1)))
+                        except (TypeError, ValueError):
+                            star_det = 1
+                    elif isinstance(ins_res, (tuple, list)):
+                        if len(ins_res) >= 1 and ins_res[0]:
+                            ck_cand = normalize_champ_key(str(ins_res[0]))
+                            if ck_cand and ck_cand != "unknown":
+                                champ_key_det = ck_cand
+                        if len(ins_res) >= 2 and ins_res[1] is not None:
+                            try:
+                                star_det = max(1, min(3, int(ins_res[1]) or 1))
+                            except (TypeError, ValueError):
+                                star_det = 1
+                    elif isinstance(ins_res, str) and ins_res.strip():
+                        ck_cand = normalize_champ_key(ins_res)
+                        if ck_cand and ck_cand != "unknown":
+                            champ_key_det = ck_cand
+
+                close_pt_raw = win.get("inspect_close_pt", (30, 30))
+                closed_panel = False
+                if close_pt_raw and hasattr(self.controller, "close_inspect_panel"):
+                    try:
+                        closed_panel = bool(
+                            self.controller.close_inspect_panel((int(close_pt_raw[0]), int(close_pt_raw[1])))
+                        )
+                    except Exception:
+                        closed_panel = False
+                if hasattr(self.controller, "park_cursor_safe"):
+                    try:
+                        self.controller.park_cursor_safe(win)
+                    except Exception:
+                        pass
+
+                if zone_ins == "bench" and loc_ins is not None:
+                    b_loc = int(loc_ins)
+                    if champ_key_det:
+                        with self.state._lock:
+                            prev_bu = self.state.bench.get(b_loc)
+                            prev_b_items = list(getattr(prev_bu, "items", []) or []) if prev_bu is not None else []
+                        if hasattr(self.state, "set_bench_unit") and callable(getattr(self.state, "set_bench_unit", None)):
+                            try:
+                                if prev_b_items:
+                                    self.state.set_bench_unit(b_loc, champ_key_det, int(star_det), items=prev_b_items)
+                                else:
+                                    self.state.set_bench_unit(b_loc, champ_key_det, int(star_det))
+                            except TypeError:
+                                self.state.set_bench_unit(b_loc, champ_key_det, int(star_det))
+                            merged_on_inspect = False
+                            with self.state._lock:
+                                if hasattr(self.state, "_check_star_merge_detail"):
+                                    m_any, m_bd = self.state._check_star_merge_detail(
+                                        champ_key_det, bench_only=bool(self.state.in_combat)
+                                    )
+                                    if m_any:
+                                        merged_on_inspect = True
+                                        if hasattr(self.state, "_recount_equipped"):
+                                            self.state._recount_equipped()
+                                        if hasattr(self.state, "_touch_domain"):
+                                            if m_bd:
+                                                self.state._touch_domain("bench", "board")
+                                            else:
+                                                self.state._touch_domain("bench")
+                            if merged_on_inspect:
+                                self.bench_full_detected = False
+                                self._clear_all_shop_slot_cooldowns()
+                        else:
+                            with self.state._lock:
+                                prev_u = self.state.bench.get(b_loc)
+                                if prev_u is not None:
+                                    prev_u.key = champ_key_det
+                                    prev_u.star = int(star_det)
+                                    prev_u.identity_verified = True
+                                if hasattr(self.state, "_unknown_bench_created_ts"):
+                                    self.state._unknown_bench_created_ts.pop(b_loc, None)
+                                if hasattr(self.state, "_check_star_merge_detail"):
+                                    self.state._check_star_merge_detail(
+                                        champ_key_det, bench_only=bool(self.state.in_combat)
+                                    )
+                                if hasattr(self.state, "_touch_domain"):
+                                    self.state._touch_domain("bench")
+                        self._bench_inspect_fails[b_loc] = 0
+                        self._bench_inspect_cd.pop(b_loc, None)
+                        return True, f"Đã nhận diện tướng Bench #{b_loc + 1}: {champ_key_det} ({star_det}★)"
+
+                    self._bench_inspect_fails[b_loc] = self._bench_inspect_fails.get(b_loc, 0) + 1
+                    self._bench_inspect_cd[b_loc] = time.monotonic() + 8.0
+                    purged_phantom = False
+                    bcs_rect_ins = win.get("bench_scan_rect")
+                    bench_slots_ins = win.get("bench_slots") or []
+                    if (
+                        self.board_scanner is not None
+                        and self._grab_fn is not None
+                        and bcs_rect_ins
+                        and len(bcs_rect_ins) == 4
+                        and 0 <= b_loc < len(bench_slots_ins)
+                    ):
+                        bcs_crop_ins = self._grab_rect(bcs_rect_ins)
+                        if bcs_crop_ins is not None and getattr(bcs_crop_ins, "size", 0) > 0:
+                            sc_ins = float(win.get("scale") or 1.0)
+                            try:
+                                b_bars_ins = self.board_scanner.detect_green_hp_bars(
+                                    bcs_crop_ins, int(bcs_rect_ins[0]), int(bcs_rect_ins[1]), sc_ins
+                                )
+                            except TypeError:
+                                b_bars_ins = self.board_scanner.detect_green_hp_bars(bcs_crop_ins, scale=sc_ins)
+                            map_bench_fn = getattr(
+                                self.board_scanner, "map_bars_to_bench", BoardVisionScanner.map_bars_to_bench
+                            )
+                            occ_bench_ins = map_bench_fn(b_bars_ins, bench_slots_ins, sc_ins)
+                            if b_loc not in occ_bench_ins:
+                                self.state.remove_bench_unit(b_loc)
+                                self._bench_inspect_cd.pop(b_loc, None)
+                                self._bench_inspect_fails.pop(b_loc, None)
+                                self.bench_full_detected = False
+                                self._clear_all_shop_slot_cooldowns()
+                                purged_phantom = True
+                    if purged_phantom:
+                        return False, f"Không thấy thanh máu tại Bench #{b_loc + 1} khi soi — đã xóa ô unknown ảo"
+                    return False, f"Chưa đọc được tên tướng Bench #{b_loc + 1} từ bảng Inspect (tạm khóa 8s)"
+                elif zone_ins == "board" and champ_key_det and isinstance(loc_ins, (list, tuple)) and len(loc_ins) == 2:
+                    rc_ins = (int(loc_ins[0]), int(loc_ins[1]))
+                    if hasattr(self.state, "set_board_unit"):
+                        with self.state._lock:
+                            prev_bd_u = self.state.board.get(rc_ins)
+                            prev_bd_items = list(getattr(prev_bd_u, "items", []) or []) if prev_bd_u is not None else []
+                        self.state.set_board_unit(rc_ins[0], rc_ins[1], champ_key_det, int(star_det), items=prev_bd_items)
+                    return True, f"Đã nhận diện tướng ô ({rc_ins[0]},{rc_ins[1]}): {champ_key_det} ({star_det}★)"
         elif at == ActionType.LOCK_SHOP:
             self.clear_post_roll_shop_bgr()
             lock_rect = win.get("shop_lock_rect")

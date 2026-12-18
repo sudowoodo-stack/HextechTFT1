@@ -338,6 +338,7 @@ class BotRunner(QObject):
         self._last_armory_action_ts: float = 0.0
         self._last_aug_reroll_ts: float = 0.0
         self._last_combat_exit_ts: float = 0.0
+        self._last_carousel_exit_ts: float = 0.0
         self._last_match_reset_ts: float = 0.0
         self._last_item_action_stage: str = ""
         self._warned_3star: set[str] = set()
@@ -494,6 +495,7 @@ class BotRunner(QObject):
         self._combat_zero_streak = 0
         self._last_gold_ok_ts = 0.0
         self._last_combat_exit_ts = 0.0
+        self._last_carousel_exit_ts = 0.0
         self._last_item_action_stage = ""
         self._warned_3star.clear()
         self.enemy_carry_side = "center"
@@ -533,6 +535,8 @@ class BotRunner(QObject):
 
     def reload_vision_templates(self) -> Tuple[int, int]:
         self.shop_scanner.set_champion_metadata(self.db.champions)
+        self.agent_executor.ocr = self.ocr
+        self.agent_executor.shop_scanner = self.shop_scanner
         n_champ = self.shop_scanner.load_templates()
         n_item = self.item_scanner.load_icons()
         return n_champ, n_item
@@ -540,6 +544,16 @@ class BotRunner(QObject):
     def _get_targets_snapshot(self) -> Tuple[List[str], Optional[MetaComp]]:
         with self._targets_lock:
             return list(self.target_champs), self.active_comp
+
+    def _is_confirmed_three_star(self, ck: str) -> bool:
+        """Return True ONLY when state tracks an actual 3★ unit or TFT.log confirmed 3★ star-up."""
+        ck_norm = normalize_champ_key(str(ck or ""))
+        if not ck_norm:
+            return False
+        if self.fsm_planner._has_three_star(self.state.to_dict(), ck_norm):
+            return True
+        starred_3 = getattr(self.event_stream, "starred_3_champs", None) or set()
+        return ck_norm in {normalize_champ_key(str(x)) for x in starred_3 if x}
 
     def _remove_target_champ(self, ck: str) -> None:
         with self._targets_lock:
@@ -2168,7 +2182,10 @@ class BotRunner(QObject):
                     boot_streak = self.event_stream.win_streak
                     boot_phase = self.event_stream.phase
                     boot_afks = list(self.event_stream.afk_players)
+                    boot_stage_floor = getattr(self.event_stream, "stage_floor", "")
             if need_bootstrap:
+                if boot_stage_floor:
+                    self._promote_stage_floor_if_behind(boot_stage_floor)
                 if boot_phase in ("planning", "combat", "carousel"):
                     self.live_pool.apply_log_phase(boot_phase)
                     self.state.update_hud(in_combat=(boot_phase == "combat"))
@@ -2216,6 +2233,11 @@ class BotRunner(QObject):
                 elif k == "phase_change":
                     ph = str(d.get("phase") or "")
                     prev_ph = str(d.get("prev") or "")
+                    self._promote_stage_floor_if_behind(
+                        d.get("stage_floor") or getattr(self.event_stream, "stage_floor", "")
+                    )
+                    if prev_ph == "carousel" or d.get("depart"):
+                        self._last_carousel_exit_ts = now
                     self._round_timer_s = None
                     self._round_timer_ts = 0.0
                     self.live_pool.apply_log_phase(ph)
@@ -2252,6 +2274,7 @@ class BotRunner(QObject):
                         st_val = d.get("streak")
                         self.state.update_hud(in_combat=False, streak=st_val if st_val is not None else None)
                         if prev_ph == "carousel" or d.get("depart"):
+                            self._last_carousel_exit_ts = now
                             self._reset_carousel_runtime()
                     elif ph == "carousel":
                         self._round_spell_champs.clear()
@@ -2346,6 +2369,11 @@ class BotRunner(QObject):
                         self._last_armory_action_ts = now
                     self.armory_hud_signal.emit([])
                 elif k == "augment_open":
+                    self._promote_stage_floor_if_behind(
+                        d.get("stage_floor") or getattr(self.event_stream, "stage_floor", "")
+                    )
+                    if (parse_stage(self.state.stage) or (1, 1))[0] == 1:
+                        self.state.update_hud(stage="2-1")
                     self.agent_executor.rerolled_aug_slots.clear()
                     self.agent_executor._reroll_fail_slots.clear()
                     with self._modal_lock:
@@ -2419,6 +2447,17 @@ class BotRunner(QObject):
             "rerolled_slots": sorted(self.agent_executor.rerolled_aug_slots),
         }
 
+    def _promote_stage_floor_if_behind(self, stage_floor_raw: Any) -> None:
+        """Promote self.state.stage immediately when TFT.log reports a reliable stage_floor ahead of OCR."""
+        sf_str = str(stage_floor_raw or "").strip()
+        sf_pair = parse_stage(sf_str) if sf_str else None
+        if sf_pair is None:
+            return
+        cur_raw = str(self.state.stage or "").strip()
+        cur_pair = parse_stage(cur_raw) if cur_raw else None
+        if not cur_raw or cur_pair is None or cur_pair < sf_pair:
+            self.state.update_hud(stage=sf_str)
+
     def _clear_augment_state(self, force_emit: bool = False) -> None:
         with self._modal_lock:
             was_active = bool(self._latest_aug_titles or self._latest_aug_payload or self._last_aug_sig)
@@ -2441,18 +2480,29 @@ class BotRunner(QObject):
             last_scan_ts = self._last_aug_scan_ts
         if self.agent_executor.camera_away or has_armory:
             return False
+        log_modal_open = bool(getattr(self.event_stream, "augment_modal_open", False))
+        st_pair = parse_stage(self.state.stage) or (2, 1)
+        if log_modal_open:
+            if st_pair[0] == 1:
+                self.state.update_hud(stage="2-1")
+                st_pair = (2, 1)
+            elif st_pair == (3, 1):
+                self.state.update_hud(stage="3-2")
+                st_pair = (3, 2)
+            elif st_pair == (4, 1):
+                self.state.update_hud(stage="4-2")
+                st_pair = (4, 2)
         if self._compute_active_phase() != "planning":
             return False
-        st_pair = parse_stage(self.state.stage) or (2, 1)
-        if st_pair[0] == 1:
-            return False
-        log_open = bool(getattr(self.event_stream, "augment_modal_open", False))
-        if log_open:
+        if log_modal_open:
             aug_open_ts = float(getattr(self.event_stream, "augment_open_ts", 0.0) or 0.0)
             if aug_open_ts > 0.0 and (now - aug_open_ts) < 0.55:
                 return False
             return (now - last_scan_ts) >= 0.35
-        if st_pair in ((2, 1), (3, 2), (4, 2)) or has_payload:
+        path_b_stage_ok = st_pair in ((2, 1), (3, 1), (3, 2), (4, 1), (4, 2)) or (
+            st_pair[0] == 1 and (self.state.level >= 3 or (self.current_gold or self.state.gold or 0) >= 2)
+        )
+        if path_b_stage_ok or has_payload:
             return (now - last_scan_ts) >= 2.0
         return False
 
@@ -2468,8 +2518,19 @@ class BotRunner(QObject):
         """Tiered Anti-FP Augment Modal Scanner + Challenger 5-Factor Evaluator + Rich HUD Payload Emitter."""
         now_ts = time.time() if now is None else float(now)
         frame_ts = now_ts if cap_ts is None else float(cap_ts)
-        cur_phase = self._compute_active_phase()
+        log_modal_open = bool(getattr(self.event_stream, "augment_modal_open", False))
         st_pair = parse_stage(self.state.stage) or (2, 1)
+        if log_modal_open:
+            if st_pair[0] == 1:
+                self.state.update_hud(stage="2-1")
+                st_pair = (2, 1)
+            elif st_pair == (3, 1):
+                self.state.update_hud(stage="3-2")
+                st_pair = (3, 2)
+            elif st_pair == (4, 1):
+                self.state.update_hud(stage="4-2")
+                st_pair = (4, 2)
+        cur_phase = self._compute_active_phase()
 
         with self._modal_lock:
             has_armory = bool(self._latest_armory_items)
@@ -2479,8 +2540,16 @@ class BotRunner(QObject):
             last_aug_scan_ts = self._last_aug_scan_ts
             has_payload = self._latest_aug_payload is not None
 
-        # Universal exclusions: planning only, stage != 1-x, home board, no Armory modal, outside suppression
-        if cur_phase != "planning" or st_pair[0] == 1 or self.agent_executor.camera_away or has_armory:
+        path_b_stage1_ok = bool(
+            st_pair[0] == 1 and (self.state.level >= 3 or (self.current_gold or self.state.gold or 0) >= 2)
+        )
+        # Universal exclusions: planning only, stage != 1-x (unless log_modal_open or Path B post-1-2 fallback), home board, no Armory modal
+        if (
+            cur_phase != "planning"
+            or (st_pair[0] == 1 and not log_modal_open and not path_b_stage1_ok)
+            or self.agent_executor.camera_away
+            or has_armory
+        ):
             if has_aug:
                 self._clear_augment_state(force_emit=False)
             return False
@@ -2488,7 +2557,6 @@ class BotRunner(QObject):
             return False
 
         rerolled_slots = self._sync_augment_round_safe()
-        log_modal_open = bool(getattr(self.event_stream, "augment_modal_open", False))
         aug_open_ts = float(getattr(self.event_stream, "augment_open_ts", 0.0) or 0.0)
         if log_modal_open and aug_open_ts > 0.0 and (now_ts - aug_open_ts) < 0.55:
             return False
@@ -2498,7 +2566,8 @@ class BotRunner(QObject):
                 if (now_ts - last_aug_scan_ts) < 0.35:
                     return False
             else:
-                if st_pair not in ((2, 1), (3, 2), (4, 2)) and not has_payload:
+                path_b_stage_ok = st_pair in ((2, 1), (3, 1), (3, 2), (4, 1), (4, 2)) or path_b_stage1_ok
+                if not path_b_stage_ok and not has_payload:
                     return False
                 if (now_ts - last_aug_scan_ts) < 2.0:
                     return False
@@ -2572,8 +2641,19 @@ class BotRunner(QObject):
             except Exception:
                 contested_cnt = 0
 
+        if st_pair[0] == 1:
+            eff_stage = "2-1"
+        elif st_pair == (3, 1):
+            eff_stage = "3-2"
+        elif st_pair == (4, 1):
+            eff_stage = "4-2"
+        else:
+            eff_stage = self.state.stage
+        st_dict_aug = self.state.to_dict()
+        if eff_stage and st_dict_aug.get("stage") != eff_stage:
+            st_dict_aug["stage"] = eff_stage
         aug_ctx = self._build_augment_context(
-            self.state.to_dict(),
+            st_dict_aug,
             live_players=players_snap,
             overall_win_chance=self._overall_win_chance,
             contested_count=contested_cnt,
@@ -2584,7 +2664,7 @@ class BotRunner(QObject):
         aug_res = self.augment_advisor.score_choices(
             titles,
             comp_snap,
-            stage=self.state.stage,
+            stage=eff_stage,
             ctx=aug_ctx,
             rerolled_slots=rerolled_slots,
             comp_selector=self.comp_selector,
@@ -2671,7 +2751,7 @@ class BotRunner(QObject):
             enriched_choices.append(enriched)
 
         payload: Dict[str, Any] = {
-            "stage": str(aug_res.get("stage") or self.state.stage),
+            "stage": str(aug_res.get("stage") or eff_stage or self.state.stage),
             "hp": int(aug_res.get("hp", self.state.hp)),
             "gold": int(aug_res.get("gold", self.state.gold)),
             "picked_augments": list(aug_res.get("picked_augments") or []),
@@ -2704,6 +2784,8 @@ class BotRunner(QObject):
             self._latest_aug_titles = list(titles)
             self._latest_aug_scan = scan_res
             self._latest_aug_payload = payload
+            if eff_stage and eff_stage != self.state.stage:
+                self.state.update_hud(stage=eff_stage)
 
             # Remember valid scored cards (all 3 or >=2 solid matches) for manual click & close-time tracking;
             # preserve prior >=0.65 card slot if 1 card just faded below 0.35 right before augment_close!
@@ -2761,7 +2843,15 @@ class BotRunner(QObject):
         if lp_phase == "carousel" or es_phase == "carousel":
             return "carousel"
         if st_pair is not None:
-            if st_pair == (1, 1) and es_phase == "unknown":
+            if (
+                st_pair == (1, 1)
+                and es_phase == "unknown"
+                and not bool(getattr(self.event_stream, "augment_modal_open", False))
+                and self.state.level <= 1
+                and (self.current_gold or self.state.gold or 0) == 0
+                and not self.state.board
+                and not self.state.bench
+            ):
                 return "carousel"
             depart_ts = float(getattr(self.event_stream, "carousel_depart_ts", 0.0) or 0.0)
             just_departed = depart_ts > 0.0 and (time.time() - depart_ts) < 6.0
@@ -3729,6 +3819,8 @@ class BotRunner(QObject):
         )
         _free_per_rnd, free_rolls_rem, compat_free_used_stage = self._compute_free_rolls_remaining()
         eco_floor_cfg = max(0, min(100, int(getattr(self.cfg, "eco_threshold", 50))))
+        uninsp_bench_fn = getattr(self.agent_executor, "get_uninspectable_bench_slots", None)
+        uninsp_bench_slots = uninsp_bench_fn() if callable(uninsp_bench_fn) else set()
         opt_plan_kwargs: Dict[str, Any] = dict(
             play_style_override=self.play_style_override,
             pandora_items_override=self._pandora_items_detected,
@@ -3739,6 +3831,7 @@ class BotRunner(QObject):
             step_guide=step_guide_snap,
             item_cooldown_locs=item_cd_locs,
             shop_cooldown_slots=shop_cd_slots,
+            uninspectable_bench_slots=uninsp_bench_slots,
             swap_cooldown_champs=swap_cd_champs,
             swap_cooldowns=swap_cd_pairs,
             round_swaps_done=self._round_swaps_done,
@@ -3846,7 +3939,7 @@ class BotRunner(QObject):
             return planned
         is_bench_full = (
             len(bench) >= (8 if phase == "combat" else 9)
-            or (self.agent_executor.bench_full_detected and len(bench) >= 7)
+            or (self.agent_executor.bench_full_detected and len(bench) >= 1)
         )
         if is_bench_full:
             return planned
@@ -4796,6 +4889,7 @@ class BotRunner(QObject):
                                 ActionType.USE_MAGNETIC_REMOVER,
                                 ActionType.USE_REFORGER,
                                 ActionType.USE_DUPLICATOR,
+                                ActionType.INSPECT_UNIT,
                             )
                             aug_lock_active = bool(getattr(self.event_stream, "augment_modal_open", False))
                             if aug_lock_active and not any(
@@ -4825,11 +4919,16 @@ class BotRunner(QObject):
                                     ActionType.REROLL_AUGMENT,
                                 ):
                                     continue
-                                # Post-combat deploy grace: avoid 25x deploy spam while board units animate back (board_n == 0 for <2.5s)
+                                # Post-combat & post-carousel deploy grace: avoid deploy spam while board units animate back
                                 if chosen.action_type == ActionType.DEPLOY_BENCH_TO_BOARD:
                                     with self.state._lock:
                                         cur_board_len = len(self.state.board)
-                                    if cur_board_len == 0 and (time.time() - self._last_combat_exit_ts) < 2.5:
+                                    _car_ret_dep = getattr(self.event_stream, "is_carousel_returning", False)
+                                    is_car_ret_dep = bool(_car_ret_dep() if callable(_car_ret_dep) else _car_ret_dep)
+                                    if cur_board_len == 0 and (
+                                        (time.time() - max(self._last_combat_exit_ts, self._last_carousel_exit_ts)) < 3.5
+                                        or is_car_ret_dep
+                                    ):
                                         continue
                                 # Block shop/XP/roll actions while UE 5.7 "Sell for Xg" banner replaces the shop or Shop HUD is hidden!
                                 if (sell_banner_active or not shop_hud_visible) and chosen.action_type in (
@@ -4900,7 +4999,7 @@ class BotRunner(QObject):
                                         ck = buy_credit_ck or normalize_champ_key(str(chosen.params.get("champ_key") or ""))
                                         if ck:
                                             info = self.live_pool.record_midround_buy(ck)
-                                            if info["reached_3star"]:
+                                            if info.get("reached_3star") and self._is_confirmed_three_star(ck):
                                                 self._remove_target_champ(ck)
                                                 self.emit_log(f"⭐⭐⭐ [{info['display_name']}] đã đủ 9/9 bản sao — tự bỏ chọn!")
                                     elif at in (ActionType.SELL_BENCH, ActionType.SELL_BOARD):
@@ -5112,7 +5211,7 @@ class BotRunner(QObject):
                                         if res.status == "failed_verify" and log_matched:
                                             self.state.record_buy(buy_credit_ck)
                                             info_fv = self.live_pool.record_midround_buy(buy_credit_ck)
-                                            if info_fv["reached_3star"]:
+                                            if info_fv.get("reached_3star") and self._is_confirmed_three_star(buy_credit_ck):
                                                 self._remove_target_champ(buy_credit_ck)
                                                 self.emit_log(f"⭐⭐⭐ [{info_fv['display_name']}] đã đủ 9/9 bản sao — tự bỏ chọn!")
                                     if chosen.action_type == ActionType.PICKUP_ORB:
@@ -5361,7 +5460,7 @@ class BotRunner(QObject):
                                                         f"🛒 Đã mua {info['display_name']} (ô #{slot_idx + 1}, {int(score * 100)}%) "
                                                         f"• Sở hữu {info['bought']}/9 • Còn bể {info['remaining']}/{info['pool_total']}"
                                                     )
-                                                    if info["reached_3star"]:
+                                                    if info.get("reached_3star") and self._is_confirmed_three_star(ck_norm):
                                                         self._remove_target_champ(ck_norm)
                                                         self.emit_log(f"⭐⭐⭐ [{info['display_name']}] đã đủ 9/9 bản sao — tự bỏ chọn!")
                                                     if self._stop_event.wait(0.18):
@@ -5387,7 +5486,7 @@ class BotRunner(QObject):
                                                 f"🛒 Đã mua {info['display_name']} (ô #{slot_idx + 1}, {int(score * 100)}%) "
                                                 f"• Sở hữu {info['bought']}/9 • Còn bể {info['remaining']}/{info['pool_total']}"
                                             )
-                                            if info["reached_3star"]:
+                                            if info.get("reached_3star") and self._is_confirmed_three_star(target_ck):
                                                 self._remove_target_champ(target_ck)
                                                 self.emit_log(f"⭐⭐⭐ [{info['display_name']}] đã đủ 9/9 bản sao — tự bỏ chọn!")
                                             if self._stop_event.wait(0.18):
@@ -5731,6 +5830,7 @@ class BotRunner(QObject):
                                 max_xp=mxp,
                                 capture_ts=cap_ts,
                             )
+                            self._promote_stage_floor_if_behind(getattr(self.event_stream, "stage_floor", ""))
                             if str(self.state.stage or "").strip() != prev_stage_lt and t_val is None:
                                 self._round_timer_s = None
                                 self._round_timer_ts = 0.0
@@ -5919,6 +6019,13 @@ class BotRunner(QObject):
                                                     self._latest_orbs_xy = []
                                                     self._orb_pending_confirm = False
 
+                                sh_vis_p = True
+                                if win.get("xp_btn_rect") and win.get("roll_btn_rect"):
+                                    xpb_p = _crop(win["xp_btn_rect"])
+                                    rlb_p = _crop(win["roll_btn_rect"])
+                                    if xpb_p.size > 0 and rlb_p.size > 0:
+                                        sh_vis_p = ShopTemplateScanner.is_shop_hud_visible(xpb_p, rlb_p)
+
                                 bs_rect = win["board_scan_rect"]
                                 bs_crop = _crop(bs_rect)
                                 occ_hexes: List[Tuple[int, int]] = []
@@ -5968,12 +6075,6 @@ class BotRunner(QObject):
                                             and sh_crop_p.size > 0
                                             and ShopTemplateScanner.is_sell_banner(sh_crop_p)
                                         )
-                                        sh_vis_p = True
-                                        if win.get("xp_btn_rect") and win.get("roll_btn_rect"):
-                                            xpb_p = _crop(win["xp_btn_rect"])
-                                            rlb_p = _crop(win["roll_btn_rect"])
-                                            if xpb_p.size > 0 and rlb_p.size > 0:
-                                                sh_vis_p = ShopTemplateScanner.is_shop_hud_visible(xpb_p, rlb_p)
                                         if orb_crop_p.size > 0:
                                             self._scan_live_orbs_now(
                                                 win,
@@ -5996,10 +6097,26 @@ class BotRunner(QObject):
                                         b_bars = BoardVisionScanner.detect_green_hp_bars(bcs_crop, bcs_rect[0], bcs_rect[1], win["scale"])
                                         occ_bench = BoardVisionScanner.map_bars_to_bench(b_bars, win["bench_slots"], win["scale"])
 
-                                # Sync live board & bench into TFTGameStateTracker (skip if bot started acting/dragging mid-scan or during 2.2s post-combat settle!)
+                                # Sync live board & bench into TFTGameStateTracker (skip during action/drag, post-combat/post-carousel return, modals, zoom, or hidden Shop HUD!)
+                                now_sync = time.time()
+                                _car_ret_sync = getattr(self.event_stream, "is_carousel_returning", False)
+                                is_car_ret_sync = bool(_car_ret_sync() if callable(_car_ret_sync) else _car_ret_sync)
+                                with self._modal_lock:
+                                    modal_open_sync = bool(
+                                        self._latest_aug_titles
+                                        or self._latest_armory_items
+                                        or now_sync < self._anvil_opened_until
+                                    )
                                 if (
                                     not (self._action_in_flight or self.controller.is_bot_dragging)
-                                    and (time.time() - self._last_combat_exit_ts) >= 2.2
+                                    and (now_sync - self._last_combat_exit_ts) >= 2.2
+                                    and (now_sync - self._last_carousel_exit_ts) >= 3.2
+                                    and not is_car_ret_sync
+                                    and not bool(getattr(self.event_stream, "augment_modal_open", False))
+                                    and not bool(getattr(self.event_stream, "armory_modal_open", False))
+                                    and not modal_open_sync
+                                    and now_sync >= float(getattr(self.event_stream, "encounter_zoom_until", 0.0) or 0.0)
+                                    and sh_vis_p
                                 ):
                                     eog_units: List[Dict[str, Any]] = []
                                     if not self.live_pool.is_match_finished:

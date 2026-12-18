@@ -906,37 +906,48 @@ class StageGuidePlanner:
                 bridge_deficit = deficit
                 progress_text = f"{cur_u}/{req_u} tướng kích mốc"
                 if in_min_window and not past_max_window:
-                    urgent = cur_u < req_u
                     owned_core_in_pool = {c for c in owned_pool if c in comp_core_set}
                     needed_bridge_slots = max(0, req_u - len(owned_core_in_pool))
-                    owned_bridges = [
-                        bc
-                        for bc in inferred_bridges
-                        if bc not in comp_core_set and bc in owned_pool
-                    ]
-                    owned_bridges.sort(
-                        key=lambda bc: (
-                            0 if bc in board_keys else 1,
-                            -max_star_total.get(bc, 1),
-                            self._champ_cost(bc),
-                            inferred_bridges.index(bc),
-                        )
+                    is_single_bridge_cap = (phase in ("S3_BRIDGE", "S4_ROLLDOWN")) or (cur_lvl <= 6)
+                    if is_single_bridge_cap:
+                        needed_bridge_slots = min(needed_bridge_slots, 1)
+                    can_export_bridges = (
+                        not is_single_bridge_cap
+                        or ((len(owned_core_in_pool) + 1 >= req_u) and (cur_lvl >= req_u))
                     )
-                    if deficit > 0:
-                        missing_bridges = [
+                    urgent = (cur_u < req_u) and can_export_bridges
+                    if can_export_bridges and needed_bridge_slots > 0:
+                        owned_bridges = [
                             bc
                             for bc in inferred_bridges
-                            if bc not in comp_core_set and bc not in owned_pool
+                            if bc not in comp_core_set and bc in owned_pool
                         ]
-                        missing_bridges.sort(key=lambda bc: (self._champ_cost(bc), inferred_bridges.index(bc)))
-                        mission_bridges = owned_bridges + missing_bridges
+                        owned_bridges.sort(
+                            key=lambda bc: (
+                                0 if bc in board_keys else 1,
+                                -max_star_total.get(bc, 1),
+                                self._champ_cost(bc),
+                                inferred_bridges.index(bc),
+                            )
+                        )
+                        if len(owned_bridges) < needed_bridge_slots and deficit > 0:
+                            missing_bridges = [
+                                bc
+                                for bc in inferred_bridges
+                                if bc not in comp_core_set and bc not in owned_pool
+                            ]
+                            missing_bridges.sort(key=lambda bc: (self._champ_cost(bc), inferred_bridges.index(bc)))
+                            mission_bridges = owned_bridges + missing_bridges
+                        else:
+                            # M13 + Single-Bridge Cap: Once deficit == 0 or we already own needed_bridge_slots,
+                            # protect ONLY needed_bridge_slots (at most 1 during slow-roll / Lv<=6) so surplus bridges are freed!
+                            mission_bridges = owned_bridges[:needed_bridge_slots]
+                        for bc in mission_bridges:
+                            if bc not in bridge_champs_active:
+                                bridge_champs_active.append(bc)
                     else:
-                        # M13: Once deficit == 0, protect ONLY the minimal needed bridge unit(s) fulfilling the trait count
-                        # (preferring already-fielded / higher-star / cheaper bridges) so surplus extra bridges on bench are freed!
-                        mission_bridges = owned_bridges[:needed_bridge_slots]
-                    for bc in mission_bridges:
-                        if bc not in bridge_champs_active:
-                            bridge_champs_active.append(bc)
+                        mission_bridges = []
+                        bridge_deficit = 0
                 else:
                     mission_bridges = []
                     if not in_min_window:

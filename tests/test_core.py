@@ -4726,6 +4726,489 @@ def test_full_app_audit_wave1_wave2_suite(db: MetaTFTDatabase) -> None:
     )
 
 
+def test_live_match_4_critical_bugs_and_stage6_cv_suite(db: MetaTFTDatabase) -> None:
+    """Section 20: Live-match 4 Critical Bugs (SELL_BENCH near-3★/carries + 6/9 guard, 9/9 INSPECT_UNIT + record_buy + still_same + 3.2s Carousel settle, Stage 2-1 Augment from 1-1, Board Identity U->V/3-tick/2★ floor/dummy_hexes & Stage 6-1 Amber Tactician + 95px Gold Orb CV)."""
+    import time as _t
+    import hextech.agent.closed_loop as cl_mod
+    from hextech.data.event_stream import (
+        CAROUSEL_MUSIC_STOP_MIN_REM_S,
+        CAROUSEL_RETURN_WINDOW_S,
+        TFTLogEventStream,
+    )
+    from hextech.data.metatft_sync import MetaComp
+    from hextech.engine.bot_runner import BotRunner
+    from hextech.engine.build_path import StageGuidePlanner
+    from hextech.engine.game_state import TrackedUnit
+
+    roi = TFTAutoROI()
+    win_1080 = roi.compute_rois(0, 0, 1920, 1080)
+    win_1080.update({"found": True, "left": 0, "top": 0, "width": 1920, "height": 1080})
+
+    c_ashe = db.comps[0]
+    assert str(c_ashe.cluster_key) == "431000", f"Expected pinned Tier S #1 Dũng Sĩ Ashe (431000), got {c_ashe.cluster_key}"
+    sgp = StageGuidePlanner(db)
+    ip = ItemCraftPlanner(db)
+    adv_aug = AugmentAdvisor(db)
+    fsm = TacticalFSMPlanner(db, ip, adv_aug)
+
+    # =========================================================================
+    # 1) Critical Bug #1: SELL_BENCH Protects Near-3★ / Comp Carries Over Bridges/Junk + 6/9 Target Removal Guard
+    # =========================================================================
+    # 1A: Replay Match #3 3-6 (Dũng Sĩ Ashe, 9/9 bench: olaf 1★, zoe 1★, annie 1★, ashe 1★, lulu 1★ + 4 'unknown' cooling down)
+    st_m3 = TFTGameStateTracker()
+    st_m3.update_hud(
+        stage="3-6",
+        level=6,
+        gold=52,
+        hp=78,
+        in_combat=False,
+        shop=["ashe", None, None, None, None],
+    )
+    st_m3.unlocked_champs = ["ashe", "kobuko", "lulu"]
+    st_m3.set_board_unit(0, 3, "annie", star=2, items=["gargoylestoneplate"])
+    st_m3.set_board_unit(1, 2, "taric", star=2, items=[])
+    st_m3.set_board_unit(3, 0, "ashe", star=2, items=["infinityedge", "lastwhisper"])
+    st_m3.set_board_unit(3, 1, "lulu", star=2, items=["spearofshojin"])
+    st_m3.set_board_unit(3, 5, "syndra", star=2, items=[])
+    st_m3.set_board_unit(3, 6, "ziggs", star=2, items=[])
+    st_m3.bench[0] = TrackedUnit(key="olaf", star=1, identity_verified=True)
+    st_m3.bench[1] = TrackedUnit(key="zoe", star=1, identity_verified=True)
+    st_m3.bench[2] = TrackedUnit(key="annie", star=1, identity_verified=True)
+    st_m3.bench[3] = TrackedUnit(key="ashe", star=1, identity_verified=True)
+    st_m3.bench[4] = TrackedUnit(key="lulu", star=1, identity_verified=True)
+    for bi_unk in (5, 6, 7, 8):
+        st_m3.bench[bi_unk] = TrackedUnit(key="unknown", star=1, identity_verified=False)
+
+    g_m3 = sgp.build_step_guide(c_ashe, st_m3.to_dict())
+    acts_m3 = fsm.plan(
+        st_m3,
+        win=win_1080,
+        target_champs=list(c_ashe.champs),
+        target_comp=c_ashe,
+        phase="planning",
+        step_guide=g_m3,
+        uninspectable_bench_slots=[5, 6, 7, 8],
+    )
+    assert not any(
+        a.action_type == ActionType.INSPECT_UNIT and a.params.get("zone") == "bench" for a in acts_m3
+    ), f"Cooled-down uninspectable_bench_slots=[5,6,7,8] must skip bench INSPECT_UNIT: {acts_m3}"
+    sell_acts_m3 = [a for a in acts_m3 if a.action_type == ActionType.SELL_BENCH]
+    assert sell_acts_m3, f"Match #3 3-6 9/9 bench MUST emit SELL_BENCH: {acts_m3}"
+    sold_ck_m3 = sell_acts_m3[0].params.get("champ_key")
+    assert sold_ck_m3 in ("olaf", "zoe") and sold_ck_m3 not in ("ashe", "annie", "lulu", "unknown"), (
+        f"Match #3 3-6 SELL_BENCH sold protected mandatory carry instead of olaf/zoe: {sell_acts_m3[0]}"
+    )
+    # Even after selling the surplus bridge, if slot 0 turns 'unknown' on 9/9 bench, remaining single bridge still sells before ashe/annie/lulu!
+    sold_slot_m3 = int(sell_acts_m3[0].params["bench_idx"])
+    st_m3.bench[sold_slot_m3] = TrackedUnit(key="unknown", star=1, identity_verified=False)
+    g_m3_b = sgp.build_step_guide(c_ashe, st_m3.to_dict())
+    acts_m3_b = fsm.plan(
+        st_m3,
+        win=win_1080,
+        target_champs=list(c_ashe.champs),
+        target_comp=c_ashe,
+        phase="planning",
+        step_guide=g_m3_b,
+        uninspectable_bench_slots=[sold_slot_m3, 5, 6, 7, 8],
+    )
+    sell_acts_m3_b = [a for a in acts_m3_b if a.action_type == ActionType.SELL_BENCH]
+    assert sell_acts_m3_b and sell_acts_m3_b[0].params.get("champ_key") in ("olaf", "zoe"), (
+        f"Match #3 3-6 single bridge must still sell before ashe/annie/lulu on 9/9 bench: {sell_acts_m3_b}"
+    )
+
+    # 1B: Replay Match #2 3-5 (Syndra 2★ on board + 2× Syndra 1★ on bench = 5 copies + olaf 1★, gragas 1★ -> Syndra auto-protected as near-3★!)
+    for comp_m2, use_sg in (
+        (c_ashe, True),
+        (
+            MetaComp(
+                cluster_key="test_fast8_syndra",
+                title="Fast 8 Syndra Near-3★ Guard",
+                play_style="Fast 8",
+                champs=["syndra", "annie", "taric", "ashe", "ziggs", "yorick", "zac", "vi"],
+                stars=[],
+            ),
+            False,
+        ),
+    ):
+        st_m2 = TFTGameStateTracker()
+        st_m2.update_hud(
+            stage="3-5",
+            level=6,
+            gold=50,
+            hp=82,
+            in_combat=False,
+            shop=["syndra", None, None, None, None],
+        )
+        st_m2.unlocked_champs = ["ashe", "kobuko"]
+        st_m2.set_board_unit(3, 5, "syndra", star=2, items=[])
+        st_m2.set_board_unit(0, 3, "annie", star=2, items=[])
+        st_m2.set_board_unit(1, 2, "taric", star=2, items=[])
+        st_m2.set_board_unit(3, 0, "ashe", star=2, items=[])
+        st_m2.set_board_unit(3, 6, "ziggs", star=2, items=[])
+        st_m2.set_board_unit(1, 4, "kobuko", star=2, items=[])
+        st_m2.bench[0] = TrackedUnit(key="syndra", star=1, identity_verified=True)
+        st_m2.bench[1] = TrackedUnit(key="syndra", star=1, identity_verified=True)
+        st_m2.bench[2] = TrackedUnit(key="olaf", star=1, identity_verified=True)
+        st_m2.bench[3] = TrackedUnit(key="gragas", star=1, identity_verified=True)
+        for bi_u2 in range(4, 9):
+            st_m2.bench[bi_u2] = TrackedUnit(key="unknown", star=1, identity_verified=False)
+        g_m2 = sgp.build_step_guide(comp_m2, st_m2.to_dict()) if use_sg else None
+        acts_m2 = fsm.plan(
+            st_m2,
+            win=win_1080,
+            target_champs=list(comp_m2.champs),
+            target_comp=comp_m2,
+            phase="planning",
+            step_guide=g_m2,
+            uninspectable_bench_slots=[4, 5, 6, 7, 8],
+        )
+        sell_acts_m2 = [a for a in acts_m2 if a.action_type == ActionType.SELL_BENCH]
+        assert sell_acts_m2, f"Match #2 3-5 ({comp_m2.play_style}) MUST emit SELL_BENCH: {acts_m2}"
+        sold_ck_m2 = sell_acts_m2[0].params.get("champ_key")
+        assert sold_ck_m2 in ("olaf", "gragas") and sold_ck_m2 != "syndra", (
+            f"Match #2 3-5 ({comp_m2.play_style}) failed to protect 5-copy near-3★ Syndra: sold {sold_ck_m2} ({sell_acts_m2[0]})"
+        )
+
+    # 1C: 6/9 Premature Target Removal Guard (2★ board (3) + 2★ bench (3) = 6 copies -> reached_3star == False & _is_confirmed_three_star == False)
+    pool_69 = TFTLivePoolTracker(db)
+    pool_69.live_own_board_copies["ashe"] = 3
+    buy_6_res: dict = {}
+    for _ in range(3):
+        buy_6_res = pool_69.record_midround_buy("ashe")
+    assert buy_6_res.get("bought") == 6 and buy_6_res.get("reached_3star") is False, (
+        f"6/9 copies (3 board + 3 midround) MUST report reached_3star == False, got {buy_6_res}"
+    )
+    # Authoritative bench sync after those 3 bench copies merge into 2★ bench (3) must clear positive midround_delta (stay at 6, NEVER 9!)
+    pool_69.set_own_bench_copies({"ashe": 3})
+    pinfo_69 = pool_69.get_pool_info("ashe")
+    assert pinfo_69["own_copies"] == 6, (
+        f"2★ board (3) + 2★ bench (3) after set_own_bench_copies MUST equal 6 copies (not phantom 9), got {pinfo_69}"
+    )
+    buy_7_res = pool_69.record_midround_buy("ashe")
+    assert buy_7_res["bought"] == 7 and buy_7_res["reached_3star"] is False, (
+        f"7th copy buy after 2★ board + 2★ bench sync MUST report bought=7 & reached_3star=False, got {buy_7_res}"
+    )
+
+    cfg_iso = BotConfig(safe_copilot_mode=True, dnd_mode=True)
+    cfg_iso.save = lambda *_a, **_kw: None  # type: ignore[method-assign]
+    runner_iso = BotRunner(cfg_iso, db)
+    runner_iso.state.set_board_unit(3, 0, "ashe", star=2, items=[])
+    runner_iso.state.set_bench_unit(0, "ashe", star=2, items=[])
+    assert runner_iso._is_confirmed_three_star("ashe") is False, (
+        "BotRunner._is_confirmed_three_star('ashe') MUST return False at 6/9 copies (2★ board + 2★ bench)!"
+    )
+
+    # =========================================================================
+    # 2) Critical Bug #2: >=7 Bench 'unknown' INSPECT_UNIT (prio 88), Inspect Panel OCR, record_buy first_empty, BUY_SHOP still_same & 3.2s Carousel Settle
+    # =========================================================================
+    # 2A: FSMPlanner emits INSPECT_UNIT(zone="bench", loc=...) at priority 88 when bench has 'unknown' at >= 7 occupancy
+    st_ins = TFTGameStateTracker()
+    st_ins.update_hud(stage="3-5", level=6, gold=50, hp=80, in_combat=False)
+    for bi_kn, ck_kn in enumerate(("annie", "taric", "ashe", "syndra", "ziggs", "lulu")):
+        st_ins.set_board_unit(0 if bi_kn < 2 else 3, bi_kn, ck_kn, star=2, items=[])
+        st_ins.bench[bi_kn] = TrackedUnit(key=ck_kn, star=1, identity_verified=True)
+    st_ins.bench[6] = TrackedUnit(key="unknown", star=1, identity_verified=False)
+    acts_ins = fsm.plan(st_ins, win=win_1080, target_champs=list(c_ashe.champs), target_comp=c_ashe, phase="planning")
+    bench_ins = [
+        a for a in acts_ins
+        if a.action_type == ActionType.INSPECT_UNIT and a.params.get("zone") == "bench"
+    ]
+    assert bench_ins and bench_ins[0].params.get("loc") == 6 and bench_ins[0].priority == 88, (
+        f"Expected INSPECT_UNIT(zone='bench', loc=6) at priority 88 when bench occupancy >= 7, got {bench_ins}"
+    )
+
+    # 2B: TFTOcrEngine.read_inspect_panel_champion exists & returns (None, 1, 0.0) cleanly on blank / non-champion crops
+    ocr_ins = runner_iso.ocr
+    assert callable(getattr(ocr_ins, "read_inspect_panel_champion", None)), (
+        "TFTOcrEngine.read_inspect_panel_champion is missing!"
+    )
+    ins_name_idx = {ck: ch.name for ck, ch in db.champions.items()}
+    ins_costs = {ck: int(ch.cost) for ck, ch in db.champions.items()}
+    blank_panel = np.full((220, 275, 3), (18, 22, 28), dtype=np.uint8)
+    assert ocr_ins.read_inspect_panel_champion(blank_panel, ins_name_idx, champ_costs=ins_costs) == (None, 1, 0.0)
+    assert ocr_ins.read_inspect_panel_champion(np.zeros((0, 0, 3), dtype=np.uint8), ins_name_idx) == (None, 1, 0.0)
+    non_champ_panel = blank_panel.copy()
+    cv2.putText(non_champ_panel, "9999", (24, 52), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (245, 245, 245), 2, cv2.LINE_AA)
+    assert ocr_ins.read_inspect_panel_champion(non_champ_panel, ins_name_idx, champ_costs=ins_costs) == (None, 1, 0.0)
+
+    # 2C: TFTGameStateTracker.record_buy("taric") with {0: 'ashe', 6: 'unknown'} places 'taric' at first_empty (1), preserving slot 6!
+    st_rb = TFTGameStateTracker()
+    st_rb.set_bench_unit(0, "ashe", star=1)
+    st_rb.set_bench_unit(6, "unknown", star=1)
+    rb_slot = st_rb.record_buy("taric")
+    assert rb_slot == 1, f"record_buy('taric') must pick first_empty=1 (not overwrite slot 6 'unknown'), got {rb_slot}"
+    assert st_rb.bench[0].key == "ashe" and st_rb.bench[1].key == "taric" and st_rb.bench[6].key == "unknown", (
+        f"record_buy('taric') corrupted bench slots: {st_rb.bench}"
+    )
+
+    # 2D: ClosedLoopExecutor BUY_SHOP still_same reject when dimmed card still verifies as the same unbought champion
+    class _DummyStillSameCtrl:
+        safe_mode = False
+        dnd_mode = False
+        roi = TFTAutoROI()
+
+        def __init__(self) -> None:
+            self.clicks = 0
+
+        def is_user_busy(self) -> bool:
+            return False
+
+        def can_act(self, require_foreground: bool = True, **kwargs) -> bool:
+            return True
+
+        def buy_shop_slot(self, slot_idx: int, shop_slots, **kwargs) -> bool:
+            self.clicks += 1
+            return True
+
+        def park_cursor_safe(self, win_d, **kwargs) -> bool:
+            return True
+
+    class _DummyStillSameScanner:
+        _templates = {"ashe": True}
+
+        @staticmethod
+        def verify_single_slot(_slot_bgr, expected_ck: str, **_kwargs):
+            return True, expected_ck, 0.93
+
+    rng_ss = np.random.RandomState(2026)
+    pre_card_ss = rng_ss.randint(95, 225, size=(150, 200, 3), dtype=np.uint8)
+    post_card_ss = np.clip(pre_card_ss.astype(np.int16) - 28, 35, 255).astype(np.uint8)
+    ss_grabs = [pre_card_ss, post_card_ss, post_card_ss, post_card_ss]
+    ss_idx = {"i": 0}
+
+    def _grab_still_same(_rect):
+        k = min(ss_idx["i"], len(ss_grabs) - 1)
+        ss_idx["i"] += 1
+        return ss_grabs[k].copy()
+
+    st_ss = TFTGameStateTracker()
+    st_ss.update_hud(stage="3-5", level=6, gold=20, hp=80, shop=["ashe", None, None, None, None])
+    ctrl_ss = _DummyStillSameCtrl()
+    exec_ss = ClosedLoopExecutor(
+        ctrl_ss,  # type: ignore[arg-type]
+        SetOfMarksGrounder(),
+        st_ss,
+        grab_fn=_grab_still_same,
+        enable_vision_verify=True,
+        shop_scanner=_DummyStillSameScanner(),  # type: ignore[arg-type]
+        shadow_only=False,
+    )
+    orig_cl_sleep = cl_mod.time.sleep
+    try:
+        cl_mod.time.sleep = lambda _s: None
+        res_ss = exec_ss.step(
+            AgentAction(ActionType.BUY_SHOP, {"slot": 0, "champ_key": "ashe", "cost": 2}),
+            win_1080,
+            phase="planning",
+            require_foreground=False,
+        )
+    finally:
+        cl_mod.time.sleep = orig_cl_sleep
+    assert ctrl_ss.clicks == 1 and res_ss.verified is False and st_ss.gold == 20 and not st_ss.bench, (
+        f"BUY_SHOP still_same must reject unbought dimmed card without deducting gold or mutating bench: {res_ss}"
+    )
+
+    # 2E: TFTLogEventStream 3.2s post-Carousel settle keeps is_carousel_returning == True for >= 2.0s after Stop music
+    assert CAROUSEL_RETURN_WINDOW_S >= 3.2 and CAROUSEL_MUSIC_STOP_MIN_REM_S >= 2.0
+    ev_car = TFTLogEventStream(start_at_end=False)
+    ev_car.feed_lines([
+        "[2026.12.18-12.00.00:100][100]LogTFT: Entering LobbyState[ETFTLobbyState::InGame]",
+        "[2026.12.18-12.05.00:100][200]LogTFT: Switched to music [MS_Music_Set19_Carousel]",
+        "[2026.12.18-12.05.20:100][210]LogTFT: ETFTPhaseType::DraftDeparture",
+    ])
+    assert ev_car.is_carousel_returning is True
+    # Even when DraftDeparture happened 2.9s ago, Stop music clamps remaining camera-settle window back to >= 2.0s!
+    ev_car.carousel_depart_ts = _t.time() - 2.9
+    ev_car.feed_lines([
+        "[2026.12.18-12.05.23:000][220]LogTFT: Stop music [MS_Music_Set19_Carousel]",
+    ])
+    rem_car_s = CAROUSEL_RETURN_WINDOW_S - (_t.time() - ev_car.carousel_depart_ts)
+    assert ev_car.is_carousel_returning is True and rem_car_s >= 1.95, (
+        f"Stop music [MS_Music_Set19_Carousel] failed to preserve >=2.0s is_carousel_returning settle (rem={rem_car_s:.2f}s)"
+    )
+
+    # =========================================================================
+    # 3) Critical Bug #3: Stage 2-1 First Augment Selection While state.stage == "1-1"
+    # =========================================================================
+    for es_ph in ("planning", "unknown"):
+        runner_iso.state.reset()
+        runner_iso.state.stage = "1-1"
+        runner_iso._last_aug_scan_ts = 0.0
+        runner_iso.event_stream.phase = es_ph
+        runner_iso.event_stream.augment_modal_open = True
+        runner_iso.event_stream.augment_open_ts = _t.time() - 1.0
+        assert runner_iso._compute_active_phase() == "planning", (
+            f"_compute_active_phase() blocked Stage 2-1 augment when state.stage=='1-1' and es.phase=={es_ph!r}!"
+        )
+        assert runner_iso._should_probe_augments(_t.time()) is True, (
+            f"_should_probe_augments() returned False at state.stage=='1-1' with augment_modal_open=True (es.phase={es_ph!r})!"
+        )
+        assert runner_iso.state.stage == "2-1", (
+            f"_should_probe_augments() failed to promote state.stage from '1-1' -> '2-1': got {runner_iso.state.stage!r}"
+        )
+
+    ev_aug1 = TFTLogEventStream(start_at_end=False)
+    evs_aug1 = ev_aug1.feed_lines([
+        "[2026.12.18-12.10.00:100][100]LogTFT: Entering LobbyState[ETFTLobbyState::InGame]",
+        "[2026.12.18-12.12.15:250][300]LogTFT: TFTLoadingSubsystem_0: Load completed RequestId[77] Profile[ETFTLoadingBundle::Match] Mode[ETFTLoadingMode::Asset] Background[1] Assets[3]",
+    ])
+    aug_open_evs = [e for e in evs_aug1 if e.kind == "augment_open"]
+    assert aug_open_evs and aug_open_evs[0].data.get("stage_floor") == "2-1" and ev_aug1.current_stage == "2-1", (
+        f"First augment_open MUST emit stage_floor=='2-1', got {aug_open_evs}"
+    )
+
+    # =========================================================================
+    # 4) Critical Bug #4: Zero U->V Self-Laundering, 3-Tick Ghost Expiry, Mid-Planning 2★ Floor, dummy_hexes & Stage 6-1 CV
+    # =========================================================================
+    # 4A: Tied same-band unverified units (ashe vs ziggs, equal item counts, no verified anchor) NEVER self-launder False -> True
+    for ashe_tier in (1, 2):
+        st_uv = TFTGameStateTracker()
+        st_uv.update_hud(stage="3-2", level=4, gold=20, hp=90, in_combat=False)
+        eog_uv = [
+            {"key": "ashe", "tier": ashe_tier, "items": []},
+            {"key": "ziggs", "tier": 1, "items": []},
+        ]
+        for tick_uv in range(4):
+            st_uv.sync_live_board_and_bench(
+                occupied_hexes=[(3, 0), (3, 6)],
+                eog_units=eog_uv,
+                occupied_bench_slots=[],
+                frontline_keys=set(),
+                hex_item_counts={(3, 0): 0, (3, 6): 0},
+                eog_version=1.0,
+            )
+            assert st_uv.board[(3, 0)].identity_verified is False and st_uv.board[(3, 6)].identity_verified is False, (
+                f"U->V self-laundering detected on tick {tick_uv + 1} (ashe_tier={ashe_tier}): {st_uv.board}"
+            )
+        assert not st_uv._last_known_hex_by_key, f"Unverified units leaked into _last_known_hex_by_key: {st_uv._last_known_hex_by_key}"
+
+    # Absent unverified hex expires cleanly after 3 ticks instead of resetting missing_ticks = 0
+    st_gh = TFTGameStateTracker()
+    st_gh.update_hud(stage="3-2", level=4, gold=20, hp=90, in_combat=False)
+    eog_gh = [
+        {"key": "ashe", "tier": 2, "items": []},
+        {"key": "ziggs", "tier": 1, "items": []},
+    ]
+    st_gh.sync_live_board_and_bench(
+        occupied_hexes=[(3, 0), (3, 6)],
+        eog_units=eog_gh,
+        occupied_bench_slots=[],
+        frontline_keys=set(),
+        hex_item_counts={(3, 0): 0, (3, 6): 0},
+        eog_version=1.0,
+    )
+    assert (3, 6) in st_gh.board and st_gh.board[(3, 6)].identity_verified is False
+    for exp_mt in (1, 2):
+        st_gh.sync_live_board_and_bench(
+            occupied_hexes=[(3, 0)],
+            eog_units=eog_gh,
+            occupied_bench_slots=[],
+            frontline_keys=set(),
+            hex_item_counts={(3, 0): 0},
+            eog_version=1.0,
+        )
+        assert (3, 6) in st_gh.board and st_gh.board[(3, 6)].missing_ticks == exp_mt, (
+            f"Absent unverified hex (3,6) reset missing_ticks instead of advancing to {exp_mt}: {st_gh.board.get((3, 6))}"
+        )
+    st_gh.sync_live_board_and_bench(
+        occupied_hexes=[(3, 0)],
+        eog_units=eog_gh,
+        occupied_bench_slots=[],
+        frontline_keys=set(),
+        hex_item_counts={(3, 0): 0},
+        eog_version=1.0,
+    )
+    assert (3, 6) not in st_gh.board, f"Absent unverified ghost hex (3,6) failed to expire on tick 3: {st_gh.board}"
+
+    # 4B: Mid-planning record_buy merge to 2★ (kennen 2★) NOT downgraded to 1★ by stale eog_ts older than the merge
+    st_k2 = TFTGameStateTracker()
+    st_k2.update_hud(stage="3-2", level=5, gold=20, hp=88, in_combat=False)
+    st_k2.set_board_unit(0, 3, "kennen", star=1, items=[])
+    st_k2.set_bench_unit(0, "kennen", star=1, items=[])
+    stale_eog_ts = _t.time() - 5.0
+    st_k2.record_buy("kennen")
+    assert st_k2.board[(0, 3)].key == "kennen" and st_k2.board[(0, 3)].star == 2 and 0 not in st_k2.bench
+    st_k2.sync_live_board_and_bench(
+        occupied_hexes=[(0, 3)],
+        eog_units=[{"key": "kennen", "tier": 1, "items": []}],
+        occupied_bench_slots=[],
+        frontline_keys={"kennen"},
+        eog_mtime=stale_eog_ts,
+        eog_version=stale_eog_ts,
+    )
+    assert st_k2.board[(0, 3)].star == 2, (
+        f"Stale EoG downgraded mid-planning merged kennen 2★ back to {st_k2.board[(0, 3)].star}★!"
+    )
+
+    # 4C: +1 extra visible green HP bar beyond eog_units (Solo Plate Training Dummy) routes into dummy_hexes instead of bloating len(state.board)
+    st_dum = TFTGameStateTracker()
+    st_dum.update_hud(stage="3-2", level=4, gold=30, hp=90, in_combat=False)
+    st_dum.sync_live_board_and_bench(
+        occupied_hexes=[(0, 1), (0, 3), (0, 4), (3, 0), (3, 6)],
+        eog_units=[
+            {"key": "annie", "tier": 2, "items": ["gargoylestoneplate", "warmogsarmor"]},
+            {"key": "taric", "tier": 2, "items": ["chainvest"]},
+            {"key": "ashe", "tier": 2, "items": ["infinityedge", "lastwhisper"]},
+            {"key": "ziggs", "tier": 2, "items": []},
+        ],
+        occupied_bench_slots=[],
+        frontline_keys={"annie", "taric"},
+        hex_item_counts={(0, 1): 0, (0, 3): 2, (0, 4): 1, (3, 0): 2, (3, 6): 0},
+        eog_mtime=_t.time() + 2.0,
+        eog_version=2.0,
+        raw_green_bar_count=5,
+    )
+    assert len(st_dum.board) == 4 and (0, 1) in st_dum.dummy_hexes and (0, 1) not in st_dum.board, (
+        f"Solo Plate Training Dummy at (0,1) bloated state.board instead of routing to dummy_hexes: board={st_dum.board}, dummies={st_dum.dummy_hexes}"
+    )
+    assert st_dum.visible_board_bar_count == 4, (
+        f"visible_board_bar_count must subtract dummy_hexes (5 - 1 = 4), got {st_dum.visible_board_bar_count}"
+    )
+
+    # 4D: Stage 6-1 CV — 30-HP Amber-Orange [7 | bar] Tactician bar + 95px-diameter (~7,088 px²) round Gold orb
+    orb_r6 = win_1080["orb_scan_rect"]
+    arena_61 = np.full((orb_r6[3], orb_r6[2], 3), (36, 40, 44), dtype=np.uint8)
+    # Draw dark HP container + left square level-badge [7 | amber 30-HP fill | dark empty trough] at y=220..232, x=450..554
+    arena_61[216:236, 422:558] = (16, 16, 18)
+    # Crisp white digit '7' inside left level badge (x=431..440, y=220..231)
+    arena_61[220:222, 431:440] = (238, 238, 238)
+    arena_61[222:231, 436:439] = (238, 238, 238)
+    amber_bgr = tuple(int(c) for c in cv2.cvtColor(np.array([[[14, 210, 225]]], dtype=np.uint8), cv2.COLOR_HSV2BGR)[0, 0])
+    arena_61[220:232, 450:480] = amber_bgr  # 30-HP amber-orange fill (w=30px, dark empty trough continues x=480..558)
+
+    tbars_61 = BoardVisionScanner.detect_tactician_bars(arena_61, origin_x=orb_r6[0], origin_y=orb_r6[1], scale=1.0)
+    assert len(tbars_61) == 1 and tbars_61[0][2] >= 90, (
+        f"Failed to detect synthetic 30-HP amber-orange [7 | bar] Tactician bar: {tbars_61}"
+    )
+
+    # Draw large 95px-diameter (radius=47 -> bbox 95x95, area ~ 7,000 px² > 4,800 px²) round Stage 6-1 Gold orb
+    gold_orb_bgr = tuple(int(c) for c in cv2.cvtColor(np.array([[[24, 220, 240]]], dtype=np.uint8), cv2.COLOR_HSV2BGR)[0, 0])
+    gold_hi_bgr = tuple(int(c) for c in cv2.cvtColor(np.array([[[25, 185, 255]]], dtype=np.uint8), cv2.COLOR_HSV2BGR)[0, 0])
+    orb_rel_x, orb_rel_y = 980 - orb_r6[0], 430 - orb_r6[1]
+    cv2.circle(arena_61, (orb_rel_x, orb_rel_y), 47, gold_orb_bgr, -1)
+    cv2.circle(arena_61, (orb_rel_x, orb_rel_y), 18, gold_hi_bgr, -1)
+
+    orbs_61 = BoardVisionScanner.detect_loot_orbs(
+        arena_61,
+        origin_x=orb_r6[0],
+        origin_y=orb_r6[1],
+        scale=1.0,
+        tactician_bars=tbars_61,
+    )
+    gold_hits_61 = [o for o in orbs_61 if o[2] == "gold" and abs(o[0] - 980) <= 6 and abs(o[1] - 430) <= 6]
+    assert len(orbs_61) == 1 and len(gold_hits_61) == 1, (
+        f"Failed to detect 95px-diameter (~7,000 px²) Stage 6-1 Gold orb cleanly: got {orbs_61}"
+    )
+
+    print(
+        "[PASS] Section 20 Live-Match 4 Critical Bugs & Stage 6-1 CV Suite "
+        "(Match #3/#2 near-3★ & carry SELL_BENCH guard + 6/9 pool/3★ guard, "
+        "prio-88 bench INSPECT_UNIT + Inspect OCR + first_empty record_buy + still_same reject + >=2.0s Carousel settle, "
+        "1-1->2-1 Augment probe & stage_floor, 0 U->V self-laundering + 3-tick ghost expiry + 2★ floor + dummy_hexes + "
+        "30-HP amber [7|bar] Tactician & 95px ~7,000px² Gold orb)"
+    )
+
+
 if __name__ == "__main__":
     if os.environ.get("QT_QPA_PLATFORM") == "offscreen" and Path(r"C:\Windows\Fonts").exists():
         os.environ.setdefault("QT_QPA_FONTDIR", r"C:\Windows\Fonts")
@@ -4750,5 +5233,6 @@ if __name__ == "__main__":
     test_sim10_all_16_fixes_regression_suite(database)
     test_cv_zero_mispick_fast_scan_and_combat_roll_suite(database)
     test_full_app_audit_wave1_wave2_suite(database)
+    test_live_match_4_critical_bugs_and_stage6_cv_suite(database)
     render_ui_snapshots(database)
     print("\nALL TESTS PASSED SUCCESSFULLY!")
