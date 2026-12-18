@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -86,10 +87,12 @@ class ClosedLoopExecutor:
         max_failures_before_cooldown: int = 3,
         event_stream: Any = None,
         event_poll_fn: Optional[Callable[[], Any]] = None,
+        match_threshold: float = 0.72,
     ) -> None:
         self.controller = controller
         self.grounder = grounder
         self.state = state
+        self.enable_vision_verify: bool = bool(enable_vision_verify)
         self._grab_fn = grab_fn if grab_fn is not None else (grab_region_bgr if enable_vision_verify else None)
         self.shop_scanner = shop_scanner
         self.board_scanner = board_scanner or BoardVisionScanner()
@@ -99,6 +102,11 @@ class ClosedLoopExecutor:
         self.max_failures_before_cooldown = int(max_failures_before_cooldown)
         self.event_stream = event_stream
         self._event_poll_fn = event_poll_fn
+        self.match_threshold: float = float(match_threshold)
+
+        self._post_roll_lock = threading.Lock()
+        self.last_post_roll_shop_bgr: Optional[np.ndarray] = None
+        self.last_post_roll_ts: float = 0.0
 
         self._max_board_override: Optional[int] = None
         self._max_board_override_lvl: int = 0
@@ -201,11 +209,63 @@ class ClosedLoopExecutor:
             del self._swap_champ_cooldowns[k]
         return set(self._swap_champ_cooldowns.keys())
 
+    def set_post_roll_shop_bgr(self, bgr: Optional[np.ndarray], ts: Optional[float] = None) -> None:
+        """Atomically store a settled post-roll shop capture and timestamp."""
+        with self._post_roll_lock:
+            self.last_post_roll_shop_bgr = bgr
+            if bgr is None and ts is None:
+                self.last_post_roll_ts = 0.0
+            else:
+                self.last_post_roll_ts = time.monotonic() if ts is None else float(ts)
+
+    def clear_post_roll_shop_bgr(self) -> None:
+        """Atomically clear any cached post-roll shop frame."""
+        with self._post_roll_lock:
+            self.last_post_roll_shop_bgr = None
+            self.last_post_roll_ts = 0.0
+
+    def consume_post_roll_shop_bgr(self, max_age_s: float = 0.25) -> Optional[np.ndarray]:
+        """Atomically take and clear the cached post-roll shop frame if fresher than max_age_s."""
+        with self._post_roll_lock:
+            bgr = self.last_post_roll_shop_bgr
+            ts = float(self.last_post_roll_ts or 0.0)
+            self.last_post_roll_shop_bgr = None
+            self.last_post_roll_ts = 0.0
+        if bgr is None or ts <= 0.0:
+            return None
+        now_ref = time.time() if ts > 1_000_000_000.0 else time.monotonic()
+        age = now_ref - ts
+        if -0.05 <= age <= float(max_age_s):
+            return bgr
+        return None
+
+    @staticmethod
+    def _shop_slot_capture_rect(win: Dict[str, Any], s_idx: int) -> Optional[Sequence[int]]:
+        """Exact unpadded 1/5th shop_rect slice matching ShopTemplateScanner.scan_shop(shop_bgr)."""
+        if not (0 <= s_idx <= 4):
+            return None
+        s_rect = win.get("shop_rect")
+        if (
+            isinstance(s_rect, (list, tuple))
+            and len(s_rect) == 4
+            and int(s_rect[2]) >= 200
+            and int(s_rect[3]) >= 40
+        ):
+            rx, ry, rw, rh = int(s_rect[0]), int(s_rect[1]), int(s_rect[2]), int(s_rect[3])
+            sx = rx + int(s_idx * rw // 5)
+            ex = rx + int((s_idx + 1) * rw // 5)
+            return [sx, ry, max(1, ex - sx), rh]
+        slots = win.get("shop_slots") or []
+        if 0 <= s_idx < len(slots):
+            return slots[s_idx]
+        return None
+
     def reset(self) -> None:
         """Reset all match-scoped executor overrides, flags, Watchdog counters, cooldowns & history."""
         self._max_board_override = None
         self._max_board_override_lvl = 0
         self._max_board_override_exp = 0.0
+        self.clear_post_roll_shop_bgr()
         self._bench_full_until = 0.0
         self._bench_full_miss_streak = 0
         self.camera_away = False
@@ -732,14 +792,17 @@ class ClosedLoopExecutor:
             )
 
         # 5) Capture pre-action baseline for post-action verification
+        if action.action_type in (ActionType.BUY_SHOP, ActionType.LOCK_SHOP):
+            self.clear_post_roll_shop_bgr()
         pre_shop = self._grab_rect(win.get("shop_rect")) if action.action_type == ActionType.ROLL_SHOP else None
         pre_slot_bgr: Optional[np.ndarray] = None
         if action.action_type == ActionType.BUY_SHOP and self._grab_fn is not None:
-            slots = win.get("shop_slots") or []
             s_idx = int(action.params.get("slot", -1))
-            if 0 <= s_idx < len(slots):
-                pre_slot_bgr = self._grab_rect(slots[s_idx])
+            pre_rect = self._shop_slot_capture_rect(win, s_idx)
+            if pre_rect is not None:
+                pre_slot_bgr = self._grab_rect(pre_rect)
                 if pre_slot_bgr is not None and ShopTemplateScanner.is_slot_empty(pre_slot_bgr):
+                    self.clear_post_roll_shop_bgr()
                     self.state.clear_shop_slot(s_idx)
                     return self._record_history(
                         ActionResult(
@@ -750,6 +813,57 @@ class ClosedLoopExecutor:
                             latency_ms=int((time.perf_counter() - t0) * 1000),
                         )
                     )
+                expected_ck = normalize_champ_key(str(action.params.get("champ_key") or ""))
+                if not expected_ck:
+                    with self.state._lock:
+                        sh_pre = list(self.state.shop or [])
+                    if 0 <= s_idx < len(sh_pre) and sh_pre[s_idx]:
+                        expected_ck = normalize_champ_key(str(sh_pre[s_idx]))
+                if (
+                    expected_ck
+                    and self.enable_vision_verify
+                    and self.shop_scanner is not None
+                    and pre_slot_bgr is not None
+                    and pre_slot_bgr.ndim >= 2
+                    and pre_slot_bgr.shape[0] >= 40
+                    and pre_slot_bgr.shape[1] >= 40
+                    and hasattr(self.shop_scanner, "verify_single_slot")
+                    and callable(getattr(self.shop_scanner, "verify_single_slot", None))
+                    and bool(
+                        getattr(self.shop_scanner, "_templates", None)
+                        or getattr(self.shop_scanner, "templates", None)
+                        or getattr(self.shop_scanner, "_name_index", None)
+                    )
+                ):
+                    try:
+                        matched, det_k, _det_s = self.shop_scanner.verify_single_slot(
+                            pre_slot_bgr,
+                            expected_ck,
+                            threshold=float(getattr(self, "match_threshold", 0.72)),
+                            use_nameplate_ocr=True,
+                        )
+                    except Exception:
+                        matched, det_k = True, expected_ck
+                    if not matched:
+                        det_norm = normalize_champ_key(str(det_k)) if det_k else None
+                        if not det_norm:
+                            det_norm = None
+                        with self.state._lock:
+                            if 0 <= s_idx < len(self.state.shop):
+                                self.state.shop[s_idx] = det_norm
+                                if hasattr(self.state, "_touch_domain"):
+                                    self.state._touch_domain("shop")
+                        self.clear_post_roll_shop_bgr()
+                        self.record_failure(sig)
+                        return self._record_history(
+                            ActionResult(
+                                action=action,
+                                status="aborted_changed",
+                                verified=False,
+                                detail=f"Ô shop #{s_idx + 1} đã đổi thành {det_norm or 'trống'} trước khi click — hủy mua để tránh chọn nhầm!",
+                                latency_ms=int((time.perf_counter() - t0) * 1000),
+                            )
+                        )
         pre_board_count: Optional[int] = None
         pre_deploy_src_img: Optional[np.ndarray] = None
         deploy_src_rect: Optional[List[int]] = None
@@ -1457,18 +1571,20 @@ class ClosedLoopExecutor:
 
         # Verify BUY_SHOP via multi-step polling (empty slot OR disappearance delta)
         if at == ActionType.BUY_SHOP:
+            self.clear_post_roll_shop_bgr()
             ck = str(p.get("champ_key", ""))
             slot_idx = int(p.get("slot", 0))
-            slots = win.get("shop_slots") or []
-            if self._grab_fn is not None and 0 <= slot_idx < len(slots) and win.get("found"):
+            post_rect = self._shop_slot_capture_rect(win, slot_idx)
+            if self._grab_fn is not None and post_rect is not None and win.get("found"):
                 bought_ok = False
                 valid_grabs = 0
                 pre_f = pre_slot_bgr.astype(np.float32) if pre_slot_bgr is not None else None
                 pre_mean = float(pre_f.mean()) if pre_f is not None else 0.0
                 pre_std = float(pre_f.std()) if pre_f is not None else 0.0
-                for _ in range(3):
-                    time.sleep(0.080)
-                    slot_bgr = self._grab_rect(slots[slot_idx])
+                for poll_wait in (0.0, 0.035, 0.060, 0.080):
+                    if poll_wait > 0.0:
+                        time.sleep(poll_wait)
+                    slot_bgr = self._grab_rect(post_rect)
                     if slot_bgr is None:
                         continue
                     valid_grabs += 1
@@ -1586,20 +1702,31 @@ class ClosedLoopExecutor:
             self.bench_full_detected = False
             return True, f"Đã đưa tướng từ Bench #{b_idx + 1} lên ({rc[0]},{rc[1]})"
 
-        # Verify ROLL_SHOP via 3 x 85ms polling + single calibrated Roll button click fallback on UE5 focus drop
+        # Verify ROLL_SHOP via progressive polling + single calibrated Roll button click fallback on UE5 focus drop
         if at == ActionType.ROLL_SHOP:
+            verified_post_shop: Optional[np.ndarray] = None
             if self._grab_fn is not None and pre_shop is not None and win.get("found"):
                 pre_f = pre_shop.astype(np.float32)
                 changed = False
                 valid_polls = 0
-                for _ in range(3):
-                    time.sleep(0.085)
+                for poll_idx, poll_wait in enumerate((0.035, 0.050, 0.075, 0.095)):
+                    time.sleep(poll_wait)
                     post_shop = self._grab_rect(win.get("shop_rect"))
                     if post_shop is not None and post_shop.shape == pre_shop.shape:
                         valid_polls += 1
                         diff = float(np.abs(post_shop.astype(np.float32) - pre_f).mean())
                         if diff >= 3.5:
                             changed = True
+                            if poll_idx == 0:
+                                # Poll #1 (~35ms) hit early: settle 35ms (~70ms total) and re-capture to avoid mid-fade UE 5.7 frame
+                                time.sleep(0.035)
+                                settled_shop = self._grab_rect(win.get("shop_rect"))
+                                if settled_shop is not None and settled_shop.shape == pre_shop.shape:
+                                    verified_post_shop = settled_shop
+                                else:
+                                    verified_post_shop = post_shop
+                            else:
+                                verified_post_shop = post_shop
                             break
                 if not changed and valid_polls > 0 and win.get("roll_btn_pt") and self.controller.can_act():
                     rpt = win["roll_btn_pt"]
@@ -1610,10 +1737,16 @@ class ClosedLoopExecutor:
                             diff = float(np.abs(post_shop.astype(np.float32) - pre_f).mean())
                             if diff >= 3.5:
                                 changed = True
+                                verified_post_shop = post_shop
                 if not changed:
+                    self.clear_post_roll_shop_bgr()
                     if valid_polls == 0:
                         return False, "Không chụp được ảnh Shop sau khi nhấn D (valid_polls=0)"
                     return False, "Shop không đổi sau khi nhấn D & click nút Roll (hết vàng hoặc đang bị khóa)"
+            if verified_post_shop is not None:
+                self.set_post_roll_shop_bgr(verified_post_shop)
+            else:
+                self.clear_post_roll_shop_bgr()
             with self.state._lock:
                 raw_roll_cost = p.get("roll_cost")
                 try:
@@ -1635,8 +1768,8 @@ class ClosedLoopExecutor:
                 changed = False
                 valid_polls = 0
                 gold_rect = win.get("gold_wide_rect") or win.get("gold_rect")
-                for _ in range(2):
-                    time.sleep(0.090)
+                for poll_wait in (0.045, 0.075, 0.090):
+                    time.sleep(poll_wait)
                     post_xp = self._grab_rect(win.get("xp_rect"))
                     post_gold = self._grab_rect(gold_rect)
                     post_lvl = self._grab_rect(win.get("level_rect"))
@@ -1712,8 +1845,9 @@ class ClosedLoopExecutor:
                 sold_ok = False
                 valid_polls = 0
                 sc = float(win.get("scale") or 1.0)
-                for _ in range(2):
-                    time.sleep(0.085)
+                for poll_wait in (0.0, 0.045, 0.080):
+                    if poll_wait > 0.0:
+                        time.sleep(poll_wait)
                     bc_img = self._grab_rect(win.get("bench_scan_rect"))
                     if bc_img is not None:
                         valid_polls += 1
@@ -2118,13 +2252,14 @@ class ClosedLoopExecutor:
         elif at == ActionType.RETURN_HOME_BOARD:
             self.camera_away = False
         elif at == ActionType.LOCK_SHOP:
+            self.clear_post_roll_shop_bgr()
             lock_rect = win.get("shop_lock_rect")
             if self._grab_fn is not None and lock_rect is not None and win.get("found"):
                 expected_locked = (not pre_lock_state) if pre_lock_state is not None else (not self.shop_locked)
                 verified_lock = False
                 observed_locked: Optional[bool] = None
-                for _ in range(2):
-                    time.sleep(0.085)
+                for poll_wait in (0.040, 0.075):
+                    time.sleep(poll_wait)
                     lock_bgr_post = self._grab_rect(lock_rect)
                     if lock_bgr_post is not None:
                         observed_locked = ShopTemplateScanner.is_shop_locked(lock_bgr_post)

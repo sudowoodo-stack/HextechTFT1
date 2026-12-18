@@ -148,7 +148,7 @@ class AgentAction:
 @dataclass
 class ActionResult:
     action: AgentAction
-    status: str  # 'executed' | 'dry_run' | 'blocked_safe' | 'blocked_invariant' | 'blocked_user_busy' | 'failed_verify' | 'cooldown'
+    status: str  # 'executed' | 'dry_run' | 'blocked_safe' | 'blocked_invariant' | 'blocked_user_busy' | 'failed_verify' | 'aborted_changed' | 'cooldown'
     verified: bool = False
     detail: str = ""
     latency_ms: int = 0
@@ -242,22 +242,27 @@ class ActionInvariantValidator:
     ) -> Tuple[bool, str]:
         at = action.action_type
         p = action.params
+        phase_norm = str(phase or "unknown").strip().lower()
 
-        # 1) Phase gate: never drag board units or use removers/anvils during Combat
-        if phase == "combat" and at in PLANNING_ONLY_ACTIONS:
-            return False, f"Khóa pha giao tranh (không thực hiện {at.value} khi đang Combat)"
-
-        if phase == "combat" and at in (
-            ActionType.EQUIP_ITEM,
-            ActionType.CRAFT_BIS_PAIR,
-            ActionType.USE_DUPLICATOR,
-            ActionType.INSPECT_UNIT,
-        ):
-            if str(p.get("zone", "board")) == "board":
-                return False, f"Khóa pha giao tranh (không thể {at.value} lên tướng trên sân khi đang Combat)"
-
-        if phase == "carousel" and at not in (ActionType.CAROUSEL_MOVE, ActionType.SOM_CLICK):
+        # 1) Phase gate: strict exclusivity for Carousel/Augment, and block board edits outside Planning
+        if phase_norm == "carousel" and at not in (ActionType.CAROUSEL_MOVE, ActionType.SOM_CLICK):
             return False, "Đang ở Vòng Đi Chợ — chỉ cho phép điều hướng Carousel"
+
+        if phase_norm == "augment" and at not in (ActionType.PICK_AUGMENT, ActionType.REROLL_AUGMENT):
+            return False, f"Đang ở pha Chọn Lõi — chỉ cho phép chọn hoặc đổi Lõi (chặn {at.value})"
+
+        if phase_norm in ("combat", "carousel", "augment", "unknown") or phase_norm != "planning":
+            phase_label = "giao tranh" if phase_norm == "combat" else phase_norm
+            if at in PLANNING_ONLY_ACTIONS:
+                return False, f"Khóa pha {phase_label} (không thực hiện {at.value} ngoài pha Chuẩn Bị)"
+            if at in (
+                ActionType.EQUIP_ITEM,
+                ActionType.CRAFT_BIS_PAIR,
+                ActionType.USE_DUPLICATOR,
+                ActionType.INSPECT_UNIT,
+            ):
+                if str(p.get("zone", "board")) == "board":
+                    return False, f"Khóa pha {phase_label} (không thể {at.value} lên tướng trên sân ngoài pha Chuẩn Bị)"
 
         board = state_dict.get("board") or {}
         bench = state_dict.get("bench") or {}
@@ -279,9 +284,18 @@ class ActionInvariantValidator:
                 raw_ck = p.get("champ_key") or (
                     shop_list[slot] if (0 <= slot < len(shop_list) and shop_list[slot]) else ""
                 )
-                c1, _c2 = ActionInvariantValidator._count_copies(board, bench, str(raw_ck))
-                if c1 < 2:
-                    return False, "Hàng chờ đã đầy 9/9 — chỉ cho mua khi đủ ghép lên sao!"
+                buy_star = int(p.get("star") or 1)
+                if phase_norm != "planning":
+                    # Outside planning (e.g. combat), board units cannot merge mid-fight — only bench-only pairs can merge into a 9/9 bench!
+                    c1, c2 = ActionInvariantValidator._count_copies({}, bench, str(raw_ck))
+                    can_merge = (c2 >= 2) if buy_star >= 2 else (c1 >= 2)
+                    if not can_merge:
+                        return False, "Hàng chờ đã đầy 9/9 trong giao tranh — chỉ cho mua khi đủ ghép trên hàng chờ!"
+                else:
+                    c1, c2 = ActionInvariantValidator._count_copies(board, bench, str(raw_ck))
+                    can_merge = (c2 >= 2) if buy_star >= 2 else (c1 >= 2)
+                    if not can_merge:
+                        return False, "Hàng chờ đã đầy 9/9 — chỉ cho mua khi đủ ghép lên sao!"
         elif at == ActionType.ROLL_SHOP:
             if gold < 2 and not bool(p.get("free_roll")):
                 return False, "Không đủ 2 vàng để Roll"

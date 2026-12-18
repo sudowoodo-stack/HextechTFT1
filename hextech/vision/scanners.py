@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import math
 import re
+import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -35,10 +37,19 @@ class ShopTemplateScanner:
     _SHOP_COARSE_PH = 26
     _SHOP_COARSE_SPECS = ((9, 1), (12, 1), (15, 2), (20, 2))
     _SHOP_FINE_PH = 52
-    _SHOP_FINE_SZS = (16, 20, 25, 31, 41)
+    _SHOP_FINE_SZS = (16, 18, 20, 22, 24, 26, 28, 31, 34, 36, 40, 44)
+    _SHOP_FINE_BRACKETS: Dict[int, Tuple[int, ...]] = {
+        9: (16, 18, 20),
+        12: (22, 24, 26, 28),
+        15: (28, 31, 34),
+        20: (36, 40, 44),
+    }
+    _SLOT_CACHE_TTL_SEC = 15.0
 
     def __init__(self, ocr: Optional[TFTOcrEngine] = None) -> None:
         self.ocr = ocr
+        self._lock = threading.RLock()
+        self._cache_gen: int = 0
         self._templates: Dict[str, np.ndarray] = {}      # champ_key -> grayscale core
         self._bgr_templates: Dict[str, np.ndarray] = {}  # champ_key -> BGR portrait icon (CDN trimmed 6%)
         self._custom_keys: set[str] = set()              # user F6-captured exact templates
@@ -52,15 +63,23 @@ class ShopTemplateScanner:
         self._fine_bgr_cache: Dict[Tuple[str, int], np.ndarray] = {}
         self._fine_gray_cache: Dict[Tuple[str, int], np.ndarray] = {}
         self._blas_cost_arr: Optional[np.ndarray] = None
+        self._slot_cache: Dict[int, Dict[str, Any]] = {}
+
+    def clear_shop_cache(self) -> None:
+        """Clear per-slot pixel-diff cache (invalidated on metadata/template reload or manual shop change)."""
+        with self._lock:
+            self._cache_gen += 1
+            self._slot_cache.clear()
 
     def _rebuild_blas_cost_array(self) -> None:
-        if not self._blas_keys:
-            self._blas_cost_arr = None
-            return
-        self._blas_cost_arr = np.array(
-            [int(self._champ_costs.get(k, 0) or 0) for k in self._blas_keys],
-            dtype=np.int32,
-        )
+        with self._lock:
+            if not self._blas_keys:
+                self._blas_cost_arr = None
+                return
+            self._blas_cost_arr = np.array(
+                [int(self._champ_costs.get(k, 0) or 0) for k in self._blas_keys],
+                dtype=np.int32,
+            )
 
     def set_champion_metadata(self, champions: Dict) -> None:
         """Register Set 19 champion names (VI + EN) and costs for border filtering & nameplate OCR."""
@@ -75,9 +94,11 @@ class ShopTemplateScanner:
                 if norm and (ck, norm) not in seen:
                     seen.add((ck, norm))
                     new_index.append((ck, norm, cost))
-        self._champ_costs = new_costs
-        self._name_index = new_index
-        self._rebuild_blas_cost_array()
+        with self._lock:
+            self._champ_costs = new_costs
+            self._name_index = new_index
+            self._rebuild_blas_cost_array()
+            self.clear_shop_cache()
 
     def load_templates(self, dirs: Optional[List[Path]] = None) -> int:
         search_dirs = dirs or [CUSTOM_TEMPLATES_DIR, ICONS_CHAMP_DIR]
@@ -113,17 +134,10 @@ class ShopTemplateScanner:
                     new_templates[ck] = core_g
                     new_bgr_templates[ck] = core_b
                     loaded += 1
-        self._templates = new_templates
-        self._bgr_templates = new_bgr_templates
-        self._custom_keys = new_custom_keys
-        self._resize_cache = {}
-        self._fine_bgr_cache = {}
-        self._fine_gray_cache = {}
 
         # Prebuild vectorized BLAS coarse matrices for all standard square CDN portrait icons (<15ms build once)
         cdn_keys = sorted(k for k in new_bgr_templates.keys() if k not in new_custom_keys)
-        self._blas_keys = cdn_keys
-        self._blas_key_to_idx = {k: idx for idx, k in enumerate(cdn_keys)}
+        new_key_to_idx = {k: idx for idx, k in enumerate(cdn_keys)}
         mats_b: Dict[int, np.ndarray] = {}
         mats_g: Dict[int, np.ndarray] = {}
         if cdn_keys:
@@ -144,32 +158,55 @@ class ShopTemplateScanner:
                     cols_g.append(vg / (ng if ng > 1e-5 else 1.0))
                 mats_b[sz] = np.ascontiguousarray(np.stack(cols_b, axis=1))
                 mats_g[sz] = np.ascontiguousarray(np.stack(cols_g, axis=1))
-        self._blas_mats_bgr = mats_b
-        self._blas_mats_gray = mats_g
-        self._rebuild_blas_cost_array()
+
+        with self._lock:
+            self._templates = new_templates
+            self._bgr_templates = new_bgr_templates
+            self._custom_keys = new_custom_keys
+            self._resize_cache = {}
+            self._fine_bgr_cache = {}
+            self._fine_gray_cache = {}
+            self._blas_keys = cdn_keys
+            self._blas_key_to_idx = new_key_to_idx
+            self._blas_mats_bgr = mats_b
+            self._blas_mats_gray = mats_g
+            self._rebuild_blas_cost_array()
+            self.clear_shop_cache()
         return loaded
 
-    def _get_fine_shop_template(self, ck: str, sz: int, grayscale: bool) -> Optional[np.ndarray]:
-        cache = self._fine_gray_cache if grayscale else self._fine_bgr_cache
+    def _get_fine_shop_template(
+        self,
+        ck: str,
+        sz: int,
+        grayscale: bool,
+        bgr_templates_snap: Optional[Dict[str, np.ndarray]] = None,
+        expected_gen: Optional[int] = None,
+    ) -> Optional[np.ndarray]:
         key = (ck, sz)
-        tmpl = cache.get(key)
-        if tmpl is not None:
-            return tmpl
-        src = self._bgr_templates.get(ck)
+        with self._lock:
+            cache = self._fine_gray_cache if grayscale else self._fine_bgr_cache
+            tmpl = cache.get(key)
+            if tmpl is not None and (expected_gen is None or self._cache_gen == expected_gen):
+                return tmpl
+            src = bgr_templates_snap.get(ck) if bgr_templates_snap is not None else self._bgr_templates.get(ck)
+            gen_snap = self._cache_gen if expected_gen is None else expected_gen
         if src is None or src.size == 0:
             return None
-        if len(self._fine_bgr_cache) >= 2048:
-            self._fine_bgr_cache.clear()
-            self._fine_gray_cache.clear()
         rb = cv2.resize(src, (sz, sz), interpolation=cv2.INTER_AREA)
         rg = cv2.cvtColor(rb, cv2.COLOR_BGR2GRAY)
-        self._fine_bgr_cache[key] = rb
-        self._fine_gray_cache[key] = rg
+        with self._lock:
+            if self._cache_gen == gen_snap:
+                if len(self._fine_bgr_cache) >= 2048:
+                    self._fine_bgr_cache.clear()
+                    self._fine_gray_cache.clear()
+                self._fine_bgr_cache[key] = rb
+                self._fine_gray_cache[key] = rg
         return rg if grayscale else rb
 
     @property
     def template_count(self) -> int:
-        return len(self._templates)
+        with self._lock:
+            return len(self._templates)
 
     @staticmethod
     def is_slot_empty(slot_bgr: np.ndarray) -> bool:
@@ -333,229 +370,623 @@ class ShopTemplateScanner:
             return best_tier
         return None
 
+    def _cost_matches(
+        self,
+        ck: str,
+        cost_hint: Optional[int],
+        card_cost: Optional[int] = None,
+        champ_costs: Optional[Dict[str, int]] = None,
+    ) -> bool:
+        """Check whether champion metadata cost agrees with card_cost digit or cost_hint border tier."""
+        if champ_costs is None:
+            with self._lock:
+                costs_map = self._champ_costs
+        else:
+            costs_map = champ_costs
+        if not costs_map:
+            return True
+        c_cost = costs_map.get(ck)
+        if c_cost is None or c_cost <= 0:
+            return True
+        if card_cost is not None and card_cost > 0 and c_cost == card_cost:
+            return True
+        if cost_hint is None:
+            return True
+        eff_cost = 5 if c_cost >= 5 else c_cost
+        return cost_hint == eff_cost
+
+    def _apply_cost_border_adjustment(
+        self,
+        raw_score: float,
+        ck: str,
+        cost_hint: Optional[int],
+        card_cost: Optional[int] = None,
+        champ_costs: Optional[Dict[str, int]] = None,
+    ) -> float:
+        """Apply cost-border match bonus / sharpened mismatch penalty (-0.14 on colored 2..5g borders)."""
+        if champ_costs is None:
+            with self._lock:
+                costs_map = self._champ_costs
+        else:
+            costs_map = champ_costs
+        c_cost = costs_map.get(ck)
+        if c_cost is None or c_cost <= 0:
+            return raw_score
+        if cost_hint is not None:
+            eff_cost = 5 if c_cost >= 5 else c_cost
+            if cost_hint == eff_cost or (card_cost is not None and card_cost > 0 and c_cost == card_cost):
+                return raw_score + 0.035
+            # Colored 2..5g borders are unmistakable; gray 1g border stays milder for dimmed unaffordable cards
+            return raw_score - (0.14 if cost_hint in (2, 3, 4, 5) else 0.045)
+        if card_cost is not None and card_cost > 0 and c_cost == card_cost:
+            return raw_score + 0.035
+        return raw_score
+
+    def _match_shop_card_template(
+        self,
+        slot_bgr: np.ndarray,
+        cost_hint: Optional[int] = None,
+        card_cost: Optional[int] = None,
+        candidates: Optional[Sequence[str]] = None,
+    ) -> Tuple[Optional[str], float, float, float]:
+        """Fast 2-stage BLAS + bracketed fine OpenCV + custom F6 template matching on a single shop slot.
+
+        Returns (best_key, best_raw, runner_up_raw, best_eff).
+        """
+        if slot_bgr is None or slot_bgr.size == 0:
+            return (None, 0.0, 0.0, 0.0)
+        with self._lock:
+            templates_snap = dict(self._templates)
+            bgr_templates_snap = dict(self._bgr_templates)
+            custom_templates = set(self._custom_keys)
+            blas_keys = list(self._blas_keys)
+            blas_key_to_idx = dict(self._blas_key_to_idx)
+            blas_mats_bgr = dict(self._blas_mats_bgr)
+            blas_mats_gray = dict(self._blas_mats_gray)
+            blas_costs = self._blas_cost_arr
+            champ_costs = dict(self._champ_costs)
+            snap_gen = self._cache_gen
+        if not templates_snap:
+            return (None, 0.0, 0.0, 0.0)
+        sh, sw = slot_bgr.shape[:2]
+        cand_list = list(candidates) if candidates is not None else list(templates_snap.keys())
+        if not cand_list:
+            return (None, 0.0, 0.0, 0.0)
+
+        # Track best (raw, eff) per distinct champion key across both CDN BLAS and Custom F6 paths
+        evaluated: Dict[str, Tuple[float, float]] = {}
+
+        # 2a) Vectorized BLAS coarse shortlist (ph=26) -> bracketed fine OpenCV (ph=52)
+        cdn_cand_indices: Optional[np.ndarray] = None
+        if blas_keys and blas_mats_bgr:
+            if candidates is None:
+                cdn_cand_indices = np.arange(len(blas_keys), dtype=np.int32)
+            else:
+                idx_list = [blas_key_to_idx[ck] for ck in cand_list if ck in blas_key_to_idx]
+                if idx_list:
+                    cdn_cand_indices = np.array(idx_list, dtype=np.int32)
+
+        if cdn_cand_indices is not None and cdn_cand_indices.size > 0:
+            px0 = int(round(sw * 0.34))
+            px1 = max(px0 + 16, int(round(sw * 0.98)))
+            py0 = int(round(sh * 0.02))
+            py1 = max(py0 + 16, int(round(sh * 0.79)))
+            port_bgr = slot_bgr[py0:py1, px0:px1]
+            ph_r, pw_r = port_bgr.shape[:2]
+            if ph_r >= 16 and pw_r >= 16:
+                c_ph = self._SHOP_COARSE_PH
+                c_pw = max(16, int(round(pw_r * (c_ph / float(ph_r)))))
+                port_c = cv2.resize(port_bgr, (c_pw, c_ph), interpolation=cv2.INTER_AREA)
+                # Auto-switch to grayscale mode for desaturated/dimmed 0-gold shop cards
+                is_desat = float(cv2.cvtColor(port_c, cv2.COLOR_BGR2HSV)[:, :, 1].mean()) < 22.0
+
+                n_all = len(blas_keys)
+                raw_coarse = np.full(n_all, -1.0, dtype=np.float32)
+                best_csz = np.full(n_all, 12, dtype=np.int32)
+                if is_desat:
+                    port_cg = cv2.cvtColor(port_c, cv2.COLOR_BGR2GRAY).astype(np.float32)
+                    for sz, stride in self._SHOP_COARSE_SPECS:
+                        if sz > c_ph or sz > c_pw:
+                            continue
+                        mat = blas_mats_gray.get(sz)
+                        if mat is None or mat.shape[1] != n_all:
+                            continue
+                        win_v = sliding_window_view(port_cg, (sz, sz))[::stride, ::stride]
+                        patches = win_v.reshape(-1, sz * sz)
+                        patches = patches - patches.mean(axis=1, keepdims=True)
+                        norms = np.linalg.norm(patches, axis=1, keepdims=True)
+                        valid = norms[:, 0] > 1e-4
+                        if not np.any(valid):
+                            continue
+                        sims = (patches[valid] / norms[valid]) @ mat
+                        smax = sims.max(axis=0)
+                        better = smax > raw_coarse
+                        raw_coarse[better] = smax[better]
+                        best_csz[better] = sz
+                else:
+                    port_cf = port_c.astype(np.float32)
+                    for sz, stride in self._SHOP_COARSE_SPECS:
+                        if sz > c_ph or sz > c_pw:
+                            continue
+                        mat = blas_mats_bgr.get(sz)
+                        if mat is None or mat.shape[1] != n_all:
+                            continue
+                        win_v = sliding_window_view(port_cf, (sz, sz, 3))[::stride, ::stride, 0]
+                        patches = win_v.reshape(-1, sz * sz * 3)
+                        patches = patches - patches.mean(axis=1, keepdims=True)
+                        norms = np.linalg.norm(patches, axis=1, keepdims=True)
+                        valid = norms[:, 0] > 1e-4
+                        if not np.any(valid):
+                            continue
+                        sims = (patches[valid] / norms[valid]) @ mat
+                        smax = sims.max(axis=0)
+                        better = smax > raw_coarse
+                        raw_coarse[better] = smax[better]
+                        best_csz[better] = sz
+
+                adj_coarse = raw_coarse.copy()
+                if cost_hint is not None and blas_costs is not None and blas_costs.size == n_all:
+                    has_cost = blas_costs > 0
+                    eff_cost = np.where(blas_costs >= 5, 5, blas_costs)
+                    mismatch_pen = -0.06 if cost_hint in (2, 3, 4, 5) else -0.025
+                    adj_coarse = np.where(
+                        has_cost,
+                        raw_coarse + np.where(eff_cost == cost_hint, 0.03, mismatch_pen),
+                        raw_coarse,
+                    )
+
+                sub_adj = adj_coarse[cdn_cand_indices]
+                top_k = min(6, int(cdn_cand_indices.size))
+                if top_k < int(cdn_cand_indices.size):
+                    rel_top = np.argpartition(sub_adj, -top_k)[-top_k:]
+                    rel_top = rel_top[np.argsort(sub_adj[rel_top])[::-1]]
+                    shortlist = [int(cdn_cand_indices[int(r)]) for r in rel_top]
+                else:
+                    shortlist = [int(cdn_cand_indices[int(r)]) for r in np.argsort(sub_adj)[::-1]]
+
+                # Always include top-2 raw coarse candidates so runner_up_raw is never understated
+                sub_raw = raw_coarse[cdn_cand_indices]
+                raw_k = min(2, int(cdn_cand_indices.size))
+                if raw_k > 0:
+                    raw_rel = (
+                        np.argpartition(sub_raw, -raw_k)[-raw_k:]
+                        if raw_k < int(cdn_cand_indices.size)
+                        else np.arange(int(cdn_cand_indices.size))
+                    )
+                    raw_rel = raw_rel[np.argsort(sub_raw[raw_rel])[::-1]]
+                    raw_top2 = [int(cdn_cand_indices[int(r)]) for r in raw_rel]
+                    for ri in raw_top2:
+                        if ri not in shortlist:
+                            shortlist.append(ri)
+                else:
+                    raw_top2 = []
+
+                f_ph = self._SHOP_FINE_PH
+                f_pw = max(20, int(round(pw_r * (f_ph / float(ph_r)))))
+                port_f = cv2.resize(port_bgr, (f_pw, f_ph), interpolation=cv2.INTER_AREA)
+                port_f_use = cv2.cvtColor(port_f, cv2.COLOR_BGR2GRAY) if is_desat else port_f
+
+                seen_raw_top = 0
+                raw_top2_set = set(raw_top2)
+                best_fine_raw = -1.0
+                best_fine_ck: Optional[str] = None
+                second_fine_raw = -1.0
+
+                for idx_i, idx_c in enumerate(shortlist):
+                    ck = blas_keys[idx_c]
+                    csz = int(best_csz[idx_c])
+                    fine_szs = self._SHOP_FINE_BRACKETS.get(csz, (20, 24, 28))
+                    ck_raw = -1.0
+                    for sz in fine_szs:
+                        if sz >= f_ph or sz >= f_pw:
+                            continue
+                        tmpl_f = self._get_fine_shop_template(
+                            ck,
+                            sz,
+                            grayscale=is_desat,
+                            bgr_templates_snap=bgr_templates_snap,
+                            expected_gen=snap_gen,
+                        )
+                        if tmpl_f is None:
+                            continue
+                        res = cv2.matchTemplate(port_f_use, tmpl_f, cv2.TM_CCOEFF_NORMED)
+                        _, max_val, _, _ = cv2.minMaxLoc(res)
+                        if max_val > ck_raw:
+                            ck_raw = float(max_val)
+                    if ck_raw < 0.0:
+                        continue
+                    ck_eff = self._apply_cost_border_adjustment(
+                        ck_raw, ck, cost_hint, card_cost, champ_costs=champ_costs
+                    )
+                    evaluated[ck] = (ck_raw, ck_eff)
+                    if idx_c in raw_top2_set:
+                        seen_raw_top += 1
+                    if ck_raw > best_fine_raw:
+                        if best_fine_ck is not None:
+                            second_fine_raw = max(second_fine_raw, best_fine_raw)
+                        best_fine_raw = ck_raw
+                        best_fine_ck = ck
+                    elif ck_raw > second_fine_raw:
+                        second_fine_raw = ck_raw
+
+                    # Early-exit once >=2 candidates (including raw top-2) are evaluated and #1 is decisive
+                    if (
+                        idx_i >= 1
+                        and seen_raw_top >= len(raw_top2_set)
+                        and best_fine_raw >= 0.90
+                        and (best_fine_raw - max(0.0, second_fine_raw)) >= 0.14
+                    ):
+                        break
+
+        # 2b) Custom F6 full-card captures (or manually injected templates outside BLAS index)
+        cur_best_eff = max((v[1] for v in evaluated.values()), default=0.0)
+        custom_cands = [
+            ck for ck in cand_list
+            if ck in custom_templates or (ck in templates_snap and ck not in blas_key_to_idx)
+        ]
+        if custom_cands and cur_best_eff < 0.90:
+            portrait_gray = cv2.cvtColor(slot_bgr[: int(sh * 0.78), :], cv2.COLOR_BGR2GRAY)
+            ph, pw = portrait_gray.shape[:2]
+            if ph > 56:
+                ds = 56.0 / ph
+                portrait_gray = cv2.resize(
+                    portrait_gray,
+                    (max(16, int(round(pw * ds))), 56),
+                    interpolation=cv2.INTER_AREA,
+                )
+                ph, pw = portrait_gray.shape[:2]
+            if ph >= 16 and pw >= 16:
+                for ck in custom_cands:
+                    tmpl = templates_snap.get(ck)
+                    if tmpl is None:
+                        continue
+                    th, tw = tmpl.shape[:2]
+                    ck_raw = -1.0
+                    for frac in (0.72, 0.90):
+                        target_h = max(14, int(ph * frac))
+                        sc = target_h / max(1, th)
+                        rw = max(12, int(round(tw * sc)))
+                        rh = max(12, int(round(th * sc)))
+                        if rh >= ph or rw >= pw:
+                            continue
+                        cache_key = (ck, rw, rh)
+                        with self._lock:
+                            resized = self._resize_cache.get(cache_key) if self._cache_gen == snap_gen else None
+                        if resized is None:
+                            resized = cv2.resize(tmpl, (rw, rh), interpolation=cv2.INTER_AREA)
+                            with self._lock:
+                                if self._cache_gen == snap_gen:
+                                    if len(self._resize_cache) >= 1024:
+                                        self._resize_cache.clear()
+                                    self._resize_cache[cache_key] = resized
+                        res = cv2.matchTemplate(portrait_gray, resized, cv2.TM_CCOEFF_NORMED)
+                        _, max_val, _, _ = cv2.minMaxLoc(res)
+                        if max_val > ck_raw:
+                            ck_raw = float(max_val)
+                    if ck_raw >= 0.0:
+                        ck_eff = self._apply_cost_border_adjustment(
+                            ck_raw, ck, cost_hint, card_cost, champ_costs=champ_costs
+                        )
+                        prev = evaluated.get(ck)
+                        if prev is None or ck_eff > prev[1]:
+                            evaluated[ck] = (ck_raw, ck_eff)
+
+        if not evaluated:
+            return (None, 0.0, 0.0, 0.0)
+        best_k, (best_raw, best_eff) = max(evaluated.items(), key=lambda kv: (kv[1][1], kv[1][0]))
+        runner_up_raw = max((v[0] for k, v in evaluated.items() if k != best_k), default=0.0)
+        return (best_k, max(0.0, best_raw), max(0.0, runner_up_raw), max(0.0, best_eff))
+
+    def _check_slot_cache(
+        self,
+        slot_bgr: np.ndarray,
+        slot_idx: int,
+        use_nameplate_ocr: bool,
+        threshold: float,
+        now: float,
+        _entry: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[bool, np.ndarray, Optional[Tuple[str, float]], bool]:
+        """Compute 24x16 uint8 thumb and check per-slot pixel-diff cache (<0.03ms per slot)."""
+        thumb = cv2.resize(slot_bgr, (24, 16), interpolation=cv2.INTER_LINEAR)
+        if _entry is not None:
+            entry = _entry
+        else:
+            with self._lock:
+                raw_entry = self._slot_cache.get(slot_idx)
+                entry = dict(raw_entry) if raw_entry is not None else None
+        if (
+            entry is not None
+            and (entry["use_ocr"] == use_nameplate_ocr or entry["use_ocr"] is True)
+            and (now - float(entry["ts"])) < self._SLOT_CACHE_TTL_SEC
+            and entry["thumb"].shape == thumb.shape
+        ):
+            abs_diff = cv2.absdiff(thumb, entry["thumb"])
+            if float(abs_diff.mean()) < 2.2:
+                flat = abs_diff.ravel()
+                p98_idx = int(round((flat.size - 1) * 0.98))
+                if float(np.partition(flat, p98_idx)[p98_idx]) < 18.0:
+                    cached_hit = entry["raw_hit"]
+                    cached_ocr_conf = bool(entry.get("ocr_confirmed", False))
+                    if not (
+                        use_nameplate_ocr
+                        and cached_hit is not None
+                        and not cached_ocr_conf
+                        and threshold > 0.88
+                        and cached_hit[1] < threshold
+                    ):
+                        return (True, thumb, cached_hit, cached_ocr_conf)
+        return (False, thumb, None, False)
+
+    @staticmethod
+    def _filter_slot_hit(
+        raw_hit: Optional[Tuple[str, float]],
+        ocr_confirmed: bool,
+        target_set: Optional[set[str]],
+        threshold: float,
+    ) -> Optional[Tuple[str, float]]:
+        if raw_hit is None:
+            return None
+        ck, sc = raw_hit
+        if target_set is not None and ck not in target_set:
+            return None
+        if not ocr_confirmed and sc < threshold:
+            return None
+        if ocr_confirmed and threshold > 0.72 and sc < threshold:
+            return None
+        return (ck, sc)
+
+    def scan_slot(
+        self,
+        slot_bgr: np.ndarray,
+        target_keys: Optional[List[str]] = None,
+        threshold: float = 0.72,
+        use_nameplate_ocr: bool = True,
+        use_cache: bool = False,
+        slot_idx: Optional[int] = None,
+        _precomputed_thumb: Optional[np.ndarray] = None,
+        _cache_gen: Optional[int] = None,
+    ) -> Optional[Tuple[str, float]]:
+        """Scan 1 TFT PC shop slot using 3-Signal Cross-Verification (Cost Digit + Border + Portrait + Selective OCR)."""
+        if slot_bgr is None or slot_bgr.size == 0:
+            return None
+        target_set = {normalize_champ_key(k) or k for k in target_keys} if target_keys else None
+
+        thumb: Optional[np.ndarray] = _precomputed_thumb
+        now = 0.0
+        with self._lock:
+            start_gen = self._cache_gen if _cache_gen is None else _cache_gen
+            champ_costs_snap = dict(self._champ_costs)
+            name_index_snap = list(self._name_index)
+            slot_entry_snap = (
+                dict(self._slot_cache[slot_idx])
+                if (use_cache and slot_idx is not None and thumb is None and slot_idx in self._slot_cache)
+                else None
+            )
+        if use_cache and slot_idx is not None and thumb is None:
+            now = time.monotonic()
+            hit_ok, thumb, cached_hit, cached_ocr_conf = self._check_slot_cache(
+                slot_bgr,
+                slot_idx,
+                use_nameplate_ocr=use_nameplate_ocr,
+                threshold=threshold,
+                now=now,
+                _entry=slot_entry_snap,
+            )
+            if hit_ok:
+                return self._filter_slot_hit(cached_hit, cached_ocr_conf, target_set, threshold)
+
+        def _store_and_return(
+            raw_hit: Optional[Tuple[str, float]],
+            ocr_confirmed: bool = False,
+        ) -> Optional[Tuple[str, float]]:
+            if use_cache and slot_idx is not None and thumb is not None:
+                with self._lock:
+                    if self._cache_gen == start_gen:
+                        self._slot_cache[slot_idx] = {
+                            "thumb": thumb,
+                            "raw_hit": raw_hit,
+                            "ts": now if now > 0.0 else time.monotonic(),
+                            "use_ocr": bool(use_nameplate_ocr),
+                            "ocr_confirmed": bool(ocr_confirmed),
+                        }
+            return self._filter_slot_hit(raw_hit, ocr_confirmed, target_set, threshold)
+
+        # 1) Reject already-purchased empty dark slot
+        if self.is_slot_empty(slot_bgr):
+            return _store_and_return(None, False)
+
+        # 2) Reject 0-gold non-champion cards (e.g. Accordion / Encore item cards) immediately (<0.2ms)
+        card_cost: Optional[int] = self.ocr.read_shop_card_cost(slot_bgr) if self.ocr is not None else None
+        if card_cost == 0:
+            return _store_and_return(None, True)
+
+        # 3) Fast Cost-Border + 2-Stage Portrait Template Match (~2.5-6ms)
+        cost_hint = self.classify_slot_cost_border(slot_bgr)
+        port_k, port_raw, runner_up_raw, port_eff = self._match_shop_card_template(
+            slot_bgr,
+            cost_hint=cost_hint,
+            card_cost=card_cost,
+        )
+        port_margin = port_raw - runner_up_raw
+        port_cost_ok = port_k is not None and self._cost_matches(
+            port_k, cost_hint, card_cost, champ_costs=champ_costs_snap
+        )
+
+        # 4) Fast-Accept (Skip ddddocr on crystal-clear high-margin portraits!)
+        fast_req = max(0.88, threshold) if (use_nameplate_ocr and threshold > 0.88) else 0.88
+        if (
+            port_k is not None
+            and port_raw >= fast_req
+            and port_margin >= 0.08
+            and port_cost_ok
+        ):
+            return _store_and_return((port_k, min(0.99, round(port_raw, 3))), False)
+
+        # 5) Selective OCR + 3-Signal Fusion
+        if use_nameplate_ocr and self.ocr is not None and self.ocr.has_ddddocr and name_index_snap:
+            ocr_det = self.ocr.read_shop_card_name_detailed(
+                slot_bgr,
+                name_index_snap,
+                cost_hint=cost_hint,
+                champ_costs=champ_costs_snap,
+            )
+            ocr_k: Optional[str] = ocr_det.get("champ_key")
+            ocr_score = float(ocr_det.get("score") or 0.0)
+            ocr_raw = float(ocr_det.get("raw_ratio") or 0.0)
+            ocr_margin = float(ocr_det.get("margin") or 0.0)
+            raw_text = str(ocr_det.get("raw_text") or "")
+            clean_raw_text = re.sub(r"[^a-z]", "", strip_accents(raw_text).lower())
+
+            # Case A: Portrait + OCR Agreement
+            if port_k is not None and ocr_k == port_k and port_raw >= 0.45 and ocr_raw >= 0.62:
+                return _store_and_return((port_k, min(0.99, round(max(port_raw, ocr_score), 3))), True)
+
+            # Case B: Readable Non-Champion Reject (e.g. 'Accordion' / tooltip text)
+            if len(clean_raw_text) >= 4 and ocr_raw < 0.65:
+                if port_k is not None and port_raw >= 0.90 and port_margin >= 0.10 and port_cost_ok:
+                    return _store_and_return((port_k, min(0.99, round(port_raw, 3))), False)
+                return _store_and_return(None, True)
+
+            # Case C: Disagreement / OCR-Only
+            if (
+                port_k is not None
+                and port_raw >= 0.84
+                and port_margin >= 0.08
+                and port_cost_ok
+                and ocr_raw < 0.90
+            ):
+                return _store_and_return((port_k, min(0.99, round(port_raw, 3))), False)
+
+            ocr_cost_ok = ocr_k is not None and self._cost_matches(
+                ocr_k, cost_hint, card_cost, champ_costs=champ_costs_snap
+            )
+            if (
+                ocr_k is not None
+                and ocr_raw >= 0.92
+                and len(clean_raw_text) >= 3
+                and ocr_margin >= 0.10
+                and ocr_cost_ok
+                and (port_raw < 0.72 or port_k == ocr_k)
+            ):
+                return _store_and_return((ocr_k, min(0.99, round(ocr_score, 3))), True)
+
+            # Uncertain -> NEVER guess and mis-pick!
+            return _store_and_return(None, True)
+
+        # 6) No-OCR Mode (use_nameplate_ocr=False or OCR unavailable)
+        if port_k is not None and (port_margin >= 0.04 or port_raw >= 0.85):
+            return _store_and_return((port_k, min(0.99, round(port_eff, 3))), False)
+        return _store_and_return(None, False)
+
     def scan_shop(
         self,
         shop_bgr: np.ndarray,
         target_keys: Optional[List[str]] = None,
         threshold: float = 0.72,
         use_nameplate_ocr: bool = True,
+        use_cache: bool = True,
     ) -> List[Optional[Tuple[str, float]]]:
-        """Scan 5 TFT PC shop slots using Hybrid Portrait + Cost Border + Nameplate OCR."""
+        """Scan 5 TFT PC shop slots using 3-Signal Cross-Verification + Per-Slot Pixel-Diff Cache."""
         if shop_bgr is None or shop_bgr.size == 0:
             return [None] * 5
+        sw = shop_bgr.shape[1]
+        slot_w = sw / 5.0
+        target_set = {normalize_champ_key(k) or k for k in target_keys} if target_keys else None
+        slots = [
+            shop_bgr[:, int(round(i * slot_w)) : int(round((i + 1) * slot_w))]
+            for i in range(5)
+        ]
+
+        # Fast-path: snapshot cache generation & entries under lock; if all 5 slots match, skip full-strip HSV sell check (<0.2ms!)
+        start_gen: Optional[int] = None
+        pre_checks: Optional[List[Tuple[bool, np.ndarray, Optional[Tuple[str, float]], bool]]] = None
+        if use_cache:
+            now = time.monotonic()
+            with self._lock:
+                start_gen = self._cache_gen
+                slot_entries_snap: Optional[List[Optional[Dict[str, Any]]]] = (
+                    [dict(self._slot_cache[i]) if i in self._slot_cache else None for i in range(5)]
+                    if len(self._slot_cache) == 5
+                    else None
+                )
+            if slot_entries_snap is not None and all(e is not None for e in slot_entries_snap):
+                pre_checks = [
+                    self._check_slot_cache(
+                        slots[i],
+                        i,
+                        use_nameplate_ocr=use_nameplate_ocr,
+                        threshold=threshold,
+                        now=now,
+                        _entry=slot_entries_snap[i],
+                    )
+                    for i in range(5)
+                ]
+                if all(pc[0] for pc in pre_checks):
+                    return [
+                        self._filter_slot_hit(pc[2], pc[3], target_set, threshold)
+                        for pc in pre_checks
+                    ]
+
         if self.is_sell_banner(shop_bgr):
             return [None] * 5
-        sh, sw = shop_bgr.shape[:2]
-        slot_w = sw / 5.0
-        target_set = set(target_keys) if target_keys else None
-        templates = self._templates
-        champ_costs = self._champ_costs
-        name_index = self._name_index
-        candidates = list(target_keys) if target_keys else list(templates.keys())
+
         results: List[Optional[Tuple[str, float]]] = []
-
         for i in range(5):
-            x0 = int(round(i * slot_w))
-            x1 = int(round((i + 1) * slot_w))
-            slot_bgr = shop_bgr[:, x0:x1]
-            if self.is_slot_empty(slot_bgr):
-                results.append(None)
-                continue
-
-            cost_hint = self.classify_slot_cost_border(slot_bgr)
-
-            # Signal 1 (run ONCE per slot and cache): Nameplate OCR + Cost Border
-            ocr_hit: Optional[Tuple[str, float]] = None
-            if use_nameplate_ocr and self.ocr is not None and self.ocr.has_ddddocr and name_index:
-                ocr_hit = self.ocr.read_shop_card_name(slot_bgr, name_index, cost_hint=cost_hint)
-                if ocr_hit is not None:
-                    ock, oscore = ocr_hit
-                    if oscore >= 0.78:
-                        if target_set is not None and ock not in target_set:
-                            results.append(None)
-                            continue
-                        results.append((ock, oscore))
-                        continue
-
-            # Signal 2: Fast 2-stage Portrait Template Matching
-            #   2a) Vectorized BLAS coarse shortlist (ph=26, right-biased portrait crop x=34%..98% matching UE 5.7 face scale 31%..82%)
-            #       -> exact OpenCV BGR/Gray fine verify (ph=52, top-8 with >=0.90 early-exit)
-            #   2b) Custom F6 full-card captures via full-portrait grayscale matching
-            best_k: Optional[str] = None
-            best_s = 0.0
-
-            if candidates:
-                # 2a) Fast BLAS CDN portrait matching (right-biased portrait crop skips left trait text overlay)
-                cdn_cand_indices: Optional[np.ndarray] = None
-                if self._blas_keys and self._blas_mats_bgr:
-                    if target_set is None:
-                        cdn_cand_indices = np.arange(len(self._blas_keys), dtype=np.int32)
-                    else:
-                        idx_list = [self._blas_key_to_idx[ck] for ck in candidates if ck in self._blas_key_to_idx]
-                        if idx_list:
-                            cdn_cand_indices = np.array(idx_list, dtype=np.int32)
-
-                if cdn_cand_indices is not None and cdn_cand_indices.size > 0:
-                    px0 = int(round(slot_bgr.shape[1] * 0.34))
-                    px1 = max(px0 + 16, int(round(slot_bgr.shape[1] * 0.98)))
-                    py0 = int(round(sh * 0.02))
-                    py1 = max(py0 + 16, int(round(sh * 0.79)))
-                    port_bgr = slot_bgr[py0:py1, px0:px1]
-                    ph_r, pw_r = port_bgr.shape[:2]
-                    if ph_r >= 16 and pw_r >= 16:
-                        c_ph = self._SHOP_COARSE_PH
-                        c_pw = max(16, int(round(pw_r * (c_ph / float(ph_r)))))
-                        port_c = cv2.resize(port_bgr, (c_pw, c_ph), interpolation=cv2.INTER_AREA)
-                        # Auto-switch to grayscale mode for desaturated/dimmed 0-gold shop cards
-                        is_desat = float(cv2.cvtColor(port_c, cv2.COLOR_BGR2HSV)[:, :, 1].mean()) < 22.0
-
-                        n_all = len(self._blas_keys)
-                        max_scores = np.full(n_all, -1.0, dtype=np.float32)
-                        if is_desat:
-                            port_cg = cv2.cvtColor(port_c, cv2.COLOR_BGR2GRAY).astype(np.float32)
-                            for sz, stride in self._SHOP_COARSE_SPECS:
-                                if sz > c_ph or sz > c_pw:
-                                    continue
-                                mat = self._blas_mats_gray.get(sz)
-                                if mat is None:
-                                    continue
-                                win_v = sliding_window_view(port_cg, (sz, sz))[::stride, ::stride]
-                                patches = win_v.reshape(-1, sz * sz)
-                                patches = patches - patches.mean(axis=1, keepdims=True)
-                                norms = np.linalg.norm(patches, axis=1, keepdims=True)
-                                valid = norms[:, 0] > 1e-4
-                                if not np.any(valid):
-                                    continue
-                                sims = (patches[valid] / norms[valid]) @ mat
-                                np.maximum(max_scores, sims.max(axis=0), out=max_scores)
-                        else:
-                            port_cf = port_c.astype(np.float32)
-                            for sz, stride in self._SHOP_COARSE_SPECS:
-                                if sz > c_ph or sz > c_pw:
-                                    continue
-                                mat = self._blas_mats_bgr.get(sz)
-                                if mat is None:
-                                    continue
-                                win_v = sliding_window_view(port_cf, (sz, sz, 3))[::stride, ::stride, 0]
-                                patches = win_v.reshape(-1, sz * sz * 3)
-                                patches = patches - patches.mean(axis=1, keepdims=True)
-                                norms = np.linalg.norm(patches, axis=1, keepdims=True)
-                                valid = norms[:, 0] > 1e-4
-                                if not np.any(valid):
-                                    continue
-                                sims = (patches[valid] / norms[valid]) @ mat
-                                np.maximum(max_scores, sims.max(axis=0), out=max_scores)
-
-                        if cost_hint is not None and self._blas_cost_arr is not None and self._blas_cost_arr.size == n_all:
-                            has_cost = self._blas_cost_arr > 0
-                            eff_cost = np.where(self._blas_cost_arr >= 5, 5, self._blas_cost_arr)
-                            max_scores = np.where(
-                                has_cost,
-                                max_scores + np.where(eff_cost == cost_hint, 0.03, -0.03),
-                                max_scores,
-                            )
-
-                        sub_scores = max_scores[cdn_cand_indices]
-                        top_k = min(8, int(cdn_cand_indices.size))
-                        if top_k < int(cdn_cand_indices.size):
-                            rel_top = np.argpartition(sub_scores, -top_k)[-top_k:]
-                            rel_top = rel_top[np.argsort(sub_scores[rel_top])[::-1]]
-                            shortlist_idx = cdn_cand_indices[rel_top]
-                        else:
-                            shortlist_idx = cdn_cand_indices[np.argsort(sub_scores)[::-1]]
-
-                        f_ph = self._SHOP_FINE_PH
-                        f_pw = max(20, int(round(pw_r * (f_ph / float(ph_r)))))
-                        port_f = cv2.resize(port_bgr, (f_pw, f_ph), interpolation=cv2.INTER_AREA)
-                        port_f_use = cv2.cvtColor(port_f, cv2.COLOR_BGR2GRAY) if is_desat else port_f
-
-                        for idx_c in shortlist_idx:
-                            ck = self._blas_keys[int(idx_c)]
-                            ck_best = -1.0
-                            for sz in self._SHOP_FINE_SZS:
-                                if sz >= f_ph or sz >= f_pw:
-                                    continue
-                                tmpl_f = self._get_fine_shop_template(ck, sz, grayscale=is_desat)
-                                if tmpl_f is None:
-                                    continue
-                                res = cv2.matchTemplate(port_f_use, tmpl_f, cv2.TM_CCOEFF_NORMED)
-                                _, max_val, _, _ = cv2.minMaxLoc(res)
-                                if max_val > ck_best:
-                                    ck_best = float(max_val)
-                            c_cost = champ_costs.get(ck)
-                            if cost_hint is not None and c_cost is not None:
-                                if cost_hint == (5 if c_cost >= 5 else c_cost):
-                                    ck_best += 0.035
-                                else:
-                                    ck_best -= 0.045
-                            if ck_best > best_s:
-                                best_s = ck_best
-                                best_k = ck
-                            if best_s >= 0.90:
-                                break
-
-                # 2b) Custom F6 full-card captures (or manually injected templates outside BLAS index)
-                custom_cands = [
-                    ck for ck in candidates
-                    if ck in self._custom_keys or (ck in templates and ck not in self._blas_key_to_idx)
-                ]
-                if custom_cands and best_s < 0.90:
-                    portrait_gray = cv2.cvtColor(slot_bgr[: int(sh * 0.78), :], cv2.COLOR_BGR2GRAY)
-                    ph, pw = portrait_gray.shape[:2]
-                    if ph > 56:
-                        ds = 56.0 / ph
-                        portrait_gray = cv2.resize(
-                            portrait_gray,
-                            (max(16, int(round(pw * ds))), 56),
-                            interpolation=cv2.INTER_AREA,
-                        )
-                        ph, pw = portrait_gray.shape[:2]
-                    if ph >= 16 and pw >= 16:
-                        for ck in custom_cands:
-                            tmpl = templates.get(ck)
-                            if tmpl is None:
-                                continue
-                            th, tw = tmpl.shape[:2]
-                            for frac in (0.72, 0.90):
-                                target_h = max(14, int(ph * frac))
-                                sc = target_h / max(1, th)
-                                rw = max(12, int(round(tw * sc)))
-                                rh = max(12, int(round(th * sc)))
-                                if rh >= ph or rw >= pw:
-                                    continue
-                                cache_key = (ck, rw, rh)
-                                resized = self._resize_cache.get(cache_key)
-                                if resized is None:
-                                    if len(self._resize_cache) >= 1024:
-                                        self._resize_cache.clear()
-                                    resized = cv2.resize(tmpl, (rw, rh), interpolation=cv2.INTER_AREA)
-                                    self._resize_cache[cache_key] = resized
-                                res = cv2.matchTemplate(portrait_gray, resized, cv2.TM_CCOEFF_NORMED)
-                                _, max_val, _, _ = cv2.minMaxLoc(res)
-                                val = float(max_val)
-                                c_cost = champ_costs.get(ck)
-                                if cost_hint is not None and c_cost is not None:
-                                    if cost_hint == (5 if c_cost >= 5 else c_cost):
-                                        val += 0.035
-                                    else:
-                                        val -= 0.045
-                                if val > best_s:
-                                    best_s = val
-                                    best_k = ck
-
-            if best_k and best_s >= threshold:
-                results.append((best_k, min(0.99, round(best_s, 3))))
-                continue
-
-            # Fallback: reuse cached lower-confidence Nameplate OCR (0.66..0.78) if template matching missed
-            if ocr_hit is not None:
-                ock, oscore = ocr_hit
-                if target_set is None or ock in target_set:
-                    results.append((ock, oscore))
+            if pre_checks is not None:
+                hit_ok, thumb_i, cached_hit, cached_ocr_conf = pre_checks[i]
+                if hit_ok:
+                    results.append(self._filter_slot_hit(cached_hit, cached_ocr_conf, target_set, threshold))
                     continue
-
-            results.append(None)
+                results.append(
+                    self.scan_slot(
+                        slots[i],
+                        target_keys=target_keys,
+                        threshold=threshold,
+                        use_nameplate_ocr=use_nameplate_ocr,
+                        use_cache=use_cache,
+                        slot_idx=i,
+                        _precomputed_thumb=thumb_i,
+                        _cache_gen=start_gen,
+                    )
+                )
+            else:
+                results.append(
+                    self.scan_slot(
+                        slots[i],
+                        target_keys=target_keys,
+                        threshold=threshold,
+                        use_nameplate_ocr=use_nameplate_ocr,
+                        use_cache=use_cache,
+                        slot_idx=i,
+                        _cache_gen=start_gen,
+                    )
+                )
         return results
+
+    def verify_single_slot(
+        self,
+        slot_bgr: np.ndarray,
+        expected_key: str,
+        threshold: float = 0.72,
+        use_nameplate_ocr: bool = True,
+    ) -> Tuple[bool, Optional[str], float]:
+        """Freshly verify a single shop slot against expected_key (<8ms typical; bypasses slot cache)."""
+        exp_k = normalize_champ_key(expected_key)
+        if not exp_k or slot_bgr is None or slot_bgr.size == 0:
+            return (False, None, 0.0)
+        hit = self.scan_slot(
+            slot_bgr,
+            target_keys=None,
+            threshold=threshold,
+            use_nameplate_ocr=use_nameplate_ocr,
+            use_cache=False,
+            slot_idx=None,
+        )
+        if hit is None:
+            return (False, None, 0.0)
+        det_k, det_score = hit
+        det_norm = normalize_champ_key(det_k) or det_k
+        return (det_norm == exp_k, det_k, float(det_score))
 
     @staticmethod
     def detect_midround_shop_purchase(

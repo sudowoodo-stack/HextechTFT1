@@ -597,6 +597,18 @@ class TacticalFSMPlanner:
                     c2 += 1
         return c1, c2
 
+    def _bench_copy_count(self, state_dict: Dict[str, Any], ck: str) -> Tuple[int, int]:
+        """Return (one_star_count, two_star_count) on bench ONLY (during combat, board units cannot merge mid-fight)."""
+        c1, c2 = 0, 0
+        for u in (state_dict.get("bench") or {}).values():
+            if normalize_champ_key(str(u.get("key") or "")) == ck:
+                st = int(u.get("star", 1))
+                if st == 1:
+                    c1 += 1
+                elif st == 2:
+                    c2 += 1
+        return c1, c2
+
     def _has_three_star(self, state_dict: Dict[str, Any], ck: str) -> bool:
         for u in list((state_dict.get("board") or {}).values()) + list((state_dict.get("bench") or {}).values()):
             if u.get("key") == ck and int(u.get("star", 1)) >= 3:
@@ -1423,6 +1435,10 @@ class TacticalFSMPlanner:
         if any(a.action_type in (ActionType.PICK_AUGMENT, ActionType.REROLL_AUGMENT) for a in raw_actions):
             return self._finalize(raw_actions, active_phase, state_dict, max_board, win)
 
+        # Non-playable phase gate (M5): outside planning/combat (e.g. augment, unknown, loading), emit zero shop/board/econ actions!
+        if active_phase not in ("planning", "combat"):
+            return []
+
         # ===================================================================
         # C) SHOP BUY & SHOP LOCK (Core, Early Pairs/2★, Clear/Cluttered Mind, Trait Synergy & Interest Protection)
         # ===================================================================
@@ -1687,6 +1703,10 @@ class TacticalFSMPlanner:
         def _clear_mind_can_buy(ck_cand: str, completes_now: bool, completes_any: bool) -> bool:
             if directives.bench_mode != "clear":
                 return True
+            # During combat (non-planning), board units cannot merge mid-combat — buying ANY unit lands on the bench
+            # and breaks Clear Mind's empty-bench +3 XP bonus!
+            if active_phase != "planning":
+                return False
             on_board_c1 = sum(
                 1 for bu in board.values()
                 if normalize_champ_key(bu.get("key", "")) == ck_cand and int(bu.get("star", 1)) == 1
@@ -1706,8 +1726,8 @@ class TacticalFSMPlanner:
             upgrades_board_any = upgrades_board_now or bool(
                 completes_any and (on_board_c1 >= 1 or (on_board_c2 >= 1 and c2_all >= 2))
             )
-            # Forbid BUY_SHOP during combat or last <=4s unless immediate merge upgrades a board unit!
-            if active_phase != "planning" or (round_timer_s is not None and round_timer_s <= 4):
+            # In last <=4s of planning, forbid BUY_SHOP unless immediate merge upgrades a board unit cleanly!
+            if round_timer_s is not None and round_timer_s <= 4:
                 return upgrades_board_now
             if used_board_slots < max_board:
                 return True
@@ -1787,7 +1807,11 @@ class TacticalFSMPlanner:
             cost = self._champ_cost(ck)
             c1, c2 = self._copy_count(state_dict, ck)
             copies = c1 + c2 * 3
-            completes_merge_now = (c1 >= 2)
+            if active_phase == "combat" and len(bench) >= 9:
+                c1_bench, _c2_bench = self._bench_copy_count(state_dict, ck)
+                completes_merge_now = (c1_bench >= 2)
+            else:
+                completes_merge_now = (c1 >= 2)
             shop_multi_merge = (
                 (c1 == 1 and shop_counts[ck] >= 2 and gold >= cost * 2 and bool(free_bench_slots) and not bench_full_hint)
                 or (c1 == 0 and shop_counts[ck] >= 3 and gold >= cost * 3 and len(free_bench_slots) >= 2 and not bench_full_hint)
@@ -2026,7 +2050,11 @@ class TacticalFSMPlanner:
                 if cost > 3 or gold < cost:
                     continue
                 c1, _c2 = self._copy_count(state_dict, ck)
-                completes_2_now = (c1 >= 2)
+                if active_phase == "combat" and len(bench) >= 9:
+                    c1_bench, _c2_bench = self._bench_copy_count(state_dict, ck)
+                    completes_2_now = (c1_bench >= 2)
+                else:
+                    completes_2_now = (c1 >= 2)
                 reserve_slot9_3b = bool(primary_near_3_keys and (len(bench) >= 8 or (len(bench) + len(bought_slots_planned)) >= 8))
                 completes_2_multi = (
                     not reserve_slot9_3b
@@ -2131,10 +2159,10 @@ class TacticalFSMPlanner:
                         )
                     )
 
-        # Cluttered Mind (P0-3): in planning, fill bench to 9/9 with cheapest 1-cost shop units (+3 XP/round > +1g!)
+        # Cluttered Mind (P0-3): in planning or combat, fill bench to 9/9 with cheapest 1-cost shop units (+3 XP/round > +1g!)
         if (
             directives.bench_mode == "cluttered"
-            and active_phase == "planning"
+            and active_phase in ("planning", "combat")
             and (len(bench) + len(bought_slots_planned)) < 9
             and not bench_full_hint
             and gold >= 1
@@ -4446,7 +4474,20 @@ class TacticalFSMPlanner:
                 for _sck_dl in (sg_mandatory_3stars | star_targets)
             )
         )
-        allow_sell_phase = (active_phase == "planning") or (len(bench) >= 9) or (directives.bench_mode == "clear")
+        allow_sell_phase = (
+            (active_phase == "planning")
+            or (len(bench) >= 9)
+            or (directives.bench_mode == "clear")
+            or (
+                active_phase == "combat"
+                and (
+                    len(bench) >= bench_overflow_limit
+                    or (bench_full_hint and len(bench) >= 7)
+                    or has_pure_bridge_surplus
+                    or has_bench_dynamic_release
+                )
+            )
+        )
         if not emitted_sell_bench and need_sell_bench and allow_sell_phase and bench:
             sell_cands: List[Tuple[Tuple[int, int, int, int, int, int, int], int, Dict[str, Any], bool, bool]] = []
             for b_str, u in bench.items():
@@ -4607,13 +4648,13 @@ class TacticalFSMPlanner:
                         )
                         emitted_sell_bench = True
 
-        # Track 4B: Pre-Combat Interest-Bracket Junk Selling (disabled under Cluttered Mind; respects effective_eco_cap!)
+        # Track 4B: Pre-Combat / Combat Interest-Bracket Junk Selling (disabled under Cluttered Mind; respects effective_eco_cap!)
         cap = eco_cap
         interest_gap = (10 - (gold % 10)) % 10
         if (
             not emitted_sell_bench
             and directives.bench_mode != "cluttered"
-            and active_phase == "planning"
+            and active_phase in ("planning", "combat")
             and gold_known
             and cap > 0
             and gold < cap
@@ -4692,11 +4733,18 @@ class TacticalFSMPlanner:
         xp_gain_eff = 4 + max(0, int(getattr(directives, "xp_bonus_per_buy", 0) or 0))
         timer_too_low_to_roll = (active_phase == "planning" and round_timer_s is not None and round_timer_s <= 3)
         seraphine_unlock_roll_active = bool(sg_pending_rolls > 0 and stage_num == 2 and round_num <= 3)
+        combat_clear_mind_block = (active_phase == "combat" and directives.bench_mode == "clear")
+        combat_bench_full = (
+            active_phase == "combat"
+            and ((len(bench) >= 8) or (bench_full_hint and len(bench) >= 7))
+        )
 
-        # Free Roll Each Round (P1-5: Trade Sector / Commerce Core — planning only, allowed even when gold < 2!)
+        # Free Roll Each Round (P1-5: Trade Sector / Commerce Core — planning or combat, allowed even when gold < 2!)
         emitted_free_roll = False
         if (
-            active_phase == "planning"
+            active_phase in ("planning", "combat")
+            and not combat_clear_mind_block
+            and not combat_bench_full
             and bool(getattr(directives, "free_roll_each_round", False))
             and str(free_roll_used_stage or "") != stage
             and not has_unbought_target
@@ -4809,9 +4857,19 @@ class TacticalFSMPlanner:
                         )
                     )
 
-            # Combat guard (P0-2): NEVER emit ROLL_SHOP when active_phase != "planning"!
-            if active_phase == "planning" and not emitted_free_roll and not shop_locked and not should_lock_shop:
-                is_bench_full = (len(bench) >= 9) or (bench_full_hint and len(bench) >= 7)
+            # Safe Combat Rolling: allow ROLL_SHOP during planning & combat with strict Clear Mind + 8/9 bench-space + eco guards!
+            if (
+                active_phase in ("planning", "combat")
+                and not combat_clear_mind_block
+                and not combat_bench_full
+                and not emitted_free_roll
+                and not shop_locked
+                and not should_lock_shop
+            ):
+                is_bench_full = (
+                    (len(bench) >= (8 if active_phase == "combat" else 9))
+                    or (bench_full_hint and len(bench) >= 7)
+                )
                 if timer_too_low_to_roll:
                     do_roll, roll_reason = False, "Sắp hết giờ chuẩn bị (<=3s)"
                 else:

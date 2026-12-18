@@ -2137,7 +2137,7 @@ def test_six_round_challenger_audit_regressions(db: MetaTFTDatabase) -> None:
     )
     assert xp_mop is False, "March of Progress must disable BUY_XP!"
 
-    # Combat ROLL_SHOP hard block + LOCK_SHOP auto-unlock + Trade Sector free roll with 0g
+    # Combat LOCK_SHOP auto-unlock + Safe Combat ROLL_SHOP (unlocked) + Zero PLANNING_ONLY_ACTIONS + Clear Mind combat block + Trade Sector free roll
     adv_r6 = AugmentAdvisor(db)
     ip_r6 = ItemCraftPlanner(db)
     fsm_r6 = TacticalFSMPlanner(db, ip_r6, adv_r6)
@@ -2149,8 +2149,31 @@ def test_six_round_challenger_audit_regressions(db: MetaTFTDatabase) -> None:
         state=st_c, win=win_r6, target_comp=fast9_fake, target_champs=list(fast9_fake.champs),
         phase="combat", shop_locked=True,
     )
-    assert not any(a.action_type == ActionType.ROLL_SHOP for a in acts_combat), "ROLL_SHOP must NEVER fire in combat!"
+    assert not any(a.action_type == ActionType.ROLL_SHOP for a in acts_combat), "Locked shop must NOT roll before unlocking!"
     assert any(a.action_type == ActionType.LOCK_SHOP and a.params.get("unlock") for a in acts_combat), "Stale locked shop with nothing to save must auto-UNLOCK!"
+
+    acts_combat_unlocked = fsm_r6.plan(
+        state=st_c, win=win_r6, target_comp=fast9_fake, target_champs=list(fast9_fake.champs),
+        phase="combat", shop_locked=False,
+    )
+    assert any(a.action_type == ActionType.ROLL_SHOP for a in acts_combat_unlocked), (
+        "Unlocked shop during combat with 56g / 30 HP / open bench must emit ROLL_SHOP!"
+    )
+    assert not any(a.action_type in PLANNING_ONLY_ACTIONS for a in acts_combat_unlocked), (
+        f"ZERO PLANNING_ONLY_ACTIONS may emit in combat, got {[a.action_type for a in acts_combat_unlocked]}"
+    )
+
+    st_cm_c = TFTGameStateTracker()
+    st_cm_c.update_hud(stage="4-2", level=8, cur_xp=0, max_xp=72, gold=56, hp=30, shop=[None, None, None, None, None], item_bench=[])
+    st_cm_c.set_board_unit(0, 3, "leona", star=2, items=[])
+    st_cm_c.add_augment("Clear Mind")
+    acts_combat_cm = fsm_r6.plan(
+        state=st_cm_c, win=win_r6, target_comp=fast9_fake, target_champs=list(fast9_fake.champs),
+        phase="combat", shop_locked=False,
+    )
+    assert not any(a.action_type == ActionType.ROLL_SHOP for a in acts_combat_cm), (
+        "Clear Mind must still block ROLL_SHOP during combat!"
+    )
 
     ok_free_roll, _ = ActionInvariantValidator.validate(
         AgentAction(ActionType.ROLL_SHOP, {"free_roll": True}), "planning", {"gold": 0}, 6,
@@ -3668,6 +3691,598 @@ def test_sim10_all_16_fixes_regression_suite(db: MetaTFTDatabase) -> None:
     )
 
 
+def test_cv_zero_mispick_fast_scan_and_combat_roll_suite(db: MetaTFTDatabase) -> None:
+    """Section 18: End-to-end verification of 3-Signal Zero-Mispick Shop CV, Fast Batched HUD/Shop Scan, Combat Rolling & Pre-Click Abort."""
+    import inspect as _insp
+    import threading as _threading
+    import time as _t
+    import hextech.engine.bot_runner as br_mod
+    from hextech.data.metatft_sync import MetaComp
+    from hextech.engine.bot_runner import BotRunner
+    from hextech.engine.game_state import TrackedUnit
+    from hextech.vision.capture import grab_subregions_bgr
+
+    # =========================================================================
+    # 1) Shop 3-Signal Cross-Verification + verify_single_slot + clear_shop_cache + <2.0ms Pixel-Diff Cache
+    # =========================================================================
+    ocr = TFTOcrEngine()
+    scanner = ShopTemplateScanner(ocr=ocr)
+    scanner.set_champion_metadata(db.champions)
+    scanner.load_templates()
+
+    try:
+        font = ImageFont.truetype("segoeuib.ttf", 19)
+    except Exception:
+        font = ImageFont.load_default()
+
+    def _build_shop_card(ck: str, label: str, bg_rgb: tuple[int, int, int]) -> np.ndarray:
+        card_pil = Image.new("RGB", (200, 148), (12, 18, 28))
+        draw = ImageDraw.Draw(card_pil)
+        draw.rectangle((4, 4, 196, 110), fill=(36, 54, 78))
+        draw.rectangle((4, 112, 196, 144), fill=bg_rgb)
+        draw.text((14, 117), label, fill=(255, 255, 255), font=font)
+        card_bgr = cv2.cvtColor(np.asarray(card_pil), cv2.COLOR_RGB2BGR)
+        tmpl_bgr = scanner._bgr_templates.get(ck)
+        if tmpl_bgr is not None and tmpl_bgr.size > 0:
+            p_res = cv2.resize(tmpl_bgr, (100, 100), interpolation=cv2.INTER_AREA)
+            card_bgr[6:106, 50:150] = p_res
+        else:
+            cv2.rectangle(card_bgr, (30, 20), (160, 95), (90, 120, 190), -1)
+        return card_bgr
+
+    def _build_empty_card() -> np.ndarray:
+        return np.full((148, 200, 3), (28, 18, 12), dtype=np.uint8)
+
+    card_ahri = _build_shop_card("ahri", "Ahri", (132, 46, 178))
+    card_draven = _build_shop_card("draven", "Draven", (24, 118, 196))
+    card_kennen = _build_shop_card("kennen", "Kennen", (58, 66, 78))
+    card_empty = _build_empty_card()
+    card_leona = _build_shop_card("leona", "Leona", (132, 46, 178))
+    card_annie = _build_shop_card("annie", "Annie", (28, 148, 86))  # 2-cost green in Set 19
+    card_nonchamp = _build_shop_card("__nonchamp__", "Accordion", (58, 66, 78))  # non-champion card must reject -> None
+
+    shop_bgr = np.concatenate([card_ahri, card_draven, card_kennen, card_empty, card_leona], axis=1)
+    assert hasattr(scanner, "clear_shop_cache") and callable(scanner.clear_shop_cache)
+    assert hasattr(scanner, "verify_single_slot") and callable(scanner.verify_single_slot)
+
+    scanner.clear_shop_cache()
+    t0_cold = _t.perf_counter()
+    hits_cold = scanner.scan_shop(shop_bgr, target_keys=None, threshold=0.72, use_nameplate_ocr=True)
+    cold_ms = (_t.perf_counter() - t0_cold) * 1000.0
+    det_cold = [h[0] if h else None for h in hits_cold]
+    assert det_cold == ["ahri", "draven", "kennen", None, "leona"], f"Cold 3-signal shop scan mismatch: {det_cold}"
+
+    # Repeat per-slot scan on identical shop must hit per-slot pixel-diff cache in < 2.0ms!
+    slot_cache_times_ms: list[float] = []
+    hits_slots_cached = None
+    for _ in range(3):
+        t0_sc = _t.perf_counter()
+        hits_slots_cached = [
+            scanner.scan_slot(shop_bgr[:, i * 200 : (i + 1) * 200], target_keys=None, threshold=0.72, use_nameplate_ocr=True, use_cache=True, slot_idx=i)
+            for i in range(5)
+        ]
+        slot_cache_times_ms.append((_t.perf_counter() - t0_sc) * 1000.0)
+    best_cache_ms = min(slot_cache_times_ms)
+    assert [h[0] if h else None for h in (hits_slots_cached or [])] == ["ahri", "draven", "kennen", None, "leona"]
+    assert best_cache_ms < 2.0, f"Per-slot pixel-diff cached 5-slot scan must be < 2.0ms, got {best_cache_ms:.2f}ms ({slot_cache_times_ms})"
+
+    # Full scan_shop repeat (including is_sell_banner) must return exact cached results far faster than cold scan!
+    repeat_times_ms: list[float] = []
+    hits_cached = None
+    for _ in range(3):
+        t0_c = _t.perf_counter()
+        hits_cached = scanner.scan_shop(shop_bgr, target_keys=None, threshold=0.72, use_nameplate_ocr=True)
+        repeat_times_ms.append((_t.perf_counter() - t0_c) * 1000.0)
+    best_shop_ms = min(repeat_times_ms)
+    det_cached = [h[0] if h else None for h in (hits_cached or [])]
+    assert det_cached == ["ahri", "draven", "kennen", None, "leona"], f"Cached scan mismatch: {det_cached}"
+    assert best_shop_ms < 8.0 and best_shop_ms < cold_ms * 0.5, (
+        f"Cached scan_shop too slow: {best_shop_ms:.2f}ms vs cold {cold_ms:.2f}ms"
+    )
+
+    # Single-slot edit must IMMEDIATELY invalidate that slot's cache while keeping unchanged slots fast & accurate!
+    shop_bgr_mod = np.concatenate([card_ahri, card_annie, card_kennen, card_empty, card_leona], axis=1)
+    hits_mod = scanner.scan_shop(shop_bgr_mod, target_keys=None, threshold=0.72, use_nameplate_ocr=True)
+    det_mod = [h[0] if h else None for h in hits_mod]
+    assert det_mod == ["ahri", "annie", "kennen", None, "leona"], f"Single-slot edit cache invalidation failed: {det_mod}"
+
+    # Non-champion card (e.g. Accordion / Encore) must be rejected cleanly as None (zero mis-picks!)
+    shop_bgr_nonc = np.concatenate([card_ahri, card_nonchamp, card_kennen, card_empty, card_leona], axis=1)
+    hits_nonc = scanner.scan_shop(shop_bgr_nonc, target_keys=None, threshold=0.72, use_nameplate_ocr=True)
+    assert hits_nonc[1] is None, f"Non-champion 'Accordion' card must reject cleanly as None, got {hits_nonc[1]}"
+
+    shop_bgr_bought = np.concatenate([card_ahri, card_empty, card_kennen, card_empty, card_leona], axis=1)
+    hits_bought = scanner.scan_shop(shop_bgr_bought, target_keys=None, threshold=0.72, use_nameplate_ocr=True)
+    det_bought = [h[0] if h else None for h in hits_bought]
+    assert det_bought == ["ahri", None, "kennen", None, "leona"], f"Single-slot empty cache invalidation failed: {det_bought}"
+
+    # verify_single_slot positive, mismatch & empty slot cross-verification
+    v_ok, v_ok_k, v_ok_s = scanner.verify_single_slot(card_ahri, "ahri", threshold=0.72, use_nameplate_ocr=True)
+    assert v_ok is True and v_ok_k == "ahri" and v_ok_s >= 0.72, f"verify_single_slot positive failed: {(v_ok, v_ok_k, v_ok_s)}"
+    v_mis, v_mis_k, _ = scanner.verify_single_slot(card_leona, "ahri", threshold=0.72, use_nameplate_ocr=True)
+    assert v_mis is False and v_mis_k == "leona", f"verify_single_slot mismatch failed: {(v_mis, v_mis_k)}"
+    v_emp, v_emp_k, _ = scanner.verify_single_slot(card_empty, "ahri", threshold=0.72, use_nameplate_ocr=True)
+    assert v_emp is False and v_emp_k is None, f"verify_single_slot empty failed: {(v_emp, v_emp_k)}"
+
+    # M1: Thread-safe ShopTemplateScanner under concurrent scan_shop + clear_shop_cache (4 threads x 15 iters)
+    scanner.clear_shop_cache()
+    m1_errors: list[str] = []
+    m1_expected_base = ["ahri", "draven", "kennen", None, "leona"]
+    m1_expected_mod = ["ahri", "annie", "kennen", None, "leona"]
+
+    def _m1_worker(tid: int) -> None:
+        try:
+            for it in range(15):
+                if tid == 3 and (it % 2 == 0):
+                    scanner.clear_shop_cache()
+                use_mod = (tid == 1) or (tid == 2 and (it % 3 == 0))
+                img_in = shop_bgr_mod if use_mod else shop_bgr
+                exp_out = m1_expected_mod if use_mod else m1_expected_base
+                h_mt = scanner.scan_shop(img_in, target_keys=None, threshold=0.72, use_nameplate_ocr=True)
+                det_mt = [h[0] if h else None for h in h_mt]
+                if det_mt != exp_out:
+                    m1_errors.append(f"t={tid} it={it} got={det_mt} expected={exp_out}")
+        except Exception as exc:
+            m1_errors.append(f"t={tid} exc={type(exc).__name__}: {exc}")
+
+    m1_threads = [_threading.Thread(target=_m1_worker, args=(ti,)) for ti in range(4)]
+    for th in m1_threads:
+        th.start()
+    for th in m1_threads:
+        th.join(timeout=30.0)
+    assert not any(th.is_alive() for th in m1_threads), "M1: ShopTemplateScanner thread-safety workers deadlocked!"
+    assert not m1_errors, f"M1: Concurrent scan_shop/clear_shop_cache failed: {m1_errors[:5]}"
+    post_mt_det = [h[0] if h else None for h in scanner.scan_shop(shop_bgr, target_keys=None, threshold=0.72, use_nameplate_ocr=True)]
+    assert post_mt_det == m1_expected_base, f"M1: Post-concurrency stale cache poisoning detected: {post_mt_det}"
+
+    # M4: Dimmed unaffordable grayed-out card (V=120, S=20) with bright hollow coin ring on left MUST NEVER read as 0-gold!
+    dimmed_hsv = np.full((148, 200, 3), (20, 20, 120), dtype=np.uint8)
+    dimmed_card = cv2.cvtColor(dimmed_hsv, cv2.COLOR_HSV2BGR)
+    ring_bgr = tuple(
+        int(c) for c in cv2.cvtColor(np.array([[[20, 20, 215]]], dtype=np.uint8), cv2.COLOR_HSV2BGR)[0, 0]
+    )
+    cv2.ellipse(dimmed_card, (172, 130), (4, 7), 0, 0, 360, ring_bgr, 2)
+    dimmed_cost = ocr.read_shop_card_cost(dimmed_card)
+    assert dimmed_cost != 0, (
+        f"M4: Dimmed unaffordable card (V=120, S=20) with hollow left coin ring MUST NOT read as 0-gold, got {dimmed_cost}"
+    )
+
+    scanner.clear_shop_cache()
+
+    # =========================================================================
+    # 2) grab_subregions_bgr + BotRunner._refresh_hud_fast + _scan_shop_now post-roll reuse
+    # =========================================================================
+    sig_batch = _insp.signature(grab_subregions_bgr)
+    assert "rects" in sig_batch.parameters and "reject_black" in sig_batch.parameters, (
+        f"grab_subregions_bgr signature unexpected: {sig_batch}"
+    )
+    assert grab_subregions_bgr([]) == [], "grab_subregions_bgr([]) must return []"
+    assert grab_subregions_bgr([[0, 0, 0, 0], []], reject_black=True) == [None, None], (
+        "grab_subregions_bgr must gracefully return None for invalid/degenerate rects"
+    )
+
+    runner = BotRunner(BotConfig(safe_copilot_mode=True, dnd_mode=True), db)
+    assert runner.safe_mode is True and runner.dnd_mode is True
+    runner.shop_scanner = scanner
+    runner.state.update_hud(level=5)  # normal 5 -> 6 level-up (avoids 1->6 multi-frame spike guard)
+    win = TFTAutoROI().compute_rois(0, 0, 1920, 1080)
+    win.update({"found": True, "left": 0, "top": 0, "width": 1920, "height": 1080})
+
+    gold_roi = np.full((40, 120, 3), 24, dtype=np.uint8)
+    lvl_roi = np.full((36, 104, 3), 28, dtype=np.uint8)
+    xp_roi = np.full((36, 72, 3), 30, dtype=np.uint8)
+    xp_btn_roi = np.full((70, 193, 3), (85, 55, 25), dtype=np.uint8)
+    xp_btn_roi[20:32, 40:130] = (235, 235, 235)
+    roll_btn_roi = xp_btn_roi.copy()
+    lock_roi = np.full((38, 63, 3), 25, dtype=np.uint8)
+
+    batch_calls = 0
+    shop_grab_calls = 0
+    ocr_calls = {"gold": 0, "level": 0, "xp": 0}
+    orig_batch_fn = br_mod.grab_subregions_bgr
+    orig_grab_fn = br_mod.grab_region_bgr
+    orig_read_gold_wide = runner.ocr.read_gold_with_coin_anchor
+    orig_read_lvl = runner.ocr.read_level
+    orig_read_xp = runner.ocr.read_xp
+    try:
+        def _fake_batch(rects, reject_black=False):
+            nonlocal batch_calls
+            batch_calls += 1
+            imgs = [gold_roi.copy(), lvl_roi.copy(), xp_roi.copy(), shop_bgr.copy(), xp_btn_roi.copy(), roll_btn_roi.copy(), lock_roi.copy()]
+            return imgs[:len(rects)]
+
+        def _fake_grab(rect, reject_black=False):
+            nonlocal shop_grab_calls
+            shop_grab_calls += 1
+            return shop_bgr.copy()
+
+        gold_force_none = False
+
+        def _spy_gold(_img):
+            ocr_calls["gold"] += 1
+            if gold_force_none:
+                return None
+            return 44 if ocr_calls["gold"] == 1 else 42
+
+        def _spy_lvl(_img):
+            ocr_calls["level"] += 1
+            return 6
+
+        def _spy_xp(_img):
+            ocr_calls["xp"] += 1
+            return (10, 34)
+
+        br_mod.grab_subregions_bgr = _fake_batch
+        br_mod.grab_region_bgr = _fake_grab
+        runner.ocr.read_gold_with_coin_anchor = _spy_gold
+        runner.ocr.read_level = _spy_lvl
+        runner.ocr.read_xp = _spy_xp
+
+        hud1 = runner._refresh_hud_fast(win, force_ocr=False)
+        assert batch_calls == 1, f"Expected 1 batched grab, got {batch_calls}"
+        assert ocr_calls == {"gold": 1, "level": 1, "xp": 1}, f"First HUD refresh must OCR all 3 ROIs: {ocr_calls}"
+        assert runner.current_gold == 44 and runner.current_level == 6 and runner.state.gold == 44
+        assert hud1["shop_hud_visible"] is True
+
+        # Second call with identical pixels must skip ALL 3 ONNX OCR calls!
+        hud2 = runner._refresh_hud_fast(win, force_ocr=False)
+        assert batch_calls == 2
+        assert ocr_calls == {"gold": 1, "level": 1, "xp": 1}, f"Unchanged HUD ROIs must skip OCR: {ocr_calls}"
+        assert hud2["ocr_ran"] == {"gold": False, "level": False, "xp": False}
+
+        # Mutating ONLY gold ROI triggers ONLY gold OCR immediately!
+        gold_roi[10:30, 35:85] = (240, 235, 220)
+        hud3 = runner._refresh_hud_fast(win, force_ocr=False)
+        assert ocr_calls == {"gold": 2, "level": 1, "xp": 1}, f"Changed gold ROI must immediately re-run ONLY gold OCR: {ocr_calls}"
+        assert runner.current_gold == 42 and hud3["ocr_ran"] == {"gold": True, "level": False, "xp": False}
+
+        # C1A: Unchanged gold ROI must refresh _last_gold_ok_ts so gold_known stays True past 20s!
+        runner._last_gold_ok_ts = _t.time() - 25.0
+        hud_stay = runner._refresh_hud_fast(win, force_ocr=False)
+        assert hud_stay["ocr_ran"]["gold"] is False, "Unchanged gold ROI should still skip OCR within 3.0s TTL"
+        assert (_t.time() - runner._last_gold_ok_ts) < 5.0, (
+            f"C1: _refresh_hud_fast MUST refresh _last_gold_ok_ts when gold ROI is unchanged so gold_known stays True past 20s!"
+        )
+
+        # C1B: Failed None OCR must invalidate cached ROI thumb immediately (NEVER lock in None for 3s!)
+        gold_force_none = True
+        runner._invalidate_hud_roi_thumb("gold")
+        hud_none = runner._refresh_hud_fast(win, force_ocr=False)
+        assert hud_none["ocr_ran"]["gold"] is True and ocr_calls["gold"] == 3
+        assert "gold" not in runner._hud_roi_thumbs, "C1: None gold OCR MUST invalidate 'gold' ROI thumb!"
+        gold_force_none = False
+        hud_recov = runner._refresh_hud_fast(win, force_ocr=False)
+        assert hud_recov["ocr_ran"]["gold"] is True and ocr_calls["gold"] == 4, (
+            "C1: Next poll after None OCR MUST immediately retry OCR even on identical pixels!"
+        )
+        assert runner.current_gold == 42 and "gold" in runner._hud_roi_thumbs
+
+        # C1C: Native-grayscale _hud_roi_changed 3.0s TTL expiry forces periodic refresh on identical pixels
+        assert runner._hud_roi_changed("gold", gold_roi, max_age_s=3.0) is False
+        prev_g_entry = runner._hud_roi_thumbs["gold"]
+        assert isinstance(prev_g_entry, tuple) and len(prev_g_entry) == 2
+        assert prev_g_entry[0].shape == gold_roi.shape[:2], (
+            f"C2: _hud_roi_thumbs must store native-resolution grayscale {gold_roi.shape[:2]}, got {prev_g_entry[0].shape}"
+        )
+        runner._hud_roi_thumbs["gold"] = (prev_g_entry[0], prev_g_entry[1] - 3.5)
+        assert runner._hud_roi_changed("gold", gold_roi, max_age_s=3.0) is True, (
+            "C1: Expired 3.0s TTL must force _hud_roi_changed to return True!"
+        )
+        assert runner._hud_roi_changed("gold", gold_roi, max_age_s=3.0) is False
+
+        # C2: Single-digit glyph transitions ("48"->"49" on 120x40 gold_wide_rect & "1-2"->"1-3" on 440x40 stage_wide)
+        try:
+            font_15 = ImageFont.truetype("segoeuib.ttf", 15)
+        except Exception:
+            font_15 = None
+
+        def _render_hud_15px(w: int, h: int, text: str, xy: tuple[int, int]) -> np.ndarray:
+            if font_15 is not None:
+                pil_c = Image.new("RGB", (w, h), (18, 24, 34))
+                ImageDraw.Draw(pil_c).text(xy, text, fill=(245, 245, 240), font=font_15)
+                return cv2.cvtColor(np.asarray(pil_c), cv2.COLOR_RGB2BGR)
+            arr_c = np.full((h, w, 3), (34, 24, 18), dtype=np.uint8)
+            cv2.putText(arr_c, text, (xy[0], xy[1] + 15), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (240, 245, 245), 1, cv2.LINE_AA)
+            return arr_c
+
+        gold_48 = _render_hud_15px(120, 40, "48", (56, 12))
+        gold_49 = _render_hud_15px(120, 40, "49", (56, 12))
+        runner._invalidate_hud_roi_thumb("gold_c2", "stage_wide_c2")
+        assert runner._hud_roi_changed("gold_c2", gold_48) is True
+        assert runner._hud_roi_changed("gold_c2", gold_48) is False
+        assert runner._hud_roi_changed("gold_c2", gold_49) is True, (
+            "C2: Native grayscale _hud_roi_changed MUST detect 15px '48'->'49' single-digit change on 120x40 gold_wide_rect!"
+        )
+
+        stage_12 = _render_hud_15px(440, 40, "1-2", (208, 12))
+        stage_13 = _render_hud_15px(440, 40, "1-3", (208, 12))
+        assert runner._hud_roi_changed("stage_wide_c2", stage_12) is True
+        assert runner._hud_roi_changed("stage_wide_c2", stage_12) is False
+        assert runner._hud_roi_changed("stage_wide_c2", stage_13) is True, (
+            "C2: Native grayscale _hud_roi_changed MUST detect 15px '1-2'->'1-3' single-digit change on 440x40 stage_wide crop!"
+        )
+
+        # M2: Default reuse_post_roll=False (_live_tracker_loop) must NOT steal or clear Mode A's post-roll frame!
+        runner.agent_executor.last_post_roll_shop_bgr = shop_bgr.copy()
+        runner.agent_executor.last_post_roll_ts = _t.time()
+        sb_lt, _hits_lt, _sell_lt = runner._scan_shop_now(win, force_fresh=False)
+        assert shop_grab_calls == 1, f"M2: Default reuse_post_roll=False must do its own MSS grab (got {shop_grab_calls})"
+        assert runner.agent_executor.last_post_roll_shop_bgr is not None, (
+            "M2: _scan_shop_now(reuse_post_roll=False) MUST NOT steal or clear last_post_roll_shop_bgr!"
+        )
+        assert sb_lt is not None
+
+        # L3: Manual ROI (auto_roi_standalone=False) must NOT reuse auto-ROI post-roll frame!
+        orig_auto_roi = runner.cfg.auto_roi_standalone
+        try:
+            runner.cfg.auto_roi_standalone = False
+            runner._scan_shop_now(win, force_fresh=False, reuse_post_roll=True)
+            assert shop_grab_calls == 2, f"L3: Manual ROI must bypass post-roll reuse (got {shop_grab_calls})"
+            assert runner.agent_executor.last_post_roll_shop_bgr is not None
+        finally:
+            runner.cfg.auto_roi_standalone = orig_auto_roi
+
+        # Mode A post-roll shop frame reuse with reuse_post_roll=True (0ms redundant MSS grab!)
+        runner.agent_executor.last_post_roll_ts = _t.time()
+        sb_reuse, hits_reuse, sell_reuse = runner._scan_shop_now(win, force_fresh=False, reuse_post_roll=True)
+        assert shop_grab_calls == 2, f"Fresh post-roll shop frame with reuse_post_roll=True must skip MSS grab (got {shop_grab_calls})"
+        assert runner.agent_executor.last_post_roll_shop_bgr is None, "Post-roll shop frame must be cleared after consumption"
+        assert sell_reuse is False and sb_reuse is not None
+        assert [h[0] if h else None for h in hits_reuse] == ["ahri", "draven", "kennen", None, "leona"]
+
+        # Stale (>0.25s) post-roll frame must NOT be reused -> triggers fresh grab!
+        runner.agent_executor.last_post_roll_shop_bgr = shop_bgr.copy()
+        runner.agent_executor.last_post_roll_ts = _t.time() - 1.0
+        runner._scan_shop_now(win, force_fresh=False, reuse_post_roll=True)
+        assert shop_grab_calls == 3, f"Stale post-roll frame must trigger fresh MSS grab (got {shop_grab_calls})"
+
+        # force_fresh=True must bypass even a fresh post-roll frame!
+        runner.agent_executor.last_post_roll_shop_bgr = shop_bgr.copy()
+        runner.agent_executor.last_post_roll_ts = _t.time()
+        runner._scan_shop_now(win, force_fresh=True, reuse_post_roll=True)
+        assert shop_grab_calls == 4, f"force_fresh=True must bypass post-roll cache (got {shop_grab_calls})"
+        assert runner.agent_executor.last_post_roll_shop_bgr is None
+
+        # reset_match_state() must clear _hud_roi_thumbs!
+        assert len(runner._hud_roi_thumbs) >= 3
+        runner.reset_match_state()
+        assert len(runner._hud_roi_thumbs) == 0, "reset_match_state() must clear _hud_roi_thumbs"
+    finally:
+        br_mod.grab_subregions_bgr = orig_batch_fn
+        br_mod.grab_region_bgr = orig_grab_fn
+        runner.ocr.read_gold_with_coin_anchor = orig_read_gold_wide
+        runner.ocr.read_level = orig_read_lvl
+        runner.ocr.read_xp = orig_read_xp
+
+    # =========================================================================
+    # 3) Combat Rolling & Buying + 9/9 Bench Merge Rules + Clear Mind + Zero PLANNING_ONLY_ACTIONS
+    # =========================================================================
+    adv18 = AugmentAdvisor(db)
+    ip18 = ItemCraftPlanner(db)
+    fsm18 = TacticalFSMPlanner(db, ip18, adv18)
+    comp18 = MetaComp(
+        cluster_key="test_s18",
+        title="Section 18 Combat Roll Test",
+        avg_num=3.8,
+        play_style="Fast 8",
+        champs=["ahri", "leona", "vi", "kennen", "draven", "jax", "annie", "lillia"],
+        items={"ahri": ["spearofshojin", "jeweledgauntlet"]},
+    )
+
+    # 3A: ROLL_SHOP, BUY_SHOP, SELL_BENCH, LOCK_SHOP all emitted & valid during "combat"
+    st_cb_buy = TFTGameStateTracker()
+    st_cb_buy.update_hud(stage="4-2", level=8, gold=40, hp=55, in_combat=True, shop=["ahri", None, None, None, None], item_bench=[])
+    st_cb_buy.set_board_unit(0, 3, "leona", star=2, items=[])
+    acts_cb_buy = fsm18.plan(st_cb_buy, win, target_comp=comp18, target_champs=list(comp18.champs), phase="combat")
+    assert any(a.action_type == ActionType.BUY_SHOP and a.params.get("champ_key") == "ahri" for a in acts_cb_buy), (
+        f"BUY_SHOP for target champ must emit in combat: {acts_cb_buy}"
+    )
+    assert not any(a.action_type in PLANNING_ONLY_ACTIONS for a in acts_cb_buy)
+
+    st_cb_roll = TFTGameStateTracker()
+    st_cb_roll.update_hud(stage="4-2", level=8, gold=56, hp=30, in_combat=True, shop=[None, None, None, None, None], item_bench=[])
+    st_cb_roll.set_board_unit(0, 3, "leona", star=2, items=[])
+    acts_cb_roll = fsm18.plan(st_cb_roll, win, target_comp=comp18, target_champs=list(comp18.champs), phase="combat", shop_locked=False)
+    assert any(a.action_type == ActionType.ROLL_SHOP for a in acts_cb_roll), f"ROLL_SHOP must emit in combat: {acts_cb_roll}"
+    assert not any(a.action_type in PLANNING_ONLY_ACTIONS for a in acts_cb_roll)
+
+    acts_cb_unlock = fsm18.plan(st_cb_roll, win, target_comp=comp18, target_champs=list(comp18.champs), phase="combat", shop_locked=True)
+    assert any(a.action_type == ActionType.LOCK_SHOP and a.params.get("unlock") for a in acts_cb_unlock), (
+        f"LOCK_SHOP unlock must emit in combat: {acts_cb_unlock}"
+    )
+
+    st_cb_sell = TFTGameStateTracker()
+    st_cb_sell.update_hud(stage="4-2", level=8, gold=40, hp=60, in_combat=True, shop=["ahri", None, None, None, None], item_bench=[])
+    st_cb_sell.set_board_unit(0, 3, "leona", star=2, items=[])
+    junk_keys = [k for k in db.champions.keys() if k not in set(comp18.champs)][:9]
+    for bi in range(9):
+        st_cb_sell.bench[bi] = TrackedUnit(key=junk_keys[bi % len(junk_keys)], star=1, identity_verified=True)
+    acts_cb_sell = fsm18.plan(st_cb_sell, win, target_comp=comp18, target_champs=list(comp18.champs), phase="combat")
+    assert any(a.action_type == ActionType.SELL_BENCH for a in acts_cb_sell), (
+        f"SELL_BENCH must emit in combat on full 9/9 junk bench: {acts_cb_sell}"
+    )
+    assert not any(a.action_type in PLANNING_ONLY_ACTIONS for a in acts_cb_sell)
+
+    # 3B: 9/9 bench board+bench merge BLOCKED in combat, while bench-only 2-copy merge ALLOWED in combat!
+    full_bench_board_pair = {
+        "gold": 20,
+        "shop": ["ahri", None, None, None, None],
+        "board": {"3,0": {"key": "ahri", "star": 1, "items": []}},
+        "bench": {
+            "0": {"key": "ahri", "star": 1, "items": []},
+            **{str(i): {"key": "leona", "star": 1, "items": []} for i in range(1, 9)},
+        },
+    }
+    buy_ahri_act = AgentAction(ActionType.BUY_SHOP, {"slot": 0, "champ_key": "ahri", "cost": 4})
+    ok_bb_combat, _ = ActionInvariantValidator.validate(buy_ahri_act, "combat", full_bench_board_pair, 6)
+    ok_bb_plan, _ = ActionInvariantValidator.validate(buy_ahri_act, "planning", full_bench_board_pair, 6)
+    assert ok_bb_combat is False, "9/9 bench board+bench merge MUST be blocked during combat!"
+    assert ok_bb_plan is True, "9/9 bench board+bench merge MUST be allowed during planning!"
+
+    full_bench_only_pair = {
+        "gold": 20,
+        "shop": ["ahri", None, None, None, None],
+        "board": {"0,3": {"key": "vi", "star": 2, "items": []}},
+        "bench": {
+            "0": {"key": "ahri", "star": 1, "items": []},
+            "1": {"key": "ahri", "star": 1, "items": []},
+            **{str(i): {"key": "leona", "star": 1, "items": []} for i in range(2, 9)},
+        },
+    }
+    ok_bench_only_combat, _ = ActionInvariantValidator.validate(buy_ahri_act, "combat", full_bench_only_pair, 6)
+    assert ok_bench_only_combat is True, "9/9 bench-only pair merge MUST be allowed during combat!"
+
+    # 3C: Clear Mind blocks ROLL_SHOP in combat AND blocks buying 3rd copy of a board unit in combat (M5)!
+    st_cb_cm = TFTGameStateTracker()
+    st_cb_cm.update_hud(stage="4-2", level=8, gold=56, hp=30, in_combat=True, shop=[None, None, None, None, None], item_bench=[])
+    st_cb_cm.set_board_unit(0, 3, "leona", star=2, items=[])
+    st_cb_cm.add_augment("Clear Mind")
+    acts_cb_cm = fsm18.plan(st_cb_cm, win, target_comp=comp18, target_champs=list(comp18.champs), phase="combat", shop_locked=False)
+    assert not any(a.action_type == ActionType.ROLL_SHOP for a in acts_cb_cm), "Clear Mind must block combat rolling!"
+
+    st_cm_board_pair = TFTGameStateTracker()
+    st_cm_board_pair.update_hud(stage="4-2", level=8, gold=40, hp=60, in_combat=True, shop=["ahri", None, None, None, None], item_bench=[])
+    st_cm_board_pair.set_board_unit(3, 0, "ahri", star=1, items=[])
+    st_cm_board_pair.set_board_unit(3, 1, "ahri", star=1, items=[])
+    st_cm_board_pair.add_augment("Clear Mind")
+    acts_cm_cb_pair = fsm18.plan(st_cm_board_pair, win, target_comp=comp18, target_champs=list(comp18.champs), phase="combat")
+    assert not any(
+        a.action_type == ActionType.BUY_SHOP and a.params.get("champ_key") == "ahri" for a in acts_cm_cb_pair
+    ), f"M5: Clear Mind MUST NOT buy a 3rd copy of a board unit during combat (cannot merge until combat ends!): {acts_cm_cb_pair}"
+
+    # 3D: Every single PLANNING_ONLY_ACTIONS member is 100% blocked in combat by ActionInvariantValidator!
+    dummy_state_d = {
+        "gold": 50,
+        "shop": ["ahri", None, None, None, None],
+        "board": {"0,3": {"key": "leona", "star": 2, "items": ["warmogsarmor"]}},
+        "bench": {"0": {"key": "vi", "star": 1, "items": []}},
+        "item_bench": [{"slot": 0, "key": "magneticremover"}],
+    }
+    for p_at in PLANNING_ONLY_ACTIONS:
+        ok_p, _ = ActionInvariantValidator.validate(AgentAction(p_at, {}), "combat", dummy_state_d, 6)
+        assert ok_p is False, f"PLANNING_ONLY_ACTIONS member {p_at} MUST be blocked in combat!"
+
+    # 3E (M5): phase == "augment" MUST reject ROLL_SHOP, BUY_SHOP & DEPLOY_BENCH_TO_BOARD (and allow PICK_AUGMENT)
+    for aug_blk_act in (
+        AgentAction(ActionType.ROLL_SHOP, {}),
+        AgentAction(ActionType.BUY_SHOP, {"slot": 0, "champ_key": "ahri", "cost": 4}),
+        AgentAction(ActionType.DEPLOY_BENCH_TO_BOARD, {"bench_slot": 0, "row": 3, "col": 0}),
+    ):
+        ok_aug_blk, _ = ActionInvariantValidator.validate(aug_blk_act, "augment", dummy_state_d, 6)
+        assert ok_aug_blk is False, f"M5: {aug_blk_act.action_type} MUST be rejected when phase == 'augment'!"
+    ok_aug_pick, _ = ActionInvariantValidator.validate(
+        AgentAction(ActionType.PICK_AUGMENT, {"index": 0}), "augment", dummy_state_d, 6
+    )
+    assert ok_aug_pick is True, "M5: PICK_AUGMENT must remain allowed when phase == 'augment'!"
+
+    # =========================================================================
+    # 4) Pre-Click BUY_SHOP Abort in ClosedLoopExecutor when verify_single_slot reports slot changed!
+    # =========================================================================
+    class _SpyBuyController:
+        safe_mode = False
+        dnd_mode = False
+        roi = TFTAutoROI()
+
+        def __init__(self) -> None:
+            self.buy_calls = 0
+
+        def is_user_busy(self) -> bool:
+            return False
+
+        def can_act(self, require_foreground: bool = True, **kwargs) -> bool:
+            return True
+
+        def buy_shop_slot(self, slot_idx: int, shop_slots, **kwargs) -> bool:
+            self.buy_calls += 1
+            return True
+
+        def park_cursor_safe(self, win_d, **kwargs) -> bool:
+            return True
+
+    spy_ctrl = _SpyBuyController()
+    st_pre = TFTGameStateTracker()
+    st_pre.update_hud(stage="3-2", level=6, gold=20, hp=80, shop=["ahri", None, None, None, None])
+
+    # Executor tries to buy "ahri" at slot 0, but pre-click grab returns card_leona -> verify_single_slot rejects -> 0 clicks!
+    exec_abort = ClosedLoopExecutor(
+        spy_ctrl,  # type: ignore[arg-type]
+        SetOfMarksGrounder(),
+        st_pre,
+        grab_fn=lambda _rect: card_leona.copy(),
+        enable_vision_verify=True,
+        shop_scanner=scanner,
+        shadow_only=False,
+    )
+    act_abort = AgentAction(ActionType.BUY_SHOP, {"slot": 0, "champ_key": "ahri", "cost": 4})
+    res_abort = exec_abort.step(
+        act_abort,
+        win,
+        phase="planning",
+        require_foreground=False,
+    )
+    assert spy_ctrl.buy_calls == 0, f"Pre-click slot change MUST abort with 0 calls to buy_shop_slot, got {spy_ctrl.buy_calls}"
+    assert res_abort.verified is False and res_abort.status == "aborted_changed", (
+        f"C3: Pre-click slot mismatch MUST return status='aborted_changed', got {res_abort}"
+    )
+    assert st_pre.gold == 20, f"Gold must not be deducted on pre-click abort (got {st_pre.gold})"
+    assert st_pre.shop[0] == "leona", f"Executor should update state.shop[0] to detected 'leona', got {st_pre.shop}"
+
+    # L2: 3 consecutive identical pre-click mismatches MUST trip Anti-Loop Watchdog cooldown (no infinite 20Hz loop!)
+    st_pre.update_hud(shop=["ahri", None, None, None, None])
+    res_abort_2 = exec_abort.step(act_abort, win, phase="planning", require_foreground=False)
+    assert spy_ctrl.buy_calls == 0 and res_abort_2.status in ("aborted_changed", "cooldown"), (
+        f"L2: 2nd identical pre-click mismatch unexpected status: {res_abort_2}"
+    )
+    st_pre.update_hud(shop=["ahri", None, None, None, None])
+    res_abort_3 = exec_abort.step(act_abort, win, phase="planning", require_foreground=False)
+    assert spy_ctrl.buy_calls == 0
+    assert exec_abort.is_in_cooldown(act_abort.signature) or res_abort_3.status == "cooldown", (
+        f"L2: 3 consecutive identical pre-click mismatches MUST trip Watchdog cooldown (res3={res_abort_3})"
+    )
+    st_pre.update_hud(shop=["ahri", None, None, None, None])
+    res_abort_4 = exec_abort.step(act_abort, win, phase="planning", require_foreground=False)
+    assert spy_ctrl.buy_calls == 0 and res_abort_4.status == "cooldown", (
+        f"L2: Attempt after Watchdog cooldown MUST return status='cooldown', got {res_abort_4}"
+    )
+
+    # Positive control: when pre-click grab matches "ahri" and post-click grab is empty -> 1 click & executed!
+    grab_seq = [card_ahri.copy(), card_empty.copy()]
+    grab_i = {"n": 0}
+
+    def _seq_grab(_rect):
+        idx = min(grab_i["n"], len(grab_seq) - 1)
+        grab_i["n"] += 1
+        return grab_seq[idx]
+
+    st_pre_ok = TFTGameStateTracker()
+    st_pre_ok.update_hud(stage="3-2", level=6, gold=20, hp=80, shop=["ahri", None, None, None, None])
+    spy_ctrl_ok = _SpyBuyController()
+    exec_ok = ClosedLoopExecutor(
+        spy_ctrl_ok,  # type: ignore[arg-type]
+        SetOfMarksGrounder(),
+        st_pre_ok,
+        grab_fn=_seq_grab,
+        enable_vision_verify=True,
+        shop_scanner=scanner,
+        shadow_only=False,
+    )
+    res_ok = exec_ok.step(
+        AgentAction(ActionType.BUY_SHOP, {"slot": 0, "champ_key": "ahri", "cost": 4}),
+        win,
+        phase="planning",
+        require_foreground=False,
+    )
+    assert spy_ctrl_ok.buy_calls == 1 and res_ok.status == "executed" and st_pre_ok.gold == 16, (
+        f"Positive pre-click verify BUY_SHOP failed: calls={spy_ctrl_ok.buy_calls}, res={res_ok}, gold={st_pre_ok.gold}"
+    )
+
+    print(
+        f"[PASS] Section 18 CV Zero-Mispick, Fast Scan & Combat Roll Suite "
+        f"(3-signal verify + cached shop {best_cache_ms:.2f}ms < 2ms + batched HUD OCR skip + "
+        f"0ms post-roll reuse + combat roll/buy/sell/unlock + pre-click abort 0 clicks)"
+    )
+
+
 if __name__ == "__main__":
     if os.environ.get("QT_QPA_PLATFORM") == "offscreen" and Path(r"C:\Windows\Fonts").exists():
         os.environ.setdefault("QT_QPA_FONTDIR", r"C:\Windows\Fonts")
@@ -3690,5 +4305,6 @@ if __name__ == "__main__":
     test_tier_s_metatft_build_path_and_ui_suite(database)
     test_live_top1_match_6_bugs_regression_suite(database)
     test_sim10_all_16_fixes_regression_suite(database)
+    test_cv_zero_mispick_fast_scan_and_combat_roll_suite(database)
     render_ui_snapshots(database)
     print("\nALL TESTS PASSED SUCCESSFULLY!")

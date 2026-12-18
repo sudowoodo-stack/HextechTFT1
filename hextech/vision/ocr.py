@@ -5,7 +5,7 @@ from __future__ import annotations
 import difflib
 import re
 import threading
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import cv2
 import numpy as np
@@ -59,6 +59,7 @@ class TFTOcrEngine:
 
     def __init__(self) -> None:
         self.digit_templates: Dict[str, np.ndarray] = _ensure_digit_templates()
+        self._cost_digit_mat: Optional[np.ndarray] = self._build_cost_digit_matrix()
         self._ocr_lock = threading.Lock()
         self._ocr_inst = None
         if ddddocr is not None:
@@ -66,6 +67,26 @@ class TFTOcrEngine:
                 self._ocr_inst = ddddocr.DdddOcr(show_ad=False)
             except Exception:
                 self._ocr_inst = None
+
+    def _build_cost_digit_matrix(self) -> Optional[np.ndarray]:
+        """Precompute L2-normalized 16x14 aspect-preserving vectors for digits 0..9 (<0.2ms shop cost reads)."""
+        if not self.digit_templates or not all(str(d) in self.digit_templates for d in range(10)):
+            return None
+        cols: List[np.ndarray] = []
+        for d in range(10):
+            tmpl = self.digit_templates[str(d)]
+            th, tw = tmpl.shape[:2]
+            sc = 16.0 / float(max(1, th))
+            nw = min(14, max(2, int(round(tw * sc))))
+            rt = cv2.resize(tmpl, (nw, 16), interpolation=cv2.INTER_AREA)
+            canv = np.zeros((16, 14), dtype=np.float32)
+            ox = (14 - nw) // 2
+            canv[:, ox : ox + nw] = rt
+            vec = canv.ravel()
+            vec -= float(vec.mean())
+            norm = float(np.linalg.norm(vec))
+            cols.append(vec / (norm if norm > 1e-5 else 1.0))
+        return np.ascontiguousarray(np.stack(cols, axis=1))
 
     @property
     def has_ddddocr(self) -> bool:
@@ -544,31 +565,202 @@ class TFTOcrEngine:
                 return val
         return None
 
-    def read_shop_card_name(
+    def read_shop_card_cost(self, slot_bgr: np.ndarray) -> Optional[int]:
+        """Fast (<0.5ms) digit-template read of bottom-right gold cost badge (0, 1, 2, 3, 4, 5, 7).
+
+        Returns None on synthetic cards without a rendered digit or when uncertain.
+        """
+        if slot_bgr is None or slot_bgr.size == 0 or not self.digit_templates:
+            return None
+        mat = self._cost_digit_mat
+        if mat is None:
+            mat = self._build_cost_digit_matrix()
+            self._cost_digit_mat = mat
+            if mat is None:
+                return None
+
+        sh, sw = slot_bgr.shape[:2]
+        if sh < 20 or sw < 30:
+            return None
+        badge = slot_bgr[int(sh * 0.78) : int(sh * 0.98), int(sw * 0.76) : int(sw * 0.98)]
+        if badge.size == 0:
+            return None
+        bh, bw = badge.shape[:2]
+        if bh < 8 or bw < 10:
+            return None
+
+        # Trim leftmost 36% (gold coin icon) and rightmost 4% (bright card edge highlight)
+        x0 = int(bw * 0.36)
+        x1 = max(x0 + 6, int(bw * 0.96))
+        sub_bgr = badge[:, x0:x1]
+        if sub_bgr.size == 0:
+            return None
+        _sub_h, sub_w = sub_bgr.shape[:2]
+        hsv = cv2.cvtColor(sub_bgr, cv2.COLOR_BGR2HSV)
+
+        min_dh = max(5, int(round(bh * 0.26)))
+        max_dh = max(min_dh + 2, int(round(bh * 0.78)))
+        max_dw = max(4, int(round(bh * 0.72)))
+        valid_costs = (0, 1, 2, 3, 4, 5, 7)
+
+        for pass_idx, (val_min, sat_max) in enumerate(((150, 95), (105, 105))):
+            mask = cv2.inRange(
+                hsv,
+                np.array([0, 0, val_min], dtype=np.uint8),
+                np.array([180, sat_max, 255], dtype=np.uint8),
+            )
+            nz = int(cv2.countNonZero(mask))
+            if nz < 10 or nz > int(mask.size * 0.65):
+                continue
+
+            cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            best_box: Optional[Tuple[int, int, int, int]] = None
+            best_rank = -1.0
+            for c in cnts:
+                bx, by, cw, ch = cv2.boundingRect(c)
+                if not (min_dh <= ch <= max_dh and 2 <= cw <= max_dw):
+                    continue
+                ar = cw / float(max(1, ch))
+                if not (0.20 <= ar <= 1.05):
+                    continue
+                # Exclude circular coin icon to the left of the cost digit
+                if (bx + 0.5 * cw) < (sub_w * 0.40):
+                    continue
+                # Prefer rightmost valid digit contour (with height sanity) so wider left coin rings never beat narrow '1'
+                rank = float(bx + cw) * 1.5 + float(ch) * 0.75
+                if rank > best_rank:
+                    best_rank = rank
+                    best_box = (bx, by, cw, ch)
+
+            if best_box is None:
+                continue
+
+            bx, by, cw, ch = best_box
+            crop = mask[by : by + ch, bx : bx + cw]
+            sc = 16.0 / float(max(1, ch))
+            nw = min(14, max(2, int(round(cw * sc))))
+            interp = cv2.INTER_AREA if sc < 1.0 else cv2.INTER_LINEAR
+            rc = cv2.resize(crop, (nw, 16), interpolation=interp)
+            canv = np.zeros((16, 14), dtype=np.float32)
+            ox = (14 - nw) // 2
+            canv[:, ox : ox + nw] = rc
+            vec = canv.ravel()
+            vec -= float(vec.mean())
+            norm = float(np.linalg.norm(vec))
+            if norm <= 1e-4:
+                continue
+
+            scores = (vec / norm) @ mat
+            # Top-2 across ALL 10 digits (0..9) prevents 6/8/9 noise from misclassifying as 0
+            top_idx = int(np.argmax(scores))
+            top_s = float(scores[top_idx])
+            sec_s = float(np.partition(scores, -2)[-2])
+            margin = top_s - sec_s
+
+            if top_idx not in valid_costs:
+                continue
+            if top_idx == 0:
+                # 0-gold cards (e.g. Set 19 Accordion) are always affordable & bright white; dimmed Pass 2 must NEVER return 0
+                if pass_idx != 0:
+                    continue
+                # Extra hollow-center sanity check so solid white rectangles never read as '0'
+                cy0, cy1 = max(0, ch // 3), max(ch // 3 + 1, (2 * ch) // 3)
+                cx0, cx1 = max(0, cw // 3), max(cw // 3 + 1, (2 * cw) // 3)
+                center_patch = crop[cy0:cy1, cx0:cx1]
+                if center_patch.size > 0 and float(center_patch.mean()) >= 220.0:
+                    continue
+                if top_s >= 0.66 and margin >= 0.06:
+                    return 0
+            else:
+                if top_s >= 0.58 and margin >= 0.03:
+                    return top_idx
+        return None
+
+    @staticmethod
+    def _normalize_name_index_entries(
+        name_index: Union[Dict[str, str], Sequence[Tuple[str, str, int]]],
+        champ_costs: Optional[Dict[str, int]] = None,
+    ) -> List[Tuple[str, str, int]]:
+        """Accept either [(champ_key, norm_name, cost), ...] or Dict[str, str] seamlessly."""
+        if not name_index:
+            return []
+        if isinstance(name_index, dict):
+            entries: List[Tuple[str, str, int]] = []
+            # Detect whether dict maps {norm_name -> champ_key} or {champ_key -> display_name}
+            keys_in_costs = sum(1 for k in name_index.keys() if champ_costs and k in champ_costs)
+            vals_in_costs = sum(1 for v in name_index.values() if champ_costs and v in champ_costs)
+            key_is_ck = bool(champ_costs and keys_in_costs > vals_in_costs)
+            for k, v in name_index.items():
+                if key_is_ck:
+                    ck = str(k)
+                    norm_n = re.sub(r"[^a-z0-9]", "", strip_accents(str(v)).lower())
+                else:
+                    norm_n = re.sub(r"[^a-z0-9]", "", strip_accents(str(k)).lower())
+                    ck = str(v)
+                if ck and norm_n:
+                    cost = int(champ_costs.get(ck, 0) or 0) if champ_costs else 0
+                    entries.append((ck, norm_n, cost))
+            return entries
+
+        out: List[Tuple[str, str, int]] = []
+        for item in name_index:
+            if len(item) >= 3:
+                ck, norm_n, cost = str(item[0]), str(item[1]), int(item[2] or 0)
+            elif len(item) == 2:
+                ck, norm_n = str(item[0]), str(item[1])
+                cost = int(champ_costs.get(ck, 0) or 0) if champ_costs else 0
+            else:
+                continue
+            if cost <= 0 and champ_costs is not None:
+                cost = int(champ_costs.get(ck, 0) or 0)
+            if ck and norm_n:
+                out.append((ck, norm_n, cost))
+        return out
+
+    def read_shop_card_name_detailed(
         self,
         slot_bgr: np.ndarray,
-        champ_name_index: List[Tuple[str, str, int]],
+        name_index: Union[Dict[str, str], Sequence[Tuple[str, str, int]]],
         cost_hint: Optional[int] = None,
-    ) -> Optional[Tuple[str, float]]:
-        """Read bottom-left champion nameplate of a TFT PC shop card via ddddocr and fuzzy-match against Set 19 names.
+        champ_costs: Optional[Dict[str, int]] = None,
+    ) -> Dict[str, Any]:
+        """Read bottom-left champion nameplate and return full confidence diagnostics.
 
-        champ_name_index: [(champ_key, normalized_name, cost), ...]
+        Returns {"champ_key": Optional[str], "score": float, "raw_ratio": float, "raw_text": str, "margin": float}.
+        Preserves raw_text & raw_ratio even when champ_key is None so callers can reject readable non-champions.
         """
-        if self._ocr_inst is None or slot_bgr is None or slot_bgr.size == 0 or not champ_name_index:
-            return None
+        empty_res: Dict[str, Any] = {
+            "champ_key": None,
+            "score": 0.0,
+            "raw_ratio": 0.0,
+            "raw_text": "",
+            "margin": 0.0,
+        }
+        if self._ocr_inst is None or slot_bgr is None or slot_bgr.size == 0 or not name_index:
+            return empty_res
+        entries = self._normalize_name_index_entries(name_index, champ_costs=champ_costs)
+        if not entries:
+            return empty_res
+
         sh, sw = slot_bgr.shape[:2]
         # Tight bottom-left strip (y=80%..96%) avoids bright top divider line that previously blurred 'Annie'->'amie'
         strip = slot_bgr[int(sh * 0.80) : int(sh * 0.96), int(sw * 0.03) : int(sw * 0.76)]
         if strip.size == 0:
-            return None
+            return empty_res
+
+        best_fallback: Optional[Dict[str, Any]] = None
         # Try crisp bright nameplate first, then dimmed unaffordable-card text fallback (so LOCK_SHOP works!)
-        for val_min, sat_max in ((160, 85), (105, 105)):
+        for pass_idx, (val_min, sat_max) in enumerate(((160, 85), (105, 105))):
             mask = self.filter_white_hud_text(strip, val_min=val_min, sat_max=sat_max)
-            if float(mask.mean()) < 2.5:
+            mask_mean = float(mask.mean())
+            if mask_mean < 2.5:
                 continue
-            if mask.shape[0] < 26:
-                mask = cv2.resize(mask, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
-            raw = self._classify_mask_ocr(mask)
+            ocr_mask = (
+                cv2.resize(mask, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+                if mask.shape[0] < 26
+                else mask
+            )
+            raw = self._classify_mask_ocr(ocr_mask)
             if not raw or len(raw) < 2:
                 continue
             q_raw = re.sub(r"[^a-z0-9]", "", strip_accents(raw).lower())
@@ -576,24 +768,67 @@ class TFTOcrEngine:
                 continue
             q = q_raw.translate(str.maketrans({"0": "o", "1": "i", "5": "s"}))
 
-            best_key: Optional[str] = None
-            best_score = 0.0
-            for ck, norm_name, cost in champ_name_index:
-                ratio = difflib.SequenceMatcher(None, q, norm_name).ratio()
+            # Aggregate best (score, raw_ratio) per distinct champion key so margin compares distinct champions
+            per_ck: Dict[str, Tuple[float, float]] = {}
+            for ck, norm_name, cost in entries:
+                raw_r = difflib.SequenceMatcher(None, q, norm_name).ratio()
                 min_len = min(len(q), len(norm_name))
                 max_len = max(len(q), len(norm_name))
                 if q == norm_name or q_raw == norm_name:
-                    ratio = 1.0
+                    raw_r = 1.0
                 elif min_len >= 4 and (min_len / max(1, max_len)) >= 0.65 and (q in norm_name or norm_name in q):
-                    ratio = max(ratio, 0.86)
-                if cost_hint is not None and cost_hint == (5 if cost >= 5 else cost):
-                    ratio += 0.06
-                if ratio > best_score:
-                    best_score = ratio
-                    best_key = ck
+                    raw_r = max(raw_r, 0.86)
+                eff_s = raw_r
+                if cost_hint is not None and cost > 0 and cost_hint == (5 if cost >= 5 else cost):
+                    eff_s += 0.06
+                prev = per_ck.get(ck)
+                if prev is None or eff_s > prev[0] or (eff_s == prev[0] and raw_r > prev[1]):
+                    per_ck[ck] = (eff_s, raw_r)
 
-            if best_key and best_score >= 0.66:
-                return best_key, min(0.99, round(best_score, 3))
+            if not per_ck:
+                continue
+            ranked = sorted(per_ck.items(), key=lambda kv: (kv[1][0], kv[1][1]), reverse=True)
+            top_ck, (top_eff, top_raw_r) = ranked[0]
+            runner_raw_r = max((v[1] for _, v in ranked[1:]), default=0.0)
+            margin = max(0.0, top_raw_r - runner_raw_r)
+            cand = {
+                "champ_key": top_ck if top_eff >= 0.66 else None,
+                "score": min(0.99, round(top_eff, 3)),
+                "raw_ratio": round(top_raw_r, 3),
+                "raw_text": raw,
+                "margin": round(margin, 3),
+            }
+            if cand["champ_key"] is not None:
+                return cand
+            if best_fallback is None or cand["raw_ratio"] > best_fallback["raw_ratio"]:
+                best_fallback = cand
+            # If bright pass already produced plenty of crisp text (e.g. 'saccordion'), skip redundant dim OCR call
+            if pass_idx == 0 and mask_mean >= 10.0 and len(q_raw) >= 4:
+                break
+
+        return best_fallback if best_fallback is not None else empty_res
+
+    def read_shop_card_name(
+        self,
+        slot_bgr: np.ndarray,
+        champ_name_index: Union[Sequence[Tuple[str, str, int]], Dict[str, str]],
+        cost_hint: Optional[int] = None,
+        champ_costs: Optional[Dict[str, int]] = None,
+    ) -> Optional[Tuple[str, float]]:
+        """Read bottom-left champion nameplate of a TFT PC shop card via ddddocr and fuzzy-match against Set 19 names.
+
+        champ_name_index: [(champ_key, normalized_name, cost), ...] or Dict[str, str]
+        """
+        det = self.read_shop_card_name_detailed(
+            slot_bgr,
+            champ_name_index,
+            cost_hint=cost_hint,
+            champ_costs=champ_costs,
+        )
+        ck = det.get("champ_key")
+        sc = float(det.get("score") or 0.0)
+        if ck and sc >= 0.66:
+            return str(ck), sc
         return None
 
     def read_augment_title(self, title_bgr: np.ndarray, hud_scale: float = 1.0) -> str:

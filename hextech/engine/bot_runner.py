@@ -10,6 +10,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+import cv2
 import keyboard
 import numpy as np
 from PySide6.QtCore import QObject, Signal
@@ -35,6 +36,11 @@ from ..data.metatft_sync import MetaComp, MetaTFTDatabase
 from ..data.riot_client import RiotClientBridge, check_uipi_elevation_mismatch, is_tft_standalone_running
 from ..vision.auto_roi import TFTAutoROI
 from ..vision.capture import close_mss, grab_region_bgr
+
+try:
+    from ..vision.capture import grab_subregions_bgr
+except ImportError:
+    grab_subregions_bgr = None  # type: ignore[assignment]
 from ..vision.live_pool import TFTLivePoolTracker
 from ..vision.ocr import TFTOcrEngine
 from ..vision.scanners import BoardVisionScanner, ItemBenchScanner, ShopTemplateScanner
@@ -239,6 +245,7 @@ class BotRunner(QObject):
         self.shadow_hud_enabled = bool(cfg.agent_shadow_hud)
         self.agent_autoplay_enabled = False
         self.agent_executor.shadow_only = True
+        self.agent_executor.match_threshold = float(cfg.match_threshold)
         self.auto_running = False
         self.xa_running = False
         self.auto_roll = False if self.safe_mode else cfg.auto_roll_eco
@@ -337,6 +344,8 @@ class BotRunner(QObject):
         self._user_clicked_aug_idx: Optional[int] = None
 
         self._carousel_lock = threading.RLock()
+        self._hud_thumb_lock = threading.Lock()
+        self._hud_roi_thumbs: Dict[str, Tuple[np.ndarray, float]] = {}
         self._status_emit_lock = threading.Lock()
         self._last_emitted_status: Optional[Dict[str, Any]] = None
         self._last_status_emit_ts: float = 0.0
@@ -484,6 +493,13 @@ class BotRunner(QObject):
         self.detected_board_hexes = []
         self._last_shop_keys = [None] * 5
         self._last_shop_stage = ""
+        with self._hud_thumb_lock:
+            self._hud_roi_thumbs.clear()
+        if hasattr(self.shop_scanner, "clear_shop_cache"):
+            try:
+                self.shop_scanner.clear_shop_cache()
+            except Exception:
+                pass
         with self._step_guide_lock:
             self._latest_step_guide = None
             self._last_emitted_step_sig = None
@@ -3625,6 +3641,293 @@ class BotRunner(QObject):
         slots = [[int(sr[0] + i * sw), sr[1], max(1, int(sw)), sr[3]] for i in range(5)]
         return sr, slots, list(self.cfg.vung_vang)
 
+    @staticmethod
+    def _make_hud_roi_thumb(img: Optional[np.ndarray]) -> Optional[np.ndarray]:
+        """Convert a HUD ROI into native-resolution grayscale uint8 (<0.02ms; preserves single-digit glyph flips)."""
+        if img is None or img.size == 0:
+            return None
+        if img.ndim == 3 and img.shape[2] == 3:
+            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        elif img.ndim == 3 and img.shape[2] == 4:
+            gray = cv2.cvtColor(img, cv2.COLOR_BGRA2GRAY)
+        elif img.ndim == 3:
+            gray = img[:, :, 0].copy()
+        else:
+            gray = img.copy()
+        if gray.dtype != np.uint8:
+            gray = gray.astype(np.uint8)
+        return gray
+
+    def _invalidate_hud_roi_thumb(self, *keys: str) -> None:
+        """Evict one or more cached HUD ROI thumbnails so the next poll runs fresh OCR."""
+        with self._hud_thumb_lock:
+            for k in keys:
+                self._hud_roi_thumbs.pop(k, None)
+
+    def _has_pending_hud_confirm(self, roi_key: str) -> bool:
+        """Return True if TFTGameStateTracker has an unconfirmed multi-frame spike/drop pending for roi_key."""
+        st = getattr(self, "state", None)
+        if st is None:
+            return False
+        if roi_key == "gold":
+            return bool(
+                getattr(st, "_pending_gold_spike", None) is not None
+                or getattr(st, "_pending_gold_drop", None) is not None
+            )
+        if roi_key == "level":
+            return bool(getattr(st, "_pending_level", None) is not None)
+        if roi_key == "xp":
+            return bool(getattr(st, "_pending_xp_drop", None) is not None)
+        if roi_key in ("stage", "stage_wide"):
+            return bool(
+                getattr(st, "_pending_stage", None) is not None
+                or getattr(st, "_pending_stage_down", None) is not None
+            )
+        return False
+
+    def _hud_roi_changed(
+        self,
+        roi_key: str,
+        bgr: Optional[np.ndarray],
+        *,
+        force: bool = False,
+        force_ocr: bool = False,
+        max_age_s: float = 3.0,
+    ) -> bool:
+        """Return True if native-grayscale HUD ROI changed (MAD >= 1.2 or >= 8px diff >= 35), expired TTL, or bypassed."""
+        if bgr is None or bgr.size == 0:
+            return False
+        gray = self._make_hud_roi_thumb(bgr)
+        if gray is None:
+            return False
+        now = time.monotonic()
+        bypass = bool(force or force_ocr or self._has_pending_hud_confirm(roi_key))
+        with self._hud_thumb_lock:
+            if bypass:
+                self._hud_roi_thumbs[roi_key] = (gray, now)
+                return True
+            prev = self._hud_roi_thumbs.get(roi_key)
+            if prev is None:
+                self._hud_roi_thumbs[roi_key] = (gray, now)
+                return True
+            if isinstance(prev, tuple) and len(prev) == 2:
+                prev_gray, prev_ts = prev
+            else:
+                prev_gray, prev_ts = prev, 0.0
+            if (now - float(prev_ts)) >= float(max_age_s) or prev_gray.shape != gray.shape:
+                self._hud_roi_thumbs[roi_key] = (gray, now)
+                return True
+            diff = cv2.absdiff(gray, prev_gray)
+            mad = float(diff.mean())
+            changed_px = int(np.count_nonzero(diff >= 35))
+            if mad >= 1.2 or changed_px >= 8:
+                self._hud_roi_thumbs[roi_key] = (gray, now)
+                return True
+            return False
+
+    def _clear_post_roll_shop_bgr(self) -> None:
+        """Clear any buffered post-roll shop frame on agent_executor safely."""
+        clear_fn = getattr(self.agent_executor, "clear_post_roll_shop_bgr", None)
+        if callable(clear_fn):
+            clear_fn()
+            return
+        if hasattr(self.agent_executor, "last_post_roll_shop_bgr"):
+            self.agent_executor.last_post_roll_shop_bgr = None
+        if hasattr(self.agent_executor, "last_post_roll_ts"):
+            self.agent_executor.last_post_roll_ts = 0.0
+
+    def _consume_post_roll_shop_bgr(self, max_age_s: float = 0.25) -> Tuple[Optional[np.ndarray], float]:
+        """Atomically consume a fresh post-roll shop frame from agent_executor if <= max_age_s old."""
+        consume_fn = getattr(self.agent_executor, "consume_post_roll_shop_bgr", None)
+        if callable(consume_fn):
+            peek_ts = float(getattr(self.agent_executor, "last_post_roll_ts", 0.0) or 0.0)
+            res = consume_fn(max_age_s=max_age_s)
+            if isinstance(res, tuple):
+                bgr = res[0] if len(res) >= 1 else None
+                ts_val = float(res[1]) if (len(res) >= 2 and res[1] is not None) else peek_ts
+                return bgr, ts_val
+            return res, peek_ts
+        post_roll_bgr = getattr(self.agent_executor, "last_post_roll_shop_bgr", None)
+        if post_roll_bgr is not None:
+            post_roll_ts = float(getattr(self.agent_executor, "last_post_roll_ts", 0.0) or 0.0)
+            self.agent_executor.last_post_roll_shop_bgr = None
+            if hasattr(self.agent_executor, "last_post_roll_ts"):
+                self.agent_executor.last_post_roll_ts = 0.0
+            if (time.time() - post_roll_ts) <= float(max_age_s):
+                return post_roll_bgr, post_roll_ts
+        return None, 0.0
+
+    def _scan_shop_now(
+        self,
+        win: Dict[str, Any],
+        force_fresh: bool = False,
+        *,
+        shop_bgr: Optional[np.ndarray] = None,
+        target_keys: Optional[List[str]] = None,
+        reuse_post_roll: bool = False,
+    ) -> Tuple[Optional[np.ndarray], List[Optional[Tuple[str, float]]], bool]:
+        """Scan 5 shop slots cleanly, optionally reusing Mode A's fresh post-roll capture (<=0.25s) in auto-ROI mode."""
+        if force_fresh:
+            self._clear_post_roll_shop_bgr()
+            if hasattr(self.shop_scanner, "clear_shop_cache"):
+                try:
+                    self.shop_scanner.clear_shop_cache()
+                except Exception:
+                    pass
+        elif (
+            shop_bgr is None
+            and reuse_post_roll
+            and getattr(self.cfg, "auto_roi_standalone", True)
+        ):
+            post_roll_bgr, _ = self._consume_post_roll_shop_bgr(max_age_s=0.25)
+            if post_roll_bgr is not None:
+                shop_bgr = post_roll_bgr
+
+        if shop_bgr is None:
+            shop_rect, _slots, _grect = self._get_active_shop_and_gold_rects(win)
+            shop_bgr = grab_region_bgr(shop_rect, reject_black=True)
+
+        if shop_bgr is None or shop_bgr.size == 0:
+            return None, [None] * 5, False
+
+        sell_banner_active = bool(ShopTemplateScanner.is_sell_banner(shop_bgr))
+        if sell_banner_active:
+            return shop_bgr, [None] * 5, True
+
+        hits = self.shop_scanner.scan_shop(
+            shop_bgr,
+            target_keys=target_keys,
+            threshold=self.cfg.match_threshold,
+            use_nameplate_ocr=True,
+        )
+        return shop_bgr, hits, False
+
+    def _refresh_hud_fast(self, win: Dict[str, Any], force_ocr: bool = False) -> Dict[str, Any]:
+        """Batch-capture bottom HUD ROIs in 1 MSS call and skip ONNX OCR on unchanged ROIs via thumbnail pixel-diff."""
+        shop_rect, _shop_slots, manual_gold_rect = self._get_active_shop_and_gold_rects(win)
+        use_wide_gold = bool(self.cfg.auto_roi_standalone and win.get("gold_wide_rect"))
+        eff_gold_rect = win["gold_wide_rect"] if use_wide_gold else manual_gold_rect
+
+        named_specs: List[Tuple[str, Any]] = [
+            ("gold", eff_gold_rect),
+            ("level", win.get("level_rect")),
+            ("xp", win.get("xp_rect")),
+            ("shop", shop_rect),
+            ("xp_btn", win.get("xp_btn_rect")),
+            ("roll_btn", win.get("roll_btn_rect")),
+            ("shop_lock", win.get("shop_lock_rect")),
+        ]
+        valid_pairs: List[Tuple[str, List[int]]] = [
+            (name, [int(r[0]), int(r[1]), int(r[2]), int(r[3])])
+            for name, r in named_specs
+            if r is not None and len(r) == 4 and int(r[2]) > 0 and int(r[3]) > 0
+        ]
+        valid_rects = [r for _, r in valid_pairs]
+
+        batch_fn = grab_subregions_bgr
+        if batch_fn is None:
+            try:
+                from ..vision import capture as _cap_mod
+                batch_fn = getattr(_cap_mod, "grab_subregions_bgr", None)
+            except Exception:
+                batch_fn = None
+
+        crops_list: Optional[List[Optional[np.ndarray]]] = None
+        if valid_rects and callable(batch_fn):
+            try:
+                res_batch = batch_fn(valid_rects, reject_black=True)
+                if isinstance(res_batch, (list, tuple)) and len(res_batch) == len(valid_rects):
+                    crops_list = list(res_batch)
+            except Exception:
+                crops_list = None
+        if crops_list is None:
+            crops_list = [grab_region_bgr(r, reject_black=True) for r in valid_rects]
+
+        crops: Dict[str, Optional[np.ndarray]] = {
+            name: crop for (name, _), crop in zip(valid_pairs, crops_list)
+        }
+        cap_now = time.time()
+
+        ran_gold_ocr = False
+        gold_img = crops.get("gold")
+        if gold_img is not None and gold_img.size > 0:
+            gold_pending = bool(
+                getattr(self.state, "_pending_gold_spike", None) is not None
+                or getattr(self.state, "_pending_gold_drop", None) is not None
+            )
+            if self._hud_roi_changed("gold", gold_img, force=(force_ocr or gold_pending)):
+                ran_gold_ocr = True
+                gold = (
+                    self.ocr.read_gold_with_coin_anchor(gold_img)
+                    if use_wide_gold
+                    else self.ocr.read_gold(gold_img)
+                )
+                if gold is not None:
+                    self.current_gold = gold
+                    self._last_gold_ok_ts = cap_now
+                    self.state.update_hud(gold=gold, capture_ts=cap_now)
+                else:
+                    self._invalidate_hud_roi_thumb("gold")
+            elif self.current_gold is not None and self._last_gold_ok_ts > 0.0:
+                self._last_gold_ok_ts = cap_now
+
+        ran_lvl_ocr = False
+        lvl: Optional[int] = None
+        lvl_img = crops.get("level")
+        if lvl_img is not None and lvl_img.size > 0:
+            lvl_pending = bool(getattr(self.state, "_pending_level", None) is not None)
+            if self._hud_roi_changed("level", lvl_img, force=(force_ocr or lvl_pending)):
+                ran_lvl_ocr = True
+                lvl = self.ocr.read_level(lvl_img)
+                if lvl is None:
+                    self._invalidate_hud_roi_thumb("level")
+
+        ran_xp_ocr = False
+        cxp_ab: Optional[int] = None
+        mxp_ab: Optional[int] = None
+        xp_img = crops.get("xp")
+        if xp_img is not None and xp_img.size > 0:
+            xp_pending = bool(getattr(self.state, "_pending_xp_drop", None) is not None)
+            if self._hud_roi_changed("xp", xp_img, force=(force_ocr or xp_pending)):
+                ran_xp_ocr = True
+                cxp_ab, mxp_ab = self.ocr.read_xp(xp_img)
+                if cxp_ab is None or mxp_ab is None:
+                    self._invalidate_hud_roi_thumb("xp")
+
+        if mxp_ab in MAX_XP_TO_LEVEL:
+            xp_lvl = MAX_XP_TO_LEVEL[mxp_ab]
+            if lvl is None or (lvl == 1 and xp_lvl >= 2) or xp_lvl > lvl:
+                lvl = xp_lvl
+        if lvl is not None or cxp_ab is not None or mxp_ab is not None:
+            self.state.update_hud(level=lvl, cur_xp=cxp_ab, max_xp=mxp_ab, capture_ts=cap_now)
+            self.current_level = self.state.level
+
+        xp_btn_img = crops.get("xp_btn")
+        roll_btn_img = crops.get("roll_btn")
+        shop_hud_visible = True
+        if win.get("xp_btn_rect") and win.get("roll_btn_rect"):
+            shop_hud_visible = ShopTemplateScanner.is_shop_hud_visible(xp_btn_img, roll_btn_img)
+
+        shop_locked: Optional[bool] = None
+        lock_img = crops.get("shop_lock")
+        if lock_img is not None:
+            shop_locked = ShopTemplateScanner.is_shop_locked(lock_img)
+            self.agent_executor.shop_locked = shop_locked
+
+        return {
+            "capture_ts": cap_now,
+            "gold": self.current_gold,
+            "level": self.current_level,
+            "shop_bgr": crops.get("shop"),
+            "shop_hud_visible": shop_hud_visible,
+            "shop_locked": shop_locked,
+            "ocr_ran": {
+                "gold": ran_gold_ocr,
+                "level": ran_lvl_ocr,
+                "xp": ran_xp_ocr,
+            },
+        }
+
     def _get_active_board_hexes(self, win: Dict[str, Any]) -> Dict[Tuple[int, int], Tuple[int, int]]:
         if self.cfg.auto_roi_standalone:
             return win["board_hexes"]
@@ -3688,16 +3991,20 @@ class BotRunner(QObject):
     def _auto_buy_loop(self) -> None:
         xa_fail_streak = 0
         last_roll_ts = 0.0
+        last_mode_a_roll_ts = 0.0
         last_orb_ts = 0.0
         last_agent_step_ts = 0.0
         last_carousel_step_ts = 0.0
         last_carousel_status_ts = 0.0
         last_hud_ocr_ts = 0.0
+        cached_hud_snap: Optional[Dict[str, Any]] = None
+        cached_hud_ts = 0.0
+        force_shop_rescan = False
         was_tft_fg = False
 
         try:
             while not self._stop_event.is_set():
-                loop_sleep_s = 0.08
+                loop_sleep_s = 0.04
                 # Keep user cursor/keyboard idle tracker continuously updated
                 self.controller.poll_user_mouse_activity()
 
@@ -3918,36 +4225,13 @@ class BotRunner(QObject):
                         time.sleep(loop_sleep_s)
                         continue
 
-                    # Throttle Gold & Level ONNX OCR (~2Hz planning, ~0.5Hz combat, 0Hz while user busy) -> 15x lower CPU!
+                    # Fast batched Bottom-HUD Refresh (0.22s planning / 0.35s combat, pixel-diff ROI OCR skip, 0Hz while user busy)
                     cap_now = time.time()
-                    ocr_interval = 1.8 if self.state.in_combat else 0.45
+                    ocr_interval = 0.35 if self.state.in_combat else 0.22
                     if (cap_now - last_hud_ocr_ts) >= ocr_interval and not self.controller.is_user_busy():
-                        last_hud_ocr_ts = cap_now
-                        if self.cfg.auto_roi_standalone:
-                            gold_wide_img = grab_region_bgr(win["gold_wide_rect"], reject_black=True)
-                            gold = self.ocr.read_gold_with_coin_anchor(gold_wide_img) if gold_wide_img is not None else None
-                        else:
-                            gold_img = grab_region_bgr(gold_rect, reject_black=True)
-                            gold = self.ocr.read_gold(gold_img) if gold_img is not None else None
-                        if gold is not None:
-                            self.current_gold = gold
-                            self._last_gold_ok_ts = cap_now
-                            self.state.update_hud(gold=gold, capture_ts=cap_now)
-
-                        lvl_img = grab_region_bgr(win["level_rect"], reject_black=True)
-                        lvl = self.ocr.read_level(lvl_img) if lvl_img is not None else None
-                        cxp_ab, mxp_ab = (None, None)
-                        if win.get("xp_rect"):
-                            xp_img = grab_region_bgr(win["xp_rect"], reject_black=True)
-                            if xp_img is not None:
-                                cxp_ab, mxp_ab = self.ocr.read_xp(xp_img)
-                        if mxp_ab in MAX_XP_TO_LEVEL:
-                            xp_lvl = MAX_XP_TO_LEVEL[mxp_ab]
-                            if lvl is None or (lvl == 1 and xp_lvl >= 2) or xp_lvl > lvl:
-                                lvl = xp_lvl
-                        if lvl is not None or cxp_ab is not None or mxp_ab is not None:
-                            self.state.update_hud(level=lvl, cur_xp=cxp_ab, max_xp=mxp_ab, capture_ts=cap_now)
-                            self.current_level = self.state.level
+                        cached_hud_snap = self._refresh_hud_fast(win, force_ocr=False)
+                        cached_hud_ts = float(cached_hud_snap.get("capture_ts") or cap_now)
+                        last_hud_ocr_ts = cached_hud_ts
 
                     # Mode A: Unified 26-Op Computer-Use Closed-Loop Autoplay (requires BOTH auto_running & agent_autoplay_enabled!)
                     if (
@@ -3983,35 +4267,60 @@ class BotRunner(QObject):
                                 continue
                             _targets_s, comp_snap = self._get_targets_snapshot()
 
-                            # Verify Shop HUD is actually visible (hides during Carousel / Loading screens -> 0 false buys!)
+                            # Verify Shop HUD visibility & refresh shop via post-roll frame reuse OR single batched bottom-HUD grab
+                            post_roll_bgr_a: Optional[np.ndarray] = None
+                            post_roll_ts_a: float = 0.0
+                            if not force_shop_rescan and getattr(self.cfg, "auto_roi_standalone", True):
+                                post_roll_bgr_a, post_roll_ts_a = self._consume_post_roll_shop_bgr(max_age_s=0.25)
                             shop_hud_visible = True
-                            if win.get("xp_btn_rect") and win.get("roll_btn_rect"):
-                                xp_b = grab_region_bgr(win["xp_btn_rect"], reject_black=True)
-                                rl_b = grab_region_bgr(win["roll_btn_rect"], reject_black=True)
-                                shop_hud_visible = ShopTemplateScanner.is_shop_hud_visible(xp_b, rl_b)
-
-                            # Fresh live Shop + Sell-Banner + Shop-Lock scan before planning (only when Shop HUD visible!)
                             sell_banner_active = False
-                            if shop_hud_visible:
-                                cap_ts_shop_a = time.time()
-                                shop_bgr = grab_region_bgr(shop_rect, reject_black=True)
-                                sell_banner_active = bool(shop_bgr is not None and ShopTemplateScanner.is_sell_banner(shop_bgr))
-                                if shop_bgr is not None and not sell_banner_active:
-                                    hits = self.shop_scanner.scan_shop(
-                                        shop_bgr,
-                                        target_keys=None,
-                                        threshold=self.cfg.match_threshold,
-                                        use_nameplate_ocr=True,
-                                    )
-                                    curr_keys = [h[0] if h else None for h in hits]
-                                    self._last_shop_keys = curr_keys
-                                    self.state.update_hud(shop=curr_keys, capture_ts=cap_ts_shop_a)
+                            shop_bgr = None
+                            hits: List[Optional[Tuple[str, float]]] = [None] * 5
+                            cap_ts_shop_a = time.time()
 
-                                lock_rect = win.get("shop_lock_rect")
-                                if lock_rect:
-                                    lock_bgr = grab_region_bgr(lock_rect, reject_black=True)
-                                    if lock_bgr is not None:
-                                        self.agent_executor.shop_locked = ShopTemplateScanner.is_shop_locked(lock_bgr)
+                            if post_roll_bgr_a is not None:
+                                if post_roll_ts_a > 1_000_000_000.0:
+                                    cap_ts_shop_a = post_roll_ts_a
+                                shop_bgr, hits, sell_banner_active = self._scan_shop_now(
+                                    win,
+                                    force_fresh=False,
+                                    shop_bgr=post_roll_bgr_a,
+                                    reuse_post_roll=True,
+                                )
+                            elif (
+                                not force_shop_rescan
+                                and cached_hud_snap is not None
+                                and (time.time() - cached_hud_ts) <= 0.12
+                            ):
+                                shop_hud_visible = bool(cached_hud_snap.get("shop_hud_visible", True))
+                                cap_ts_shop_a = float(cached_hud_snap.get("capture_ts") or cap_ts_shop_a)
+                                if shop_hud_visible:
+                                    shop_bgr, hits, sell_banner_active = self._scan_shop_now(
+                                        win,
+                                        force_fresh=False,
+                                        shop_bgr=cached_hud_snap.get("shop_bgr"),
+                                        reuse_post_roll=True,
+                                    )
+                            else:
+                                hud_a = self._refresh_hud_fast(win, force_ocr=False)
+                                cached_hud_snap = hud_a
+                                cached_hud_ts = float(hud_a.get("capture_ts") or cap_ts_shop_a)
+                                last_hud_ocr_ts = cached_hud_ts
+                                shop_hud_visible = bool(hud_a.get("shop_hud_visible", True))
+                                cap_ts_shop_a = cached_hud_ts
+                                if shop_hud_visible:
+                                    shop_bgr, hits, sell_banner_active = self._scan_shop_now(
+                                        win,
+                                        force_fresh=force_shop_rescan,
+                                        shop_bgr=hud_a.get("shop_bgr"),
+                                        reuse_post_roll=True,
+                                    )
+                            force_shop_rescan = False
+
+                            if shop_hud_visible and shop_bgr is not None and not sell_banner_active:
+                                curr_keys = [h[0] if h else None for h in hits]
+                                self._last_shop_keys = curr_keys
+                                self.state.update_hud(shop=curr_keys, capture_ts=cap_ts_shop_a)
 
                             # Fast post-Anvil Armory scan (0.45s after OPEN_ANVIL) so PICK_ARMORY fires without delay
                             with self._modal_lock:
@@ -4156,9 +4465,19 @@ class BotRunner(QObject):
 
                             # Iterate non-cooldown candidates; if one hits blocked_invariant, try next cleanly
                             executed_any_a = False
+                            roll_throttle_wait = 0.0
                             for chosen in planned:
                                 if self.agent_executor.is_in_cooldown(chosen.signature):
                                     continue
+                                # Preserve human-safe delay between consecutive ROLL_SHOP clicks while allowing fast buy/sell/lock chains
+                                if chosen.action_type == ActionType.ROLL_SHOP and last_mode_a_roll_ts > 0.0:
+                                    roll_min_gap = max(0.25, self.cfg.roll_delay_ms / 1000.0)
+                                    rem_roll_wait = roll_min_gap - (time.time() - last_mode_a_roll_ts)
+                                    if rem_roll_wait > 0.005:
+                                        roll_throttle_wait = rem_roll_wait
+                                        if getattr(chosen, "priority", 0) >= 80:
+                                            break
+                                        continue
                                 # Hard Augment Modal Lock: NEVER execute non-augment actions while Augment modal is open!
                                 if bool(getattr(self.event_stream, "augment_modal_open", False)) and chosen.action_type not in (
                                     ActionType.PICK_AUGMENT,
@@ -4202,6 +4521,7 @@ class BotRunner(QObject):
                                         with self._event_lock:
                                             self._pending_bot_buys.setdefault(buy_credit_ck, deque()).append(buy_credit_ts)
 
+                                self.agent_executor.match_threshold = float(self.cfg.match_threshold)
                                 self._action_in_flight = True
                                 try:
                                     res = self.agent_executor.step(
@@ -4390,8 +4710,50 @@ class BotRunner(QObject):
                                     if at in _item_settle_actions:
                                         time.sleep(0.18)
                                         self._refresh_items_after_orb_pickup(win)
+                                    cached_hud_snap = None
+                                    if at == ActionType.BUY_XP:
+                                        self._invalidate_hud_roi_thumb("gold", "xp", "level")
+                                    elif at in (
+                                        ActionType.BUY_SHOP,
+                                        ActionType.ROLL_SHOP,
+                                        ActionType.SELL_BENCH,
+                                        ActionType.SELL_BOARD,
+                                    ):
+                                        self._invalidate_hud_roi_thumb("gold")
+                                    if at in (
+                                        ActionType.BUY_SHOP,
+                                        ActionType.ROLL_SHOP,
+                                        ActionType.BUY_XP,
+                                        ActionType.SELL_BENCH,
+                                        ActionType.SELL_BOARD,
+                                    ):
+                                        with self.state._lock:
+                                            st_gold_sync = int(self.state.gold)
+                                            gold_inited = bool(getattr(self.state, "_gold_initialized", True))
+                                        if self.current_gold is not None and gold_inited:
+                                            self.current_gold = st_gold_sync
+                                    if at == ActionType.ROLL_SHOP:
+                                        last_mode_a_roll_ts = time.time()
+                                        # Immediately scan post-roll shop (0ms frame reuse) & chain follow-up BUY_SHOP in ~0.10s
+                                        last_agent_step_ts = time.time() - step_interval + 0.10
+                                    elif at in (ActionType.BUY_SHOP, ActionType.SELL_BENCH, ActionType.LOCK_SHOP):
+                                        # Swift follow-up chaining (0.12s) instead of sleeping full roll_delay_ms between buys
+                                        last_agent_step_ts = time.time() - step_interval + 0.12
                                     self.emit_log(f"🤖 [Agent {res.latency_ms}ms] {chosen.label}{aug_exec_suffix} — {res.detail}")
                                     executed_any_a = True
+                                    break
+                                elif res.status == "aborted_changed":
+                                    if buy_credit_ck:
+                                        self._reclaim_unused_buy_credit(buy_credit_ck, buy_credit_ts)
+                                    cached_hud_snap = None
+                                    force_shop_rescan = True
+                                    if hasattr(self.shop_scanner, "clear_shop_cache"):
+                                        try:
+                                            self.shop_scanner.clear_shop_cache()
+                                        except Exception:
+                                            pass
+                                    self.emit_log(f"🔄 [Agent] {chosen.label}: {res.detail} — hủy mua an toàn & quét lại Shop!")
+                                    last_agent_step_ts = time.time() - step_interval + 0.08
                                     break
                                 elif res.status == "blocked_invariant":
                                     if buy_credit_ck:
@@ -4450,6 +4812,12 @@ class BotRunner(QObject):
                                         self._reclaim_unused_buy_credit(buy_credit_ck, buy_credit_ts)
                                     break
 
+                            if not executed_any_a and roll_throttle_wait > 0.0:
+                                last_agent_step_ts = min(
+                                    last_agent_step_ts,
+                                    time.time() - step_interval + roll_throttle_wait,
+                                )
+
                             if not executed_any_a and phase == "planning":
                                 with self._orb_lock:
                                     supp_u = self._orb_vfx_suppress_until
@@ -4471,7 +4839,9 @@ class BotRunner(QObject):
                         phase_b = self._compute_active_phase()
                         if phase_b == "planning" and self.controller.can_act():
                             sh_vis_b = True
-                            if win.get("xp_btn_rect") and win.get("roll_btn_rect"):
+                            if cached_hud_snap is not None and (time.time() - cached_hud_ts) <= 0.12:
+                                sh_vis_b = bool(cached_hud_snap.get("shop_hud_visible", True))
+                            elif win.get("xp_btn_rect") and win.get("roll_btn_rect"):
                                 xp_b2 = grab_region_bgr(win["xp_btn_rect"], reject_black=True)
                                 rl_b2 = grab_region_bgr(win["roll_btn_rect"], reject_black=True)
                                 sh_vis_b = ShopTemplateScanner.is_shop_hud_visible(xp_b2, rl_b2)
@@ -4533,35 +4903,93 @@ class BotRunner(QObject):
                         )
                         if phase_mb != "carousel" and not modal_open_mb:
                             sh_vis_mb = True
-                            if win.get("xp_btn_rect") and win.get("roll_btn_rect"):
-                                xp_mb = grab_region_bgr(win["xp_btn_rect"], reject_black=True)
-                                rl_mb = grab_region_bgr(win["roll_btn_rect"], reject_black=True)
-                                sh_vis_mb = ShopTemplateScanner.is_shop_hud_visible(xp_mb, rl_mb)
+                            mb_shop_bgr = None
+                            if cached_hud_snap is not None and (time.time() - cached_hud_ts) <= 0.12:
+                                sh_vis_mb = bool(cached_hud_snap.get("shop_hud_visible", True))
+                                mb_shop_bgr = cached_hud_snap.get("shop_bgr")
+                            else:
+                                hud_mb = self._refresh_hud_fast(win, force_ocr=False)
+                                cached_hud_snap = hud_mb
+                                cached_hud_ts = float(hud_mb.get("capture_ts") or time.time())
+                                last_hud_ocr_ts = cached_hud_ts
+                                sh_vis_mb = bool(hud_mb.get("shop_hud_visible", True))
+                                mb_shop_bgr = hud_mb.get("shop_bgr")
                             targets_snap, _comp_snap = self._get_targets_snapshot()
                             if sh_vis_mb and targets_snap:
-                                shop_bgr = grab_region_bgr(shop_rect, reject_black=True)
-                                if shop_bgr is not None and not ShopTemplateScanner.is_sell_banner(shop_bgr):
-                                    hits = self.shop_scanner.scan_shop(
-                                        shop_bgr,
-                                        target_keys=targets_snap,
-                                        threshold=self.cfg.match_threshold,
-                                    )
+                                shop_bgr, hits, sell_ban_mb = self._scan_shop_now(
+                                    win,
+                                    force_fresh=False,
+                                    shop_bgr=mb_shop_bgr,
+                                    target_keys=targets_snap,
+                                )
+                                if shop_bgr is not None and not sell_ban_mb:
                                     bought_any = False
+                                    shop_changed_abort = False
                                     for slot_idx, match in enumerate(hits):
                                         if match is None:
                                             continue
                                         ck, score = match
                                         if not self.controller.can_act():
                                             break
-                                        before_slot = grab_region_bgr(shop_slots[slot_idx], reject_black=False)
+                                        sr_verify = (
+                                            shop_rect
+                                            if (shop_rect and len(shop_rect) == 4 and int(shop_rect[2]) >= 50 and int(shop_rect[3]) >= 20)
+                                            else win.get("shop_rect")
+                                        )
+                                        if sr_verify and len(sr_verify) == 4 and int(sr_verify[2]) >= 50 and int(sr_verify[3]) >= 20:
+                                            sw_v = float(sr_verify[2]) / 5.0
+                                            vx0 = int(round(int(sr_verify[0]) + slot_idx * sw_v))
+                                            vx1 = int(round(int(sr_verify[0]) + (slot_idx + 1) * sw_v))
+                                            verify_slot_rect = [vx0, int(sr_verify[1]), max(1, vx1 - vx0), int(sr_verify[3])]
+                                        else:
+                                            verify_slot_rect = shop_slots[slot_idx]
+                                        before_slot = grab_region_bgr(verify_slot_rect, reject_black=True)
                                         ck_norm = normalize_champ_key(ck)
+                                        target_ck = ck_norm or ck
+                                        # Pre-click single-slot re-verification: zero mispicks if shop shifted mid-tick!
+                                        if (
+                                            before_slot is not None
+                                            and before_slot.ndim >= 2
+                                            and before_slot.shape[0] >= 40
+                                            and before_slot.shape[1] >= 40
+                                            and hasattr(self.shop_scanner, "verify_single_slot")
+                                        ):
+                                            try:
+                                                v_res = _call_compat(
+                                                    self.shop_scanner.verify_single_slot,
+                                                    (before_slot, target_ck),
+                                                    {"threshold": self.cfg.match_threshold},
+                                                    {"use_nameplate_ocr": True},
+                                                )
+                                                if isinstance(v_res, tuple):
+                                                    matched_v = bool(v_res[0]) if len(v_res) >= 1 else True
+                                                    det_ck_v = str(v_res[1]) if (len(v_res) >= 2 and isinstance(v_res[1], str)) else ""
+                                                else:
+                                                    matched_v = bool(v_res)
+                                                    det_ck_v = ""
+                                            except Exception:
+                                                matched_v = True
+                                                det_ck_v = ""
+                                            if not matched_v:
+                                                seen_txt = f", thấy {det_ck_v}" if det_ck_v else ""
+                                                self.emit_log(
+                                                    f"⚠️ [Shop] Hủy mua ô #{slot_idx + 1}: ảnh vừa đổi trước khi click (kỳ vọng {target_ck}{seen_txt}) — dừng lượt để quét lại Shop!"
+                                                )
+                                                if hasattr(self.shop_scanner, "clear_shop_cache"):
+                                                    try:
+                                                        self.shop_scanner.clear_shop_cache()
+                                                    except Exception:
+                                                        pass
+                                                cached_hud_snap = None
+                                                shop_changed_abort = True
+                                                break
                                         credit_ts_b = time.time()
                                         if ck_norm:
                                             with self._event_lock:
                                                 self._pending_bot_buys.setdefault(ck_norm, deque()).append(credit_ts_b)
                                         if self.controller.buy_shop_slot(slot_idx, shop_slots):
                                             time.sleep(0.09)
-                                            after_slot = grab_region_bgr(shop_slots[slot_idx], reject_black=False)
+                                            after_slot = grab_region_bgr(verify_slot_rect, reject_black=False)
                                             verified = True
                                             if before_slot is not None and after_slot is not None and before_slot.shape == after_slot.shape:
                                                 diff = float(np.mean(np.abs(before_slot.astype(np.float32) - after_slot.astype(np.float32))))
@@ -4571,8 +4999,15 @@ class BotRunner(QObject):
                                                 if log_matched_b:
                                                     bought_any = True
                                                     xa_fail_streak = 0
+                                                    cached_hud_snap = None
+                                                    self._invalidate_hud_roi_thumb("gold")
                                                     info = self.live_pool.record_midround_buy(ck_norm)
                                                     self.state.record_buy(ck_norm)
+                                                    ch_info_lm = self.db.champions.get(ck_norm)
+                                                    buy_cost_lm = int(getattr(ch_info_lm, "cost", 0) or 0) if ch_info_lm is not None else 0
+                                                    if self.current_gold is not None and buy_cost_lm > 0:
+                                                        self.current_gold = max(0, int(self.current_gold) - buy_cost_lm)
+                                                        self.state.update_hud(gold=self.current_gold)
                                                     self.emit_log(
                                                         f"🛒 Đã mua {info['display_name']} (ô #{slot_idx + 1}, {int(score * 100)}%) "
                                                         f"• Sở hữu {info['bought']}/9 • Còn bể {info['remaining']}/{info['pool_total']}"
@@ -4589,14 +5024,21 @@ class BotRunner(QObject):
                                                 continue
                                             bought_any = True
                                             xa_fail_streak = 0
-                                            info = self.live_pool.record_midround_buy(ck_norm or ck)
-                                            self.state.record_buy(ck_norm or ck)
+                                            cached_hud_snap = None
+                                            self._invalidate_hud_roi_thumb("gold")
+                                            info = self.live_pool.record_midround_buy(target_ck)
+                                            self.state.record_buy(target_ck)
+                                            ch_info_b = self.db.champions.get(target_ck)
+                                            buy_cost_b = int(getattr(ch_info_b, "cost", 0) or 0) if ch_info_b is not None else 0
+                                            if self.current_gold is not None and buy_cost_b > 0:
+                                                self.current_gold = max(0, int(self.current_gold) - buy_cost_b)
+                                                self.state.update_hud(gold=self.current_gold)
                                             self.emit_log(
                                                 f"🛒 Đã mua {info['display_name']} (ô #{slot_idx + 1}, {int(score * 100)}%) "
                                                 f"• Sở hữu {info['bought']}/9 • Còn bể {info['remaining']}/{info['pool_total']}"
                                             )
                                             if info["reached_3star"]:
-                                                self._remove_target_champ(ck_norm or ck)
+                                                self._remove_target_champ(target_ck)
                                                 self.emit_log(f"⭐⭐⭐ [{info['display_name']}] đã đủ 9/9 bản sao — tự bỏ chọn!")
                                             time.sleep(0.18)
                                         else:
@@ -4606,7 +5048,7 @@ class BotRunner(QObject):
                                     # Roll / Xả Vàng logic (only verify r_diff / xa_fail_streak when press_roll() actually returned True!)
                                     now = time.time()
                                     delay_s = max(0.35, self.cfg.roll_delay_ms / 1000.0)
-                                    if not bought_any and (now - last_roll_ts) >= delay_s:
+                                    if not bought_any and not shop_changed_abort and (now - last_roll_ts) >= delay_s:
                                         if self.xa_running:
                                             if self.current_gold is not None and self.current_gold < 2:
                                                 xa_fail_streak += 1
@@ -4615,6 +5057,8 @@ class BotRunner(QObject):
                                             elif self.controller.can_act():
                                                 if self.controller.press_roll(win.get("roll_btn_pt")):
                                                     last_roll_ts = now
+                                                    cached_hud_snap = None
+                                                    self._invalidate_hud_roi_thumb("gold")
                                                     time.sleep(0.11)
                                                     post_roll = grab_region_bgr(shop_rect, reject_black=True)
                                                     if post_roll is not None and post_roll.shape == shop_bgr.shape:
@@ -4625,15 +5069,25 @@ class BotRunner(QObject):
                                                                 self._stop_xa_cleanly("🛑 Tự dừng Xả Vàng (Shop không đổi sau 3 lần Roll — hết vàng hoặc bị khóa).")
                                                         else:
                                                             xa_fail_streak = 0
+                                                            if self.current_gold is not None:
+                                                                self.current_gold = max(0, int(self.current_gold) - 2)
+                                                                self.state.update_hud(gold=self.current_gold)
                                                             self._record_stage2_reroll_if_applicable()
                                                             self._refresh_step_guide()
                                                     else:
+                                                        if self.current_gold is not None:
+                                                            self.current_gold = max(0, int(self.current_gold) - 2)
+                                                            self.state.update_hud(gold=self.current_gold)
                                                         self._record_stage2_reroll_if_applicable()
                                                         self._refresh_step_guide()
                                         elif self.auto_roll and self.current_gold is not None:
                                             if self.current_gold > self.cfg.eco_threshold and self.controller.can_act():
                                                 if self.controller.press_roll(win.get("roll_btn_pt")):
                                                     last_roll_ts = now
+                                                    cached_hud_snap = None
+                                                    self._invalidate_hud_roi_thumb("gold")
+                                                    self.current_gold = max(0, int(self.current_gold) - 2)
+                                                    self.state.update_hud(gold=self.current_gold)
                                                     self._record_stage2_reroll_if_applicable()
                                                     self._refresh_step_guide()
 
@@ -4738,19 +5192,12 @@ class BotRunner(QObject):
                         and cur_phase_lt != "carousel"
                         and self.cfg.show_pool_hud
                         and not (self.auto_running and self.agent_autoplay_enabled and not self.safe_mode)
-                        and (now - last_shop_badge_scan) >= 0.65
+                        and (now - last_shop_badge_scan) >= 0.22
                     ):
                         last_shop_badge_scan = now
-                        shop_rect, _slots, _grect = self._get_active_shop_and_gold_rects(win)
                         cap_ts_shop = time.time()
-                        shop_bgr = grab_region_bgr(shop_rect, reject_black=True)
-                        if shop_bgr is not None and not ShopTemplateScanner.is_sell_banner(shop_bgr):
-                            hits = self.shop_scanner.scan_shop(
-                                shop_bgr,
-                                target_keys=None,
-                                threshold=self.cfg.match_threshold,
-                                use_nameplate_ocr=True,
-                            )
+                        shop_bgr, hits, sell_ban_lt = self._scan_shop_now(win, force_fresh=False)
+                        if shop_bgr is not None and not sell_ban_lt:
                             curr_keys = [h[0] if h else None for h in hits]
                             cur_stage_shop = str(self.state.stage or "")
                             if not self.auto_running:
@@ -4790,10 +5237,10 @@ class BotRunner(QObject):
                             self.state.update_hud(shop=curr_keys, capture_ts=cap_ts_shop)
 
                     # Scan item bench, HUD OCR, board/bench units & Armory when TFT window is foreground
-                    # Skip full-window capture during Carousel; throttle to 2.2s during Combat unless forced!
+                    # Skip full-window capture during Carousel; responsive 0.70s planning / 1.1s combat with ROI pixel-diff OCR skip!
                     frame_bgr_cache = None
                     frame_bgr_cap_ts = 0.0
-                    full_scan_interval = 2.2 if cur_phase_lt == "combat" else 1.2
+                    full_scan_interval = 1.1 if cur_phase_lt == "combat" else 0.70
                     if (
                         win.get("found")
                         and is_fg
@@ -4814,10 +5261,30 @@ class BotRunner(QObject):
                                 cy0 = max(0, r[1] - win["top"])
                                 return win_bgr[cy0 : cy0 + r[3], cx0 : cx0 + r[2]]
 
-                            # Passive HUD OCR (Stage + Stage 1 Wide Top-Bar fallback, Timer, Gold, Level, XP -> Level cross-check)
+                            # Passive HUD OCR with pixel-diff ROI skip (Stage + Stage 1 Wide Top-Bar fallback, Timer, Gold, Level, XP)
                             prev_stage_lt = str(self.state.stage or "").strip()
-                            st_val = self.ocr.read_stage(_crop(win["stage_rect"]))
-                            if st_val is None:
+                            st_val = None
+                            stage_crop_lt = _crop(win["stage_rect"])
+                            stage_pending_lt = bool(
+                                getattr(self.state, "_pending_stage", None) is not None
+                                or getattr(self.state, "_pending_stage_down", None) is not None
+                            )
+                            if self._hud_roi_changed("stage", stage_crop_lt, force=stage_pending_lt):
+                                st_val = self.ocr.read_stage(stage_crop_lt)
+                                if st_val is None:
+                                    hs = float(win.get("hud_scale") or win.get("scale") or 1.0)
+                                    wide_st_rect = [
+                                        int(win["left"] + win["width"] // 2 - 220 * hs),
+                                        int(win["top"] + 4 * hs),
+                                        int(440 * hs),
+                                        int(40 * hs),
+                                    ]
+                                    wide_crop = _crop(wide_st_rect)
+                                    if wide_crop.size > 0:
+                                        st_val = self.ocr.read_stage(wide_crop)
+                                if st_val is None:
+                                    self._invalidate_hud_roi_thumb("stage")
+                            elif self.state.stage_tuple()[0] <= 1:
                                 hs = float(win.get("hud_scale") or win.get("scale") or 1.0)
                                 wide_st_rect = [
                                     int(win["left"] + win["width"] // 2 - 220 * hs),
@@ -4826,29 +5293,71 @@ class BotRunner(QObject):
                                     int(40 * hs),
                                 ]
                                 wide_crop = _crop(wide_st_rect)
-                                if wide_crop.size > 0:
+                                if wide_crop.size > 0 and self._hud_roi_changed("stage_wide", wide_crop, force=stage_pending_lt):
                                     st_val = self.ocr.read_stage(wide_crop)
+                                    if st_val is None:
+                                        self._invalidate_hud_roi_thumb("stage_wide")
+
                             t_val = None
                             if win.get("timer_rect"):
-                                t_val = self.ocr.read_round_timer(_crop(win["timer_rect"]))
-                                if t_val is not None:
-                                    self._round_timer_s = t_val
-                                    self._round_timer_ts = cap_ts
-                            cxp, mxp = self.ocr.read_xp(_crop(win["xp_rect"]))
+                                timer_crop_lt = _crop(win["timer_rect"])
+                                if self._hud_roi_changed("timer", timer_crop_lt, force=False):
+                                    t_val = self.ocr.read_round_timer(timer_crop_lt)
+                                    if t_val is not None:
+                                        self._round_timer_s = t_val
+                                        self._round_timer_ts = cap_ts
+                                    else:
+                                        self._invalidate_hud_roi_thumb("timer")
+
+                            cxp, mxp = (None, None)
+                            xp_crop_lt = _crop(win["xp_rect"])
+                            xp_pending_lt = bool(getattr(self.state, "_pending_xp_drop", None) is not None)
+                            if self._hud_roi_changed("xp", xp_crop_lt, force=xp_pending_lt):
+                                cxp, mxp = self.ocr.read_xp(xp_crop_lt)
+                                if cxp is None or mxp is None:
+                                    self._invalidate_hud_roi_thumb("xp")
+
                             g_val = None
                             l_val = None
                             if not (self.auto_running and self.agent_autoplay_enabled and not self.safe_mode):
+                                gold_pending_lt = bool(
+                                    getattr(self.state, "_pending_gold_spike", None) is not None
+                                    or getattr(self.state, "_pending_gold_drop", None) is not None
+                                )
                                 if self.cfg.auto_roi_standalone:
-                                    g_val = self.ocr.read_gold_with_coin_anchor(_crop(win["gold_wide_rect"]))
+                                    g_crop_lt = _crop(win["gold_wide_rect"])
+                                    if g_crop_lt is not None and g_crop_lt.size > 0:
+                                        if self._hud_roi_changed("gold", g_crop_lt, force=gold_pending_lt):
+                                            g_val = self.ocr.read_gold_with_coin_anchor(g_crop_lt)
+                                            if g_val is None:
+                                                self._invalidate_hud_roi_thumb("gold")
+                                        elif self.current_gold is not None and self._last_gold_ok_ts > 0.0:
+                                            self._last_gold_ok_ts = cap_ts
                                 else:
                                     _sr_m, _sl_m, g_rect_m = self._get_active_shop_and_gold_rects(win)
                                     g_crop_m = _crop(g_rect_m)
                                     if g_crop_m.size > 0:
-                                        g_val = self.ocr.read_gold(g_crop_m)
+                                        if self._hud_roi_changed("gold", g_crop_m, force=gold_pending_lt):
+                                            g_val = self.ocr.read_gold(g_crop_m)
+                                            if g_val is None:
+                                                self._invalidate_hud_roi_thumb("gold")
+                                        elif self.current_gold is not None and self._last_gold_ok_ts > 0.0:
+                                            self._last_gold_ok_ts = cap_ts
                                     else:
                                         g_img_m = grab_region_bgr(g_rect_m, reject_black=True)
-                                        g_val = self.ocr.read_gold(g_img_m) if g_img_m is not None else None
-                                l_val = self.ocr.read_level(_crop(win["level_rect"]))
+                                        if g_img_m is not None and g_img_m.size > 0:
+                                            if self._hud_roi_changed("gold", g_img_m, force=gold_pending_lt):
+                                                g_val = self.ocr.read_gold(g_img_m)
+                                                if g_val is None:
+                                                    self._invalidate_hud_roi_thumb("gold")
+                                            elif self.current_gold is not None and self._last_gold_ok_ts > 0.0:
+                                                self._last_gold_ok_ts = cap_ts
+                                lvl_crop_lt = _crop(win["level_rect"])
+                                lvl_pending_lt = bool(getattr(self.state, "_pending_level", None) is not None)
+                                if self._hud_roi_changed("level", lvl_crop_lt, force=lvl_pending_lt):
+                                    l_val = self.ocr.read_level(lvl_crop_lt)
+                                    if l_val is None:
+                                        self._invalidate_hud_roi_thumb("level")
                                 if g_val is not None:
                                     self.current_gold = g_val
                                     self._last_gold_ok_ts = cap_ts

@@ -498,7 +498,7 @@ def simulate_one_match(
         if executor.camera_away:
             metrics.camera_stuck_rounds += 1
 
-        # Combat phase (3 ticks): verify ZERO planning-only leaks & ZERO combat scout flicker
+        # Combat phase (3 ticks): verify ZERO planning-only leaks & ZERO combat scout flicker while supporting safe combat rolling/buying
         state.update_hud(in_combat=True)
         for _ct in range(3):
             c_acts = planner.plan(
@@ -515,7 +515,19 @@ def simulate_one_match(
                 break
             if c_chosen.action_type in PLANNING_ONLY_ACTIONS:
                 metrics.combat_leaks += 1
-            executor.step(c_chosen, win, phase="combat", require_foreground=False)
+            c_res = executor.step(c_chosen, win, phase="combat", require_foreground=False)
+            if c_res.status == "executed":
+                if c_chosen.action_type == ActionType.ROLL_SHOP:
+                    state.update_hud(shop=_roll_shop(rng, db, level))
+                    gold = state.gold
+                elif c_chosen.action_type in (ActionType.BUY_SHOP, ActionType.SELL_BENCH, ActionType.BUY_XP):
+                    if c_chosen.action_type == ActionType.BUY_XP:
+                        cur_xp += 4
+                        while level < 10 and cur_xp >= XP_CAPS[level]:
+                            cur_xp -= XP_CAPS[level]
+                            level += 1
+                        state.update_hud(level=level, cur_xp=cur_xp, max_xp=XP_CAPS[level])
+                    gold = state.gold
 
     metrics.comp_title = active_comp.title
     metrics.play_style = active_comp.play_style
