@@ -94,6 +94,8 @@ class UnlockMission:
     required_rolls: int = 0
     min_gold: int = 0
     urgent: bool = False
+    max_stage: Optional[Tuple[int, int]] = None
+    bridge_deficit: int = 0
 
     def to_ui_dict(self) -> Dict[str, Any]:
         return {
@@ -111,6 +113,8 @@ class UnlockMission:
             "required_rolls": int(self.required_rolls),
             "min_gold": int(self.min_gold),
             "urgent": bool(self.urgent),
+            "max_stage": list(self.max_stage) if self.max_stage is not None else None,
+            "bridge_deficit": int(self.bridge_deficit),
         }
 
 
@@ -799,6 +803,8 @@ class StageGuidePlanner:
                         required_rolls=required_rolls,
                         min_gold=min_gold,
                         urgent=False,
+                        max_stage=max_stage,
+                        bridge_deficit=0,
                     )
                 )
                 continue
@@ -806,6 +812,7 @@ class StageGuidePlanner:
             urgent = False
             progress_text = ""
             mission_bridges: List[str] = list(inferred_bridges)
+            bridge_deficit = 0
             in_min_window = (min_stage is None or stage_tuple >= min_stage or cur_lvl >= max(min_level, 7))
             past_max_window = (max_stage is not None and stage_tuple > max_stage)
 
@@ -854,14 +861,25 @@ class StageGuidePlanner:
                 owned_in_group = (board_keys | bench_keys) & pool_set
                 fielded = len(board_keys & pool_set)
                 deficit = max(0, req_cnt - len(owned_in_group))
+                bridge_deficit = deficit
                 progress_text = f"Đang kẹp {fielded}/{req_cnt} tướng cầu nối"
                 urgent = (not past_max_window) and (fielded < req_cnt)
                 if not past_max_window or stage_tuple <= (3, 5):
+                    owned_core_in_group = {c for c in owned_in_group if c in comp_core_set}
+                    needed_bridge_slots = max(0, req_cnt - len(owned_core_in_group))
                     owned_bridges = [
                         bc
                         for bc in inferred_bridges
                         if bc not in comp_core_set and bc in owned_in_group
                     ]
+                    owned_bridges.sort(
+                        key=lambda bc: (
+                            0 if bc in board_keys else 1,
+                            -max_star_total.get(bc, 1),
+                            self._champ_cost(bc),
+                            inferred_bridges.index(bc),
+                        )
+                    )
                     if deficit > 0:
                         missing_bridges = [
                             bc
@@ -871,8 +889,8 @@ class StageGuidePlanner:
                         missing_bridges.sort(key=lambda bc: (self._champ_cost(bc), inferred_bridges.index(bc)))
                         mission_bridges = owned_bridges + missing_bridges
                     else:
-                        # Keep owned bridge(s) active so FSM fields & protects 1 copy (no Buy->Sell loop) without buying extra bridges
-                        mission_bridges = owned_bridges
+                        # Cap to minimal needed bridge units once deficit == 0 so surplus extra bridges on bench can be sold!
+                        mission_bridges = owned_bridges[:needed_bridge_slots]
                     for bc in mission_bridges:
                         if bc not in bridge_champs_active:
                             bridge_champs_active.append(bc)
@@ -885,14 +903,25 @@ class StageGuidePlanner:
                 owned_pool = (board_keys | bench_keys) & pool_set
                 cur_u = len(board_keys & pool_set)
                 deficit = max(0, req_u - len(owned_pool))
+                bridge_deficit = deficit
                 progress_text = f"{cur_u}/{req_u} tướng kích mốc"
                 if in_min_window and not past_max_window:
                     urgent = cur_u < req_u
+                    owned_core_in_pool = {c for c in owned_pool if c in comp_core_set}
+                    needed_bridge_slots = max(0, req_u - len(owned_core_in_pool))
                     owned_bridges = [
                         bc
                         for bc in inferred_bridges
                         if bc not in comp_core_set and bc in owned_pool
                     ]
+                    owned_bridges.sort(
+                        key=lambda bc: (
+                            0 if bc in board_keys else 1,
+                            -max_star_total.get(bc, 1),
+                            self._champ_cost(bc),
+                            inferred_bridges.index(bc),
+                        )
+                    )
                     if deficit > 0:
                         missing_bridges = [
                             bc
@@ -902,8 +931,9 @@ class StageGuidePlanner:
                         missing_bridges.sort(key=lambda bc: (self._champ_cost(bc), inferred_bridges.index(bc)))
                         mission_bridges = owned_bridges + missing_bridges
                     else:
-                        # Keep owned non-core trait bridge(s) active so FSM fields & protects 1 copy (no Buy->Sell loop, keeps surplus cleanup alive)
-                        mission_bridges = owned_bridges
+                        # M13: Once deficit == 0, protect ONLY the minimal needed bridge unit(s) fulfilling the trait count
+                        # (preferring already-fielded / higher-star / cheaper bridges) so surplus extra bridges on bench are freed!
+                        mission_bridges = owned_bridges[:needed_bridge_slots]
                     for bc in mission_bridges:
                         if bc not in bridge_champs_active:
                             bridge_champs_active.append(bc)
@@ -947,6 +977,8 @@ class StageGuidePlanner:
                     required_rolls=required_rolls,
                     min_gold=min_gold,
                     urgent=urgent,
+                    max_stage=max_stage,
+                    bridge_deficit=bridge_deficit,
                 )
             )
 
@@ -1108,7 +1140,7 @@ class StageGuidePlanner:
             comp, bp, dual_roll_levels, copies_total, missed_seraphine, cur_lvl=cur_lvl
         )
 
-        # Evaluate 3★ / stabilization progress
+        # Evaluate 3★ / stabilization progress (synchronized 1:1 with planners.is_board_stabilized — M10)
         total_3stars = sum(1 for st_v in max_star_total.values() if st_v >= 3)
         all_mandatory_hit = bool(mandatory_3stars) and all(
             max_star_total.get(ck, 0) >= 3 for ck in mandatory_3stars
@@ -1118,6 +1150,23 @@ class StageGuidePlanner:
             roll_core_stabilized = bool(
                 all_mandatory_hit and total_3stars >= required_3star_cnt
             )
+            # Stage 5 low-HP (hp <= 28) escape valves matching is_board_stabilized() for 431005 & 431000
+            if (
+                (comp_id == "431005" or (bp is not None and bool(bp.get("require_superstar_4x3star", False))))
+                and not roll_core_stabilized
+                and hp <= 28
+                and s_num >= 5
+                and total_3stars >= 3
+            ):
+                roll_core_stabilized = True
+            if (
+                comp_id == "431000"
+                and not roll_core_stabilized
+                and hp <= 28
+                and s_num >= 5
+                and total_3stars >= 2
+            ):
+                roll_core_stabilized = True
             if (
                 comp_id == "431000"
                 and not roll_core_stabilized
@@ -1131,13 +1180,78 @@ class StageGuidePlanner:
                 roll_core_stabilized = True
             if is_dual_roll and bp is not None and bp.get("lvl6_3stars"):
                 lvl6_stars = _dedup_keys(bp["lvl6_3stars"])
-                tier1_3stars_done = bool(lvl6_stars) and all(max_star_total.get(c, 0) >= 3 for c in lvl6_stars)
+                # Match 431010 is_board_stabilized(): Lv6->7 at >= 4-5 when primary carry (qiyana) is 3★ even if gragas is 2★
+                tier1_3stars_done = bool(lvl6_stars) and (
+                    all(max_star_total.get(c, 0) >= 3 for c in lvl6_stars)
+                    or (max_star_total.get(lvl6_stars[0], 0) >= 3 and stage_tuple >= (4, 5))
+                )
             else:
                 tier1_3stars_done = roll_core_stabilized
+            if is_dual_roll and cur_lvl >= secondary_roll_lvl and not roll_core_stabilized:
+                if stage_tuple >= (5, 5) or hp <= 30:
+                    roll_core_stabilized = True
+                elif bp is not None and bp.get("lvl7_3stars"):
+                    lvl7_stars = _dedup_keys(bp["lvl7_3stars"])
+                    if lvl7_stars:
+                        lv7_main = lvl7_stars[0]
+                        lv7_opt = lvl7_stars[1] if len(lvl7_stars) > 1 else ""
+                        if max_star_total.get(lv7_main, 0) >= 3 and not (
+                            lv7_opt and copies_total.get(lv7_opt, 0) >= 6 and max_star_total.get(lv7_opt, 0) < 3
+                        ):
+                            roll_core_stabilized = True
         else:
-            core_for_stab = _dedup_keys(comp.champs)[:6]
-            two_star_cnt = sum(1 for ck in core_for_stab if board_max_star.get(ck, 0) >= 2)
-            roll_core_stabilized = cur_lvl >= primary_roll_lvl and two_star_cnt >= 2
+            # Fast 8 / Fast 9 stabilization aligned with is_board_stabilized(): carries_2star + board_2star_ratio + hp >= 42
+            raw_b_stab = st.get("board") or {}
+            b_vals_stab = (
+                list(raw_b_stab.values())
+                if isinstance(raw_b_stab, dict)
+                else (list(raw_b_stab) if isinstance(raw_b_stab, list) else [])
+            )
+            if b_vals_stab:
+                b_2s_cnt = 0
+                for u_b in b_vals_stab:
+                    st_b = int(
+                        (u_b.get("star") or u_b.get("tier") or 1)
+                        if isinstance(u_b, dict)
+                        else (getattr(u_b, "star", 1) or 1)
+                    )
+                    if st_b >= 2:
+                        b_2s_cnt += 1
+                board_2star_ratio = b_2s_cnt / float(len(b_vals_stab))
+            else:
+                board_2star_ratio = 0.0
+
+            comp_champs_src = _dedup_keys(target_champs or comp.champs)
+            ps_low = (play_style or "Fast 8").lower()
+            item_carry_keys = _dedup_keys((comp.items or {}).keys())
+            if cur_lvl == 8 and "9" not in ps_low:
+                item_carry_keys.sort(
+                    key=lambda ck: (1 if self._champ_cost(ck) <= 4 else 0, self._champ_cost(ck)),
+                    reverse=True,
+                )
+            else:
+                item_carry_keys.sort(key=self._champ_cost, reverse=True)
+            core_carries = item_carry_keys[:2]
+            if len(core_carries) < 2:
+                cand_le4 = [ck for ck in comp_champs_src if ck not in core_carries and self._champ_cost(ck) <= 4]
+                cand_le4.sort(key=self._champ_cost, reverse=True)
+                for ck in cand_le4:
+                    core_carries.append(ck)
+                    if len(core_carries) >= 2:
+                        break
+            if not core_carries:
+                core_carries = sorted(comp_champs_src, key=self._champ_cost, reverse=True)[:2]
+
+            carries_2star = sum(1 for ck in core_carries if board_max_star.get(ck, 0) >= 2)
+            target_set_stab = set(comp_champs_src)
+            on_board_targets = len(board_keys & target_set_stab)
+            target_cov = on_board_targets / float(max(1, min(len(target_set_stab), cur_lvl)))
+            hp_ok = hp >= 42
+            power_ok = (
+                (carries_2star >= 2 and board_2star_ratio >= 0.625)
+                or (carries_2star >= 1 and board_2star_ratio >= 0.625 and target_cov >= 0.70)
+            )
+            roll_core_stabilized = bool(cur_lvl >= primary_roll_lvl and hp_ok and power_ok)
             tier1_3stars_done = roll_core_stabilized
 
         # Determine exact 4-Stage Phase & Vietnamese label
@@ -1219,7 +1333,7 @@ class StageGuidePlanner:
             target_level_timing = f"Lv{target_level} @ {_fmt_stage_tuple(t_st)}" if t_st else f"Lv{target_level}"
         elif cur_lvl == primary_roll_lvl:
             if is_dual_roll:
-                if tier1_3stars_done or stage_tuple >= level_timings.get(secondary_roll_lvl, (4, 5)):
+                if tier1_3stars_done:
                     target_level = secondary_roll_lvl
                     t_st = level_timings.get(secondary_roll_lvl)
                     target_level_timing = f"Lv{target_level} @ {_fmt_stage_tuple(t_st)}" if t_st else f"Lv{target_level}"

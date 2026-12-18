@@ -1,4 +1,4 @@
-"""22 Typed Symbolic TFT Computer-Use Actions + Pre-Execution Invariant Validator."""
+"""26 Typed Symbolic TFT Computer-Use Actions + Pre-Execution Invariant Validator."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ..data.game_constants import (
     BASE_COMPONENTS_VI,
+    CRAFT_RECIPES,
     ITEM_TO_RECIPE,
     is_non_equippable_special_item,
     normalize_champ_key,
@@ -54,7 +55,7 @@ class ActionType(str, Enum):
     INSPECT_UNIT = "inspect_unit"
     CLOSE_INSPECT = "close_inspect"
 
-    # Items, Consumables & Armory (6)
+    # Items, Consumables & Armory (7)
     EQUIP_ITEM = "equip_item"
     CRAFT_BIS_PAIR = "craft_bis_pair"
     USE_MAGNETIC_REMOVER = "use_magnetic_remover"
@@ -63,7 +64,7 @@ class ActionType(str, Enum):
     OPEN_ANVIL = "open_anvil"
     PICK_ARMORY = "pick_armory"
 
-    # Augments, Carousel, Loot, Camera & VLM SoM (6)
+    # Augments, Carousel, Loot, Camera & VLM SoM (7)
     PICK_AUGMENT = "pick_augment"
     REROLL_AUGMENT = "reroll_augment"
     CAROUSEL_MOVE = "carousel_move"
@@ -297,7 +298,13 @@ class ActionInvariantValidator:
                     if not can_merge:
                         return False, "Hàng chờ đã đầy 9/9 — chỉ cho mua khi đủ ghép lên sao!"
         elif at == ActionType.ROLL_SHOP:
-            if gold < 2 and not bool(p.get("free_roll")):
+            is_free_roll_act = bool(p.get("free_roll"))
+            if not is_free_roll_act and p.get("roll_cost") is not None:
+                try:
+                    is_free_roll_act = int(p.get("roll_cost")) <= 0
+                except (TypeError, ValueError):
+                    pass
+            if gold < 2 and not is_free_roll_act:
                 return False, "Không đủ 2 vàng để Roll"
         elif at == ActionType.BUY_XP:
             if p.get("can_buy_xp") is False:
@@ -358,8 +365,32 @@ class ActionInvariantValidator:
             src_key = f"{r},{c}"
             if src_key not in board and (bool(board) or p.get("require_tracked", False)):
                 return False, f"Ô sân ({r},{c}) trống — không có tướng để rút về Bench"
-            if str(b_idx_int) not in bench and len(bench) >= 9:
+            b_key = str(b_idx_int)
+            if b_key not in bench and len(bench) >= 9:
                 return False, "Hàng chờ đã đầy 9/9 — không thể rút tướng về Bench"
+            # L14: Bench-swap safety — verify identity_verified on both units & guard 2-slot units (e.g. baronnashor)
+            if b_key in bench:
+                src_u_bf = board.get(src_key)
+                dst_u_bf = bench.get(b_key)
+                if src_u_bf is not None and (
+                    str(src_u_bf.get("key") or "").strip().lower() in ("", "unknown")
+                    or src_u_bf.get("identity_verified", True) is False
+                ):
+                    return False, f"Ô sân ({r},{c}) có tướng chưa xác minh danh tính — cấm hoán đổi với Bench!"
+                if dst_u_bf is not None and (
+                    str(dst_u_bf.get("key") or "").strip().lower() in ("", "unknown")
+                    or dst_u_bf.get("identity_verified", True) is False
+                ):
+                    return False, f"Ô hàng chờ #{b_idx_int + 1} có tướng chưa xác minh danh tính — cấm hoán đổi với sân!"
+                golden_dragon = bool(p.get("golden_dragon"))
+                used_slots = sum(ActionInvariantValidator._unit_slots(bu, golden_dragon) for bu in board.values())
+                src_slots = ActionInvariantValidator._unit_slots(src_u_bf, golden_dragon) if src_u_bf is not None else 1
+                dst_slots = ActionInvariantValidator._unit_slots(dst_u_bf, golden_dragon) if dst_u_bf is not None else 1
+                if dst_slots > src_slots and (used_slots - src_slots + dst_slots) > max_board_size:
+                    return False, (
+                        f"Không đủ slot trên sân để hoán đổi tướng {dst_slots}-ô từ Bench #{b_idx_int + 1} "
+                        f"({used_slots - src_slots + dst_slots}/{max_board_size})"
+                    )
         elif at == ActionType.SWAP_BOARD_UNITS:
             sr, sc = int(p.get("src_row", -1)), int(p.get("src_col", -1))
             dr, dc = int(p.get("dst_row", -1)), int(p.get("dst_col", -1))
@@ -517,6 +548,22 @@ class ActionInvariantValidator:
                         return False, f"Tướng ({u.get('key')}) đã có trang bị duy nhất ({base_eq}) — không thể lắp trùng!"
                     if ik_eq and "emblem" in ik_eq and (ik_eq in u_items_norm or base_eq in u_bases):
                         return False, f"Tướng ({u.get('key')}) đã mang Ấn ({ik_eq}) — không thể lắp trùng!"
+                    # M14: Defense-in-depth combine guard — compute resulting CRAFT_RECIPES item when equipping a base component onto a loose component
+                    if ik_eq in BASE_COMPONENTS_VI:
+                        for lc in u_items_norm:
+                            if lc not in BASE_COMPONENTS_VI:
+                                continue
+                            pair_sorted = (ik_eq, lc) if ik_eq <= lc else (lc, ik_eq)
+                            rec = CRAFT_RECIPES.get(pair_sorted) or CRAFT_RECIPES.get((ik_eq, lc)) or CRAFT_RECIPES.get((lc, ik_eq))
+                            if rec:
+                                combined_ik = normalize_item_key(str(rec[0]))
+                                combined_base = ActionInvariantValidator._base_item_key(combined_ik)
+                                if combined_base and combined_base in UNIQUE_PER_CHAMP_ITEMS and combined_base in u_bases:
+                                    return False, f"Ghép {ik_eq}+{lc} tạo trang bị duy nhất ({combined_base}) bị trùng trên {u.get('key')}!"
+                                if combined_ik and "emblem" in combined_ik and (combined_ik in u_items_norm or combined_base in u_bases):
+                                    return False, f"Ghép {ik_eq}+{lc} tạo Ấn ({combined_ik}) bị trùng trên {u.get('key')}!"
+                                if combined_ik == "thiefsgloves" and len(u_items_norm) > 1:
+                                    return False, "Găng Đạo Tặc chỉ ghép được trên tướng chưa có trang bị khác!"
                     if len(u_items_norm) >= 3:
                         can_combine = (
                             ik_eq in BASE_COMPONENTS_VI
@@ -568,6 +615,10 @@ class ActionInvariantValidator:
                     return False, "Tướng đã đeo Găng Đạo Tặc — không thể ghép thêm trang bị!"
                 if ik_craft in ("thiefsgloves", "thiefsglovesradiant") and u_items_norm:
                     return False, "Găng Đạo Tặc chỉ lắp được lên tướng chưa có trang bị nào (0/3 đồ)!"
+                # M14: Reject CRAFT_BIS_PAIR if target unit already holds a stray loose base component (drag #1 would fuse into the wrong item!)
+                stray_loose = [x for x in u_items_norm if x in BASE_COMPONENTS_VI]
+                if stray_loose:
+                    return False, f"Tướng ({u.get('key')}) đang cầm mảnh lẻ ({stray_loose[0]}) — cấm ghép cặp đồ tránh ghép nhầm!"
                 base_craft = ActionInvariantValidator._base_item_key(ik_craft)
                 u_bases = [ActionInvariantValidator._base_item_key(x) for x in u_items_norm]
                 if base_craft and base_craft in UNIQUE_PER_CHAMP_ITEMS and base_craft in u_bases:
@@ -601,7 +652,7 @@ class ActionInvariantValidator:
             if len(items) + n_held > 10:
                 return False, f"Kho đồ không đủ chỗ trống ({len(items)}/10) để gỡ {n_held} món!"
 
-        # 6) Duplicator tier legality & 9/9 bench merge guard (Small <=2g, Lesser <=3g, Large 1-5g)
+        # 6) Duplicator tier legality, board identity_verified guard [C7] & 9/9 bench merge guard (Small <=2g, Lesser <=3g, Large 1-5g)
         elif at == ActionType.USE_DUPLICATOR:
             if "slot_idx" in p and not (0 <= int(p.get("slot_idx", -1)) <= 9):
                 return False, f"Ô kho đồ không hợp lệ: {p.get('slot_idx')}"
@@ -611,14 +662,30 @@ class ActionInvariantValidator:
                 return False, f"Máy Nhân Bản Cỡ Bé chỉ dùng cho tướng ≤2v (tướng {unit_cost}v)!"
             if "lesser" in dup_key and unit_cost > 3:
                 return False, f"Máy Nhân Bản Thường chỉ dùng cho tướng ≤3v (tướng {unit_cost}v)!"
+            zone_dup = str(p.get("zone", "board"))
+            loc_dup = p.get("loc")
+            u_dup = (
+                ActionInvariantValidator._lookup_unit(board, bench, zone_dup, loc_dup)
+                if loc_dup is not None
+                else None
+            )
+            if zone_dup == "board" and loc_dup is not None and bool(board):
+                if (
+                    u_dup is None
+                    or str(u_dup.get("key") or "").strip().lower() in ("", "unknown")
+                    or u_dup.get("identity_verified", True) is False
+                ):
+                    return False, f"Ô sân ({loc_dup}) trống hoặc chưa xác minh danh tính — cấm dùng Máy Nhân Bản!"
             if len(bench) >= 9:
                 ck_dup = normalize_champ_key(str(p.get("champ_key") or ""))
-                if not ck_dup and p.get("loc") is not None:
-                    u_dup = ActionInvariantValidator._lookup_unit(board, bench, p.get("zone", "board"), p.get("loc"))
-                    if u_dup:
-                        ck_dup = normalize_champ_key(str(u_dup.get("key") or ""))
-                c1, c2 = ActionInvariantValidator._count_copies(board, bench, ck_dup)
-                if not ((c1 >= 2) or (c2 >= 2 and c1 >= 2)):
+                if not ck_dup and u_dup is not None:
+                    ck_dup = normalize_champ_key(str(u_dup.get("key") or ""))
+                # Duplicator spawns a 1★ copy; both 2★ merge (c1 >= 2) and 3★ merge (c2 >= 2 and c1 >= 2) require c1 >= 2
+                if phase_norm != "planning":
+                    c1, _c2 = ActionInvariantValidator._count_copies({}, bench, ck_dup)
+                else:
+                    c1, _c2 = ActionInvariantValidator._count_copies(board, bench, ck_dup)
+                if c1 < 2:
                     return False, "Hàng chờ đã đầy 9/9 — Máy Nhân Bản chỉ dùng được khi đủ ghép sao tức thì!"
 
         # 7) Augment / Armory bounds & Augment Reroll safety guards

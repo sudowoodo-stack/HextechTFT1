@@ -30,14 +30,37 @@ except ImportError:
         return None
 from ..engine.bot_runner import BotRunner
 from ..theme import COST_COLORS, apply_win32_acrylic_blur, make_svg_icon, set_win32_click_through
+from .tier_s_ui_helpers import (
+    extract_unlock_text,
+    fmt_rate_pct,
+    get_tier_s_rank,
+    is_tier_s_comp,
+    order_teams_tier_s_first,
+)
+
+_is_tier_s_comp = is_tier_s_comp
+_get_tier_s_rank = get_tier_s_rank
+_order_teams_tier_s_first = order_teams_tier_s_first
+_extract_unlock_text = extract_unlock_text
+_fmt_rate_pct = fmt_rate_pct
+
+if sys.platform == "win32":
+    try:
+        _USER32 = ctypes.WinDLL("user32", use_last_error=True)
+        _USER32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+        _USER32.GetAsyncKeyState.restype = ctypes.c_short
+    except Exception:
+        _USER32 = None
+else:
+    _USER32 = None
 
 
 def _is_alt_held() -> bool:
     """Return True while the user is physically holding the Alt key (VK_MENU = 0x12)."""
-    if sys.platform != "win32":
+    if sys.platform != "win32" or _USER32 is None:
         return False
     try:
-        return bool(ctypes.windll.user32.GetAsyncKeyState(0x12) & 0x8000)
+        return bool(_USER32.GetAsyncKeyState(0x12) & 0x8000)
     except Exception:
         return False
 
@@ -69,44 +92,6 @@ _UNLOCK_PILL_DONE_QSS = (
 )
 
 
-def _is_tier_s_comp(comp: Optional[MetaComp]) -> bool:
-    if comp is None:
-        return False
-    return bool(getattr(comp, "is_tier_s_pinned", False) or getattr(comp, "tier", "") == "S")
-
-
-def _get_tier_s_rank(comp: MetaComp, fallback_rank: int) -> int:
-    bp = getattr(comp, "build_path", None) or getattr(comp, "build_plan", None)
-    for src in (comp, bp):
-        if src is None:
-            continue
-        for attr in ("tier_s_rank", "pin_rank", "s_rank", "rank"):
-            raw = src.get(attr) if isinstance(src, dict) else getattr(src, attr, None)
-            if raw is not None and not isinstance(raw, bool):
-                try:
-                    val = int(raw)
-                    if val > 0:
-                        return val
-                except (TypeError, ValueError):
-                    pass
-    return max(1, int(fallback_rank))
-
-
-def _order_teams_tier_s_first(teams: List[MetaComp]) -> List[MetaComp]:
-    pinned: List[Tuple[int, int, MetaComp]] = []
-    tier_s_meta: List[Tuple[int, MetaComp]] = []
-    rest: List[MetaComp] = []
-    for idx, comp in enumerate(teams):
-        if getattr(comp, "is_tier_s_pinned", False):
-            pinned.append((_get_tier_s_rank(comp, 90 + idx), idx, comp))
-        elif getattr(comp, "tier", "") == "S" and getattr(comp, "source", "") not in ("riot_ingame", "yaml", "code"):
-            tier_s_meta.append((idx, comp))
-        else:
-            rest.append(comp)
-    pinned.sort(key=lambda item: (item[0], item[1]))
-    return [c for _, _, c in pinned] + [c for _, c in tier_s_meta] + rest
-
-
 def _comps_equal(a: Optional[MetaComp], b: Optional[MetaComp]) -> bool:
     if a is None or b is None:
         return False
@@ -117,66 +102,6 @@ def _comps_equal(a: Optional[MetaComp], b: Optional[MetaComp]) -> bool:
     if ack and bck:
         return ack == bck and getattr(a, "source", "") == getattr(b, "source", "")
     return str(getattr(a, "title", "")) == str(getattr(b, "title", ""))
-
-
-def _extract_unlock_text(comp: Optional[MetaComp], compact: bool = False) -> str:
-    if comp is None:
-        return ""
-    bp = (
-        getattr(comp, "build_path", None)
-        or getattr(comp, "build_plan", None)
-        or getattr(comp, "comp_build_path", None)
-    )
-    tier_bp = get_tier_s_blueprint(comp)
-    for src in (comp, bp, tier_bp):
-        if src is None:
-            continue
-        for attr in ("unlock_badge_vi", "unlock_rule_vi", "unlock_rule", "unlock_summary", "unlock_mission_vi", "unlock_mission", "unlock_vi", "unlock_tip"):
-            raw = src.get(attr) if isinstance(src, dict) else getattr(src, attr, None)
-            if isinstance(raw, str) and raw.strip():
-                return raw.strip()
-        missions = src.get("unlock_missions") if isinstance(src, dict) else getattr(src, "unlock_missions", None)
-        if isinstance(missions, (list, tuple)) and missions:
-            for m in missions[:1]:
-                if isinstance(m, str) and m.strip():
-                    return m.strip()
-                if isinstance(m, dict):
-                    ch = str(m.get("champ_name") or m.get("champ") or "").strip().title()
-                    if compact:
-                        m_type = str(m.get("type") or "")
-                        if m_type == "stage2_rerolls":
-                            req = int(m.get("required_rolls") or 4)
-                            return f"{ch}: 0/{req} roll <2-4" if ch else f"0/{req} roll <2-4"
-                        if m_type == "equip_trait_items":
-                            mi = int(m.get("min_items") or 2)
-                            return f"{ch}: {mi} đồ Beach Pop" if ch else f"{mi} đồ Beach Pop"
-                        if m_type == "field_trait_count":
-                            mu = int(m.get("min_unique") or 3)
-                            return f"{ch}: {mu} K/DA·Ngoại Đạo" if ch else f"{mu} K/DA·Ngoại Đạo"
-                    txt = str(
-                        m.get("badge_vi")
-                        or m.get("desc_vi")
-                        or m.get("summary_vi")
-                        or m.get("rule_vi")
-                        or m.get("condition_vi")
-                        or m.get("text")
-                        or ""
-                    ).strip()
-                    if txt:
-                        return f"{ch}: {txt}" if ch and ch.lower() not in txt.lower() else txt
-                else:
-                    txt = str(
-                        getattr(m, "badge_vi", "")
-                        or getattr(m, "desc_vi", "")
-                        or getattr(m, "summary_vi", "")
-                        or getattr(m, "rule_vi", "")
-                        or getattr(m, "condition_vi", "")
-                        or ""
-                    ).strip()
-                    ch = str(getattr(m, "champ_name", "") or getattr(m, "champ", "") or "").strip().title()
-                    if txt:
-                        return f"{ch}: {txt}" if ch and ch.lower() not in txt.lower() else txt
-    return ""
 
 
 def _normalize_stage_badge(raw_phase: Any, raw_idx: Any = None) -> str:
@@ -255,6 +180,7 @@ class FloatingLiquidOverlay(QWidget):
         self._current_y: float = 0.0
         self._target_y: float = 0.0
         self._click_through_active: bool = False
+        self._runner_signals_disconnected: bool = False
 
         self.setWindowTitle("HextechTFT")
         self.setWindowFlags(
@@ -270,21 +196,19 @@ class FloatingLiquidOverlay(QWidget):
         # Position at saved X clamped into current virtual desktop (or centered on primary if unset / monitor unplugged)
         primary = QGuiApplication.primaryScreen()
         scr = primary.geometry() if primary is not None else QRect(0, 0, 1920, 1080)
-        vg = primary.virtualGeometry() if primary is not None else scr
+        vg = self._virtual_bounds_rect()
         default_x = scr.x() + max(0, (scr.width() - self.width()) // 2)
         if cfg.overlay_x == -1:
-            x = default_x
+            x = self._clamp_overlay_x(default_x)
         else:
-            vg_min_x = vg.x()
-            vg_max_x = vg.x() + max(0, vg.width() - self.width())
             if cfg.overlay_x + self.width() <= vg.x() or cfg.overlay_x >= vg.x() + vg.width():
-                x = default_x
+                x = self._clamp_overlay_x(default_x)
             else:
-                x = max(vg_min_x, min(vg_max_x, cfg.overlay_x))
+                x = self._clamp_overlay_x(cfg.overlay_x)
         target_scr = QGuiApplication.screenAt(QPoint(x + self.width() // 2, scr.y() + 20)) or primary
         t_geo = target_scr.geometry() if target_scr is not None else scr
         if target_scr is None or not vg.contains(QPoint(x + self.width() // 2, t_geo.y() + 20)):
-            x = max(scr.x(), min(scr.x() + max(0, scr.width() - self.width()), default_x))
+            x = self._clamp_overlay_x(default_x)
             t_geo = scr
         self._target_y = float(t_geo.y()) if self.pinned else float(t_geo.y() - self.height() + 14)
         self._current_y = self._target_y
@@ -313,6 +237,9 @@ class FloatingLiquidOverlay(QWidget):
 
     def showEvent(self, ev) -> None:
         super().showEvent(ev)
+        clamped_x = self._clamp_overlay_x(self.x())
+        if clamped_x != self.x():
+            self.move(clamped_x, self.y())
         hwnd = int(self.winId())
         want_ct = self._should_click_through()
         apply_win32_acrylic_blur(hwnd, no_activate=True, click_through=want_ct)
@@ -335,6 +262,25 @@ class FloatingLiquidOverlay(QWidget):
             self._anim_timer.stop()
         super().hideEvent(ev)
 
+    def closeEvent(self, ev) -> None:
+        if self._hover_timer.isActive():
+            self._hover_timer.stop()
+        if self._anim_timer.isActive():
+            self._anim_timer.stop()
+        if not self._runner_signals_disconnected:
+            self._runner_signals_disconnected = True
+            for sig_name, slot in (
+                ("s_tier_signal", self._on_s_tier_suggestions),
+                ("step_guide_signal", self.update_step_guide),
+            ):
+                sig = getattr(self.runner, sig_name, None)
+                if sig is not None:
+                    try:
+                        sig.disconnect(slot)
+                    except (RuntimeError, TypeError):
+                        pass
+        super().closeEvent(ev)
+
     def set_foreground_state(self, is_tft_fg: bool, is_app_fg: bool, dnd_mode: bool) -> None:
         """Suppress overlay completely (0% CPU, zero slide-down) when user works outside TFT/App in DND mode."""
         self.dnd_mode = bool(dnd_mode)
@@ -354,7 +300,8 @@ class FloatingLiquidOverlay(QWidget):
             if not self.isVisible():
                 self.show()
             if self.isVisible():
-                self._hover_timer.setInterval(250 if self.pinned else 25)
+                live_auto = self._is_live_autoplay_active()
+                self._hover_timer.setInterval(250 if (self.pinned and not live_auto) else 25)
                 if not self._hover_timer.isActive():
                     self._hover_timer.start()
                 if abs(self._target_y - self._current_y) >= 0.8:
@@ -597,9 +544,27 @@ class FloatingLiquidOverlay(QWidget):
         p.drawRoundedRect(QRectF(hx, hy, hw, 4.0), 2.0, 2.0)
 
     # ---- Hover & 60fps Slide Animation ----
+    def _virtual_bounds_rect(self) -> QRect:
+        primary = QGuiApplication.primaryScreen()
+        if primary is not None:
+            vg = primary.virtualGeometry()
+            if not vg.isNull() and vg.width() > 0:
+                return vg
+            ag = primary.availableGeometry()
+            if not ag.isNull() and ag.width() > 0:
+                return ag
+            return primary.geometry()
+        return QRect(0, 0, 1920, 1080)
+
+    def _clamp_overlay_x(self, raw_x: int) -> int:
+        vg = self._virtual_bounds_rect()
+        min_x = vg.x()
+        max_x = vg.x() + max(0, vg.width() - self.width())
+        return max(min_x, min(max_x, int(raw_x)))
+
     def _current_screen_rect(self) -> QRect:
         scr = QGuiApplication.screenAt(self.geometry().center()) or QGuiApplication.primaryScreen()
-        return scr.geometry()
+        return scr.geometry() if scr is not None else QRect(0, 0, 1920, 1080)
 
     def _is_live_autoplay_active(self) -> bool:
         if bool(getattr(self.runner, "safe_mode", True)):
@@ -700,11 +665,12 @@ class FloatingLiquidOverlay(QWidget):
             in_x = self.x() - 20 <= pos.x() <= self.x() + self.width() + 20
             self.expanded = bool(in_x and pos.y() <= scr.y() + self.height() + 24)
             self._target_y = float(scr.y()) if self.expanded else float(scr.y() - self.height() + 14)
-        self._hover_timer.setInterval(250 if self.pinned else 25)
+        live_auto = self._is_live_autoplay_active()
+        self._hover_timer.setInterval(250 if (self.pinned and not live_auto) else 25)
         if abs(self._target_y - self._current_y) >= 0.8 and not self._anim_timer.isActive():
             self._anim_timer.start()
 
-    # Horizontal drag support
+    # Horizontal drag support (clamped to active/virtual screen bounds so overlay can never leave desktop)
     def mousePressEvent(self, ev) -> None:
         if ev.button() == Qt.MouseButton.LeftButton:
             self._dragging = True
@@ -712,13 +678,16 @@ class FloatingLiquidOverlay(QWidget):
 
     def mouseMoveEvent(self, ev) -> None:
         if self._dragging:
-            nx = ev.globalPosition().toPoint().x() - self._drag_offset.x()
+            nx = self._clamp_overlay_x(ev.globalPosition().toPoint().x() - self._drag_offset.x())
             self.move(nx, self.y())
 
     def mouseReleaseEvent(self, ev) -> None:
         if self._dragging:
             self._dragging = False
-            self.cfg.overlay_x = self.x()
+            nx = self._clamp_overlay_x(self.x())
+            if nx != self.x():
+                self.move(nx, self.y())
+            self.cfg.overlay_x = nx
             self.cfg.save()
 
     # ---- Data Updates ----

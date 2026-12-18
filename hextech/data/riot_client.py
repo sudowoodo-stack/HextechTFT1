@@ -156,8 +156,10 @@ def is_tft_process_elevated() -> Optional[bool]:
     return None
 
 
-def check_uipi_elevation_mismatch(tft_hwnd: int = 0) -> Tuple[bool, str]:
+def check_uipi_elevation_mismatch(tft_hwnd: int = 0, safe_mode: bool = False) -> Tuple[bool, str]:
     """Return (mismatch, message) if TFT runs elevated while our app does not."""
+    if safe_mode:
+        return False, "Safe Co-Pilot Mode (bỏ qua kiểm tra UIPI)"
     if is_current_process_admin():
         return False, ""
     if tft_hwnd:
@@ -211,8 +213,8 @@ class RiotClientBridge:
     def is_tft_standalone_running(self) -> bool:
         return is_tft_standalone_running()
 
-    def check_uipi_elevation_mismatch(self, tft_hwnd: int = 0) -> Tuple[bool, str]:
-        return check_uipi_elevation_mismatch(tft_hwnd=tft_hwnd)
+    def check_uipi_elevation_mismatch(self, tft_hwnd: int = 0, safe_mode: bool = False) -> Tuple[bool, str]:
+        return check_uipi_elevation_mismatch(tft_hwnd=tft_hwnd, safe_mode=safe_mode)
 
     def _find_lockfiles(self) -> None:
         with self._lock:

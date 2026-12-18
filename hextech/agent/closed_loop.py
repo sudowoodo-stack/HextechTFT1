@@ -670,7 +670,12 @@ class ClosedLoopExecutor:
                 )
             )
 
-        # 2) Pre-execution invariant check
+        # 2) Pre-execution invariant check (sync combat/planning phase into tracker first)
+        if not self.shadow_only and hasattr(self.state, "update_phase"):
+            try:
+                self.state.update_phase(phase)
+            except Exception:
+                pass
         state_dict = self.state.to_dict()
         if max_board_size is not None:
             eff_max_board = max(1, int(max_board_size))
@@ -877,27 +882,33 @@ class ClosedLoopExecutor:
             if b_img is not None:
                 bars = self.board_scanner.detect_green_hp_bars(b_img, scale=float(win.get("scale") or 1.0))
                 pre_board_count = len(bars)
-            if action.action_type == ActionType.DEPLOY_BENCH_TO_BOARD and win.get("found"):
-                deploy_dst_key = f"{int(action.params.get('row', -1))},{int(action.params.get('col', -1))}"
-                if deploy_dst_key in (state_dict.get("board") or {}):
-                    wl_d, wt_d = int(win.get("left", 0)), int(win.get("top", 0))
-                    wr_d = wl_d + int(win.get("width", 1920))
-                    wb_d = wt_d + int(win.get("height", 1080))
-                    half_d = 32
-                    if action.src_xy:
-                        sx, sy = int(action.src_xy[0]), int(action.src_xy[1])
-                        rx0, ry0 = max(wl_d, sx - half_d), max(wt_d, sy - half_d)
-                        rx1, ry1 = min(wr_d, sx + half_d), min(wb_d, sy + half_d)
-                        if (rx1 - rx0) >= 16 and (ry1 - ry0) >= 16:
-                            deploy_src_rect = [rx0, ry0, rx1 - rx0, ry1 - ry0]
-                            pre_deploy_src_img = self._grab_rect(deploy_src_rect)
-                    if action.dst_xy:
-                        dx, dy = int(action.dst_xy[0]), int(action.dst_xy[1])
-                        rx0, ry0 = max(wl_d, dx - half_d), max(wt_d, dy - half_d)
-                        rx1, ry1 = min(wr_d, dx + half_d), min(wb_d, dy + half_d)
-                        if (rx1 - rx0) >= 16 and (ry1 - ry0) >= 16:
-                            deploy_dst_rect = [rx0, ry0, rx1 - rx0, ry1 - ry0]
-                            pre_deploy_dst_img = self._grab_rect(deploy_dst_rect)
+            is_deploy_swap_pre = (
+                action.action_type == ActionType.DEPLOY_BENCH_TO_BOARD
+                and f"{int(action.params.get('row', -1))},{int(action.params.get('col', -1))}" in (state_dict.get("board") or {})
+            )
+            is_bench_swap_pre = (
+                action.action_type == ActionType.BENCH_FROM_BOARD
+                and str(int(action.params.get("bench_idx", -1))) in (state_dict.get("bench") or {})
+            )
+            if (is_deploy_swap_pre or is_bench_swap_pre) and win.get("found"):
+                wl_d, wt_d = int(win.get("left", 0)), int(win.get("top", 0))
+                wr_d = wl_d + int(win.get("width", 1920))
+                wb_d = wt_d + int(win.get("height", 1080))
+                half_d = 32
+                if action.src_xy:
+                    sx, sy = int(action.src_xy[0]), int(action.src_xy[1])
+                    rx0, ry0 = max(wl_d, sx - half_d), max(wt_d, sy - half_d)
+                    rx1, ry1 = min(wr_d, sx + half_d), min(wb_d, sy + half_d)
+                    if (rx1 - rx0) >= 16 and (ry1 - ry0) >= 16:
+                        deploy_src_rect = [rx0, ry0, rx1 - rx0, ry1 - ry0]
+                        pre_deploy_src_img = self._grab_rect(deploy_src_rect)
+                if action.dst_xy:
+                    dx, dy = int(action.dst_xy[0]), int(action.dst_xy[1])
+                    rx0, ry0 = max(wl_d, dx - half_d), max(wt_d, dy - half_d)
+                    rx1, ry1 = min(wr_d, dx + half_d), min(wb_d, dy + half_d)
+                    if (rx1 - rx0) >= 16 and (ry1 - ry0) >= 16:
+                        deploy_dst_rect = [rx0, ry0, rx1 - rx0, ry1 - ry0]
+                        pre_deploy_dst_img = self._grab_rect(deploy_dst_rect)
         pre_bench_count: Optional[int] = None
         if action.action_type == ActionType.SELL_BENCH and self._grab_fn is not None:
             bc_img = self._grab_rect(win.get("bench_scan_rect"))
@@ -1754,9 +1765,19 @@ class ClosedLoopExecutor:
                 except (TypeError, ValueError):
                     parsed_roll_cost = 2
                 is_free_roll = bool(p.get("free_roll")) or (raw_roll_cost is not None and parsed_roll_cost <= 0)
-                roll_cost = 0 if is_free_roll else max(0, parsed_roll_cost)
-                self.state.update_hud(gold=max(0, self.state.gold - roll_cost), shop=[None] * 5)
-            return True, ("Đã xác minh đổi Shop miễn phí" if is_free_roll else "Đã xác minh đổi Shop")
+                is_prismatic_ticket = bool(p.get("prismatic_ticket"))
+                if is_free_roll or is_prismatic_ticket:
+                    # M11: Skip optimistic -2g deduction on free rolls and Prismatic Ticket (45% free proc)
+                    # so free procs never falsely drain tracked gold below 50g; immediate HUD OCR reconciles exact gold.
+                    self.state.update_hud(shop=[None] * 5)
+                else:
+                    roll_cost = max(0, parsed_roll_cost)
+                    self.state.update_hud(gold=max(0, self.state.gold - roll_cost), shop=[None] * 5)
+            return True, (
+                "Đã xác minh đổi Shop miễn phí"
+                if is_free_roll
+                else ("Đã xác minh đổi Shop (Vé Kim Cương)" if is_prismatic_ticket else "Đã xác minh đổi Shop")
+            )
 
         # Verify BUY_XP via 2 x 90ms XP/Gold/Level digit diff + single calibrated XP button click fallback [H3 / P0-7]
         if at == ActionType.BUY_XP:
@@ -1923,29 +1944,42 @@ class ClosedLoopExecutor:
             rc = (int(p.get("row", 0)), int(p.get("col", 0)))
             b_idx = int(p.get("bench_idx", 0))
             is_bench_swap = str(b_idx) in (self.state.to_dict().get("bench") or {})
-            if (
-                self._grab_fn is not None
-                and not is_bench_swap
-                and pre_board_count is not None
-                and pre_board_count > 0
-                and win.get("found")
-            ):
-                benched_ok = False
-                valid_polls = 0
-                sc = float(win.get("scale") or 1.0)
-                for _ in range(2):
-                    time.sleep(0.090)
-                    b_img = self._grab_rect(win.get("board_scan_rect"))
-                    if b_img is not None:
-                        valid_polls += 1
-                        cur_cnt = len(self.board_scanner.detect_green_hp_bars(b_img, scale=sc))
-                        if cur_cnt < pre_board_count:
-                            benched_ok = True
+            if self._grab_fn is not None and win.get("found"):
+                if not is_bench_swap and pre_board_count is not None and pre_board_count > 0:
+                    benched_ok = False
+                    valid_polls = 0
+                    sc = float(win.get("scale") or 1.0)
+                    for _ in range(2):
+                        time.sleep(0.090)
+                        b_img = self._grab_rect(win.get("board_scan_rect"))
+                        if b_img is not None:
+                            valid_polls += 1
+                            cur_cnt = len(self.board_scanner.detect_green_hp_bars(b_img, scale=sc))
+                            if cur_cnt < pre_board_count:
+                                benched_ok = True
+                                break
+                    if not benched_ok:
+                        if valid_polls == 0:
+                            return False, "Không chụp được ảnh sân đấu sau khi rút tướng về Bench (valid_polls=0)"
+                        return False, f"Số tướng trên sân không giảm sau khi kéo về Bench ({pre_board_count} tướng)"
+                elif (
+                    is_bench_swap
+                    and self.enable_vision_verify
+                    and (pre_deploy_src_img is not None or pre_deploy_dst_img is not None)
+                ):
+                    swapped_ok = False
+                    for _ in range(2):
+                        time.sleep(0.095)
+                        post_src = self._grab_rect(deploy_src_rect) if deploy_src_rect is not None else None
+                        post_dst = self._grab_rect(deploy_dst_rect) if deploy_dst_rect is not None else None
+                        if (
+                            self._img_diff_exceeds(pre_deploy_src_img, post_src, 7.5)
+                            or self._img_diff_exceeds(pre_deploy_dst_img, post_dst, 7.5)
+                        ):
+                            swapped_ok = True
                             break
-                if not benched_ok:
-                    if valid_polls == 0:
-                        return False, "Không chụp được ảnh sân đấu sau khi rút tướng về Bench (valid_polls=0)"
-                    return False, f"Số tướng trên sân không giảm sau khi kéo về Bench ({pre_board_count} tướng)"
+                    if not swapped_ok:
+                        return False, f"Hoán đổi tướng từ ({rc[0]},{rc[1]}) vào Bench #{b_idx + 1} không tạo thay đổi trên sân/Bench"
             self.state.move_unit(("board", rc), ("bench", b_idx))
         elif at == ActionType.SWAP_BOARD_UNITS:
             src_rc = (int(p.get("src_row", 0)), int(p.get("src_col", 0)))

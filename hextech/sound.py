@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 import struct
-import threading
 import time
 import wave
 from pathlib import Path
@@ -77,10 +76,7 @@ class SoundManager:
                 return
         self._last_play_ts[cue] = now
 
-        def _worker() -> None:
-            try:
-                winsound.PlaySound(str(p), winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
-            except Exception:
-                pass
-
-        threading.Thread(target=_worker, daemon=True).start()
+        try:
+            winsound.PlaySound(str(p), winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+        except Exception:
+            pass

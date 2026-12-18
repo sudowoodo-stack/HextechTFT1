@@ -148,16 +148,14 @@ class TFTLogEventStream:
 
     def _is_pve_round(self) -> bool:
         """Return True on Stage 1 minions or Stage X-7 PvE monster rounds (Krugs/Wolves/Raptors/Dragon)."""
-        if self.current_stage.startswith("1-") or self.current_stage.endswith("-7"):
-            return True
-        # Mid-match attach guard: if HUD already shows Stage >= 2 and we never saw match_start,
-        # do NOT treat early observed PvP rounds (_combat_rounds_seen < 4) as PvE!
-        if self.current_stage and not self._saw_match_start:
-            try:
-                if int(self.current_stage.split("-", 1)[0]) >= 2:
-                    return False
-            except ValueError:
-                pass
+        if self.current_stage:
+            m = re.match(r"^(\d+)-(\d+)$", self.current_stage.strip())
+            if m:
+                stage_num, round_num = int(m.group(1)), int(m.group(2))
+                if stage_num == 1:
+                    return True
+                if stage_num >= 2:
+                    return round_num == 7
         return self._combat_rounds_seen < 4
 
     def _resolve_path(self) -> Optional[Path]:
@@ -212,6 +210,13 @@ class TFTLogEventStream:
         self._saw_match_start = found_match_start
         for ln in lines[start_i:]:
             self._parse_line_events(ln, emit_events=False)
+        # Seed live safety-TTL timestamps if an Armory modal or cursor drag was already active at tail end
+        # so _check_safety_ttls() never fires a spurious armory_close on the very first poll()!
+        now_ts = time.time()
+        if self.armory_modal_open and self.armory_open_ts <= 0.0:
+            self.armory_open_ts = now_ts
+        if self.cursor_dragging and self.last_drag_ts <= 0.0:
+            self.last_drag_ts = now_ts
 
     def poll(self) -> List[TFTGameEvent]:
         """Read only newly appended bytes from TFT.log and return structured UE 5.7 game events."""

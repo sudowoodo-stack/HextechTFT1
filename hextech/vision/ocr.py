@@ -186,6 +186,22 @@ class TFTOcrEngine:
 
         return best_val
 
+    @staticmethod
+    def _normalize_mask_height_for_digits(mask: np.ndarray, target_h: int = 32) -> np.ndarray:
+        """Normalize binary mask height to ~32px before multiscale digit template matching (720p/1080p/1440p/4K)."""
+        if mask is None or mask.size == 0:
+            return mask
+        mh, mw = mask.shape[:2]
+        if mh > 0 and abs(mh - target_h) > 4:
+            sc = float(target_h) / float(mh)
+            interp = cv2.INTER_AREA if sc < 1.0 else cv2.INTER_CUBIC
+            return cv2.resize(
+                mask,
+                (max(4, int(round(mw * sc))), int(target_h)),
+                interpolation=interp,
+            )
+        return mask
+
     def read_gold(self, bgr: np.ndarray) -> Optional[int]:
         """Read player gold (0..999) via HSV white-digit filtering + ddddocr (Beaufort font) + multiscale fallback."""
         if bgr is None or bgr.size == 0:
@@ -212,16 +228,7 @@ class TFTOcrEngine:
                 if digits and len(digits) <= 3:
                     return int(digits)
             # Normalize ROI height to ~32px before multiscale digit template matching (720p/1080p/1440p/4K)
-            tmpl_mask = mask
-            mh, mw = tmpl_mask.shape[:2]
-            if mh > 0 and abs(mh - 32) > 4:
-                sc = 32.0 / float(mh)
-                interp = cv2.INTER_AREA if sc < 1.0 else cv2.INTER_CUBIC
-                tmpl_mask = cv2.resize(
-                    tmpl_mask,
-                    (max(4, int(round(mw * sc))), 32),
-                    interpolation=interp,
-                )
+            tmpl_mask = self._normalize_mask_height_for_digits(mask, target_h=32)
             val = self._match_digits_multiscale(tmpl_mask, min_score=0.60)
             if val is not None:
                 return val
@@ -340,7 +347,8 @@ class TFTOcrEngine:
         for mask in masks:
             h, w = mask.shape[:2]
             right_crop = mask[:, int(w * 0.42) :]
-            val = self._match_digits_multiscale(right_crop, min_score=0.58)
+            tmpl_crop = self._normalize_mask_height_for_digits(right_crop, target_h=32)
+            val = self._match_digits_multiscale(tmpl_crop, min_score=0.58)
             if val is not None and 1 <= val <= 10:
                 return val
         return None
@@ -367,7 +375,7 @@ class TFTOcrEngine:
             if max_xp > 0 and 0 <= cur < max_xp and cur % 2 == 0:
                 return cur, max_xp
         digits = re.sub(r"[^0-9]", "", norm)
-        valid_max_caps = (100, 84, 72, 68, 60, 58, 56, 48, 36, 34, 20, 18, 10, 8, 6, 4, 2)
+        valid_max_caps = (100, 84, 80, 76, 72, 68, 66, 60, 58, 56, 48, 36, 34, 20, 18, 10, 8, 6, 4, 2)
 
         raw_match: Optional[Tuple[int, int]] = None
         raw_any_odd = False
@@ -560,7 +568,8 @@ class TFTOcrEngine:
                     val = int(digits)
                     if 0 <= val <= 60:
                         return val
-            val = self._match_digits_multiscale(t_mask, min_score=0.60)
+            tmpl_mask = self._normalize_mask_height_for_digits(mask, target_h=32)
+            val = self._match_digits_multiscale(tmpl_mask, min_score=0.60)
             if val is not None and 0 <= val <= 60:
                 return val
         return None
@@ -779,7 +788,9 @@ class TFTOcrEngine:
                 elif min_len >= 4 and (min_len / max(1, max_len)) >= 0.65 and (q in norm_name or norm_name in q):
                     raw_r = max(raw_r, 0.86)
                 eff_s = raw_r
-                if cost_hint is not None and cost > 0 and cost_hint == (5 if cost >= 5 else cost):
+                if cost_hint is not None and cost > 0 and (
+                    cost == cost_hint or (cost_hint == 5 and cost >= 5)
+                ):
                     eff_s += 0.06
                 prev = per_ck.get(ck)
                 if prev is None or eff_s > prev[0] or (eff_s == prev[0] and raw_r > prev[1]):

@@ -15,6 +15,7 @@ from numpy.lib.stride_tricks import sliding_window_view
 
 from ..config import CUSTOM_TEMPLATES_DIR, ICONS_CHAMP_DIR, ICONS_ITEM_DIR
 from ..data.game_constants import (
+    ARTIFACT_ITEM_KEYS,
     BASE_COMPONENTS_VI,
     CONSUMABLE_KEYS,
     ITEM_ROLE_MAP,
@@ -102,20 +103,35 @@ class ShopTemplateScanner:
 
     def load_templates(self, dirs: Optional[List[Path]] = None) -> int:
         search_dirs = dirs or [CUSTOM_TEMPLATES_DIR, ICONS_CHAMP_DIR]
+        with self._lock:
+            known_costs = dict(self._champ_costs)
         new_templates: Dict[str, np.ndarray] = {}
         new_bgr_templates: Dict[str, np.ndarray] = {}
         new_custom_keys: set[str] = set()
+        exact_loaded: set[str] = set()
         loaded = 0
         for d in search_dirs:
             if not d.exists():
                 continue
             is_custom = (d == CUSTOM_TEMPLATES_DIR)
-            for p in sorted(d.glob("*.png")):
+            # Load exact canonical stems (e.g. akali.png) before skin/variant files (e.g. akalikda.png)
+            # so variants never overwrite canonical champion portraits.
+            png_files = sorted(
+                d.glob("*.png"),
+                key=lambda fp: (0 if fp.stem.lower() == normalize_champ_key(fp.stem) else 1, fp.name.lower()),
+            )
+            for p in png_files:
                 ck = normalize_champ_key(p.stem)
                 if not ck:
                     continue
                 if ck in new_custom_keys and not is_custom:
                     continue
+                if not is_custom:
+                    if known_costs and ck not in known_costs:
+                        continue
+                    is_exact_stem = p.stem.lower() == ck
+                    if ck in exact_loaded and not is_exact_stem:
+                        continue
                 img_bgr = cv2.imread(str(p), cv2.IMREAD_COLOR)
                 if img_bgr is None or img_bgr.size == 0:
                     continue
@@ -131,9 +147,13 @@ class ShopTemplateScanner:
                     core_g = img_gray[int(h * 0.06) : int(h * 0.94), int(w * 0.06) : int(w * 0.94)]
                     core_b = img_bgr[int(h * 0.06) : int(h * 0.94), int(w * 0.06) : int(w * 0.94)]
                 if core_g.size > 0 and core_b.size > 0:
+                    was_new = ck not in new_templates
                     new_templates[ck] = core_g
                     new_bgr_templates[ck] = core_b
-                    loaded += 1
+                    if not is_custom and p.stem.lower() == ck:
+                        exact_loaded.add(ck)
+                    if was_new:
+                        loaded += 1
 
         # Prebuild vectorized BLAS coarse matrices for all standard square CDN portrait icons (<15ms build once)
         cdn_keys = sorted(k for k in new_bgr_templates.keys() if k not in new_custom_keys)
@@ -343,9 +363,27 @@ class ShopTemplateScanner:
         val = hsv[:, :, 2]
         # UE 5.7 unhovered 2-cost emerald nameplates render at H~78..84, S~155..175, V~54..62
         # while 1-cost slate gray renders at H~104, S~125..135, V~48..52 (excluded from green band).
-        colored = ((sat >= 75) & (val >= 70)) | ((hue >= 45) & (hue <= 88) & (sat >= 110) & (val >= 48))
+        colored = ((sat >= 75) & (val >= 70)) | ((hue >= 42) & (hue <= 89) & (sat >= 110) & (val >= 48))
         if float(colored.mean()) < 0.12:
-            # Low saturation -> 1-cost slate gray card
+            # Distinguish genuine 1-cost slate/silver border from heavily dimmed/desaturated unaffordable cards
+            bg_mask = ~((val >= 150) & (sat <= 85))
+            bg_v = val[bg_mask] if np.any(bg_mask) else val.ravel()
+            bg_s = sat[bg_mask] if np.any(bg_mask) else sat.ravel()
+            med_bg_v = float(np.median(bg_v)) if bg_v.size > 0 else 0.0
+            med_bg_s = float(np.median(bg_s)) if bg_s.size > 0 else 0.0
+            has_silver_border = float(((val >= 72) & (sat <= 75)).mean()) >= 0.25
+            port_top = slot_bgr[int(sh * 0.08) : int(sh * 0.72), int(sw * 0.20) : int(sw * 0.92)]
+            port_desat = (
+                port_top.size > 0
+                and float(cv2.cvtColor(port_top, cv2.COLOR_BGR2HSV)[:, :, 1].mean()) < 22.0
+            )
+            if not has_silver_border and (
+                port_desat
+                or med_bg_v < 42.0
+                or (med_bg_v < 65.0 and med_bg_s < 40.0)
+            ):
+                return None
+            # Low saturation with genuine slate/silver border -> 1-cost card
             return 1
         hues = hue[colored]
         n_col = max(1, len(hues))
@@ -358,12 +396,12 @@ class ShopTemplateScanner:
             or (cyan_frac >= 0.22 and mag_frac >= 0.08)
         ):
             return None
-        # HSV hue histogram bucket mode (handles circular red/gold wrap-around cleanly)
+        # Gapless HSV hue histogram bucket mode covering full [0..180] circle (incl. H=39..44, 89)
         bucket_counts = {
-            2: int(np.count_nonzero((hues >= 45) & (hues <= 88))),
+            2: int(np.count_nonzero((hues >= 42) & (hues <= 89))),
             3: int(np.count_nonzero((hues >= 90) & (hues <= 123))),
             4: int(np.count_nonzero((hues >= 124) & (hues <= 168))),
-            5: int(np.count_nonzero(((hues >= 10) & (hues <= 38)) | (hues < 10) | (hues > 168))),
+            5: int(np.count_nonzero((hues <= 41) | (hues > 168))),
         }
         best_tier, best_cnt = max(bucket_counts.items(), key=lambda kv: kv[1])
         if best_cnt >= max(1, int(len(hues) * 0.30)):
@@ -387,9 +425,12 @@ class ShopTemplateScanner:
             return True
         c_cost = costs_map.get(ck)
         if c_cost is None or c_cost <= 0:
-            return True
+            # Non-champion variant templates (e.g. nidaleecougar) must NOT bypass cost-border mismatch checks
+            return False if (cost_hint is not None or (card_cost is not None and card_cost > 0)) else True
         if card_cost is not None and card_cost > 0 and c_cost == card_cost:
             return True
+        if card_cost == 7:
+            return c_cost == 7
         if cost_hint is None:
             return True
         eff_cost = 5 if c_cost >= 5 else c_cost
@@ -409,9 +450,17 @@ class ShopTemplateScanner:
                 costs_map = self._champ_costs
         else:
             costs_map = champ_costs
+        if not costs_map:
+            return raw_score
         c_cost = costs_map.get(ck)
         if c_cost is None or c_cost <= 0:
+            if card_cost == 7:
+                return raw_score - 0.14
+            if cost_hint is not None:
+                return raw_score - (0.14 if cost_hint in (2, 3, 4, 5) else 0.045)
             return raw_score
+        if card_cost == 7:
+            return raw_score + 0.04 if c_cost == 7 else raw_score - 0.10
         if cost_hint is not None:
             eff_cost = 5 if c_cost >= 5 else c_cost
             if cost_hint == eff_cost or (card_cost is not None and card_cost > 0 and c_cost == card_cost):
@@ -525,15 +574,20 @@ class ShopTemplateScanner:
                         best_csz[better] = sz
 
                 adj_coarse = raw_coarse.copy()
-                if cost_hint is not None and blas_costs is not None and blas_costs.size == n_all:
+                if blas_costs is not None and blas_costs.size == n_all and bool(np.any(blas_costs > 0)):
                     has_cost = blas_costs > 0
-                    eff_cost = np.where(blas_costs >= 5, 5, blas_costs)
-                    mismatch_pen = -0.06 if cost_hint in (2, 3, 4, 5) else -0.025
-                    adj_coarse = np.where(
-                        has_cost,
-                        raw_coarse + np.where(eff_cost == cost_hint, 0.03, mismatch_pen),
-                        raw_coarse,
-                    )
+                    if card_cost == 7:
+                        adj_coarse = raw_coarse + np.where(has_cost & (blas_costs == 7), 0.04, -0.06)
+                    elif cost_hint is not None:
+                        eff_cost = np.where(blas_costs >= 5, 5, blas_costs)
+                        mismatch_pen = -0.06 if cost_hint in (2, 3, 4, 5) else -0.025
+                        is_match = has_cost & (
+                            (eff_cost == cost_hint)
+                            | ((blas_costs == card_cost) if (card_cost is not None and card_cost > 0) else False)
+                        )
+                        adj_coarse = raw_coarse + np.where(is_match, 0.03, mismatch_pen)
+                    elif card_cost is not None and card_cost > 0:
+                        adj_coarse = raw_coarse + np.where(has_cost & (blas_costs == card_cost), 0.03, -0.03)
 
                 sub_adj = adj_coarse[cdn_cand_indices]
                 top_k = min(6, int(cdn_cand_indices.size))
@@ -824,10 +878,15 @@ class ShopTemplateScanner:
 
         # 5) Selective OCR + 3-Signal Fusion
         if use_nameplate_ocr and self.ocr is not None and self.ocr.has_ddddocr and name_index_snap:
+            ocr_cost_hint = (
+                7
+                if card_cost == 7
+                else (cost_hint if cost_hint is not None else (card_cost if (card_cost is not None and card_cost > 0) else None))
+            )
             ocr_det = self.ocr.read_shop_card_name_detailed(
                 slot_bgr,
                 name_index_snap,
-                cost_hint=cost_hint,
+                cost_hint=ocr_cost_hint,
                 champ_costs=champ_costs_snap,
             )
             ocr_k: Optional[str] = ocr_det.get("champ_key")
@@ -860,10 +919,16 @@ class ShopTemplateScanner:
             ocr_cost_ok = ocr_k is not None and self._cost_matches(
                 ocr_k, cost_hint, card_cost, champ_costs=champ_costs_snap
             )
+            is_short_vi = (
+                ocr_k == "vi"
+                and clean_raw_text == "vi"
+                and ocr_raw >= 0.95
+                and (cost_hint == 5 or card_cost == 5)
+            )
             if (
                 ocr_k is not None
                 and ocr_raw >= 0.92
-                and len(clean_raw_text) >= 3
+                and (len(clean_raw_text) >= 3 or is_short_vi)
                 and ocr_margin >= 0.10
                 and ocr_cost_ok
                 and (port_raw < 0.72 or port_k == ocr_k)
@@ -1282,6 +1347,8 @@ class BoardVisionScanner:
         my_hp: Optional[int],
         is_ally: bool,
         allow_top_y: bool = False,
+        win_left: int = 0,
+        win_top: int = 0,
     ) -> List[Dict[str, Any]]:
         """Verify UE 5.7 player-colored Tactician bars anchored by the dark square level-badge on the left edge."""
         if hsv_crop is None or hsv_crop.size == 0:
@@ -1310,9 +1377,9 @@ class BoardVisionScanner:
             x, y, w, h = cv2.boundingRect(cnt)
             if not (min_h <= h <= max_h and min_w <= w <= max_w):
                 continue
-            if not allow_top_y and (origin_y + y) < 55.0 * s:
+            if not allow_top_y and (origin_y + y - win_top) < 55.0 * s:
                 continue
-            if origin_x + x < 200.0 * s and win_right is not None:
+            if win_right is not None and (origin_x + x - win_left) < 200.0 * s:
                 continue
             if win_right is not None and (origin_x + x) > (win_right - 185.0 * s):
                 continue
@@ -1431,6 +1498,8 @@ class BoardVisionScanner:
         my_hp: Optional[int] = None,
         colorblind_fallback: bool = False,
         win_right: Optional[int] = None,
+        win_left: int = 0,
+        win_top: int = 0,
     ) -> Dict[str, Any]:
         """Fast 0.5x coarse -> 1.0x crop-verified HP-invariant Carousel Tactician detector (legacy + UE 5.7 player-colored bars)."""
         empty_res: Dict[str, Any] = {"ally_candidates": [], "ally_xy": None, "enemies_xy": []}
@@ -1458,7 +1527,17 @@ class BoardVisionScanner:
                     np.array([109, 178, 250], dtype=np.uint8),
                 )
                 ally_cands = BoardVisionScanner._verify_ue5_level_badge_bar(
-                    hsv, sb_mask, origin_x, origin_y, scale, win_right, my_hp, is_ally=True, allow_top_y=True
+                    hsv,
+                    sb_mask,
+                    origin_x,
+                    origin_y,
+                    scale,
+                    win_right,
+                    my_hp,
+                    is_ally=True,
+                    allow_top_y=True,
+                    win_left=win_left,
+                    win_top=win_top,
                 )
             if colorblind_fallback and not ally_cands:
                 yellow_mask = cv2.inRange(
@@ -1519,12 +1598,12 @@ class BoardVisionScanner:
                 fh = int(math.ceil(ch_c * inv_y))
                 if win_right is not None and (origin_x + fx) > (win_right - 178.0 * s):
                     continue
-                if win_right is not None and iw >= int(round(1400.0 * s)) and (origin_x + fx) < 190.0 * s:
+                if win_right is not None and iw >= int(round(1400.0 * s)) and (origin_x + fx - win_left) < 190.0 * s:
                     continue
                 ty0_s = max(0, cy_c - 2)
                 by1_s = min(dh, cy_c + ch_c + 2)
                 if ue5_badge_only:
-                    if (origin_y + fy) < 50.0 * s:
+                    if (origin_y + fy - win_top) < 50.0 * s:
                         continue
                     if ch_c < max(3, int(round(4.0 * s))) or cw_c < max(4, int(round(4.0 * s))):
                         continue
@@ -1568,6 +1647,8 @@ class BoardVisionScanner:
                         win_right,
                         my_hp if is_ally else None,
                         is_ally=is_ally,
+                        win_left=win_left,
+                        win_top=win_top,
                     )
                 else:
                     crop_cands = BoardVisionScanner._scan_carousel_tactician_mask(
@@ -2299,13 +2380,31 @@ class BoardVisionScanner:
                         if float(np.percentile(box_v, 85)) - ring_mean < 22.0:
                             continue
                 elif color_name == "silver":
-                    # Silver orb is a bright white halo ring enclosing a low-saturation gray sphere with a '?' mark
+                    # Silver orb is a bright white circular halo ring enclosing a low-saturation gray sphere with a '?' mark;
+                    # enforce geometric circularity/solidity/fill & local-surround brightness contrast to block armor/floor FPs.
+                    if (
+                        circ < 0.62
+                        or solidity < 0.72
+                        or hull_fill < 0.60
+                        or raw_fill < 0.22
+                        or v_in_mean < 125.0
+                    ):
+                        continue
                     roi_hsv = hsv[
                         max(0, y + int(h * 0.2)) : min(ih, y + int(h * 0.8)),
                         max(0, x + int(w * 0.2)) : min(iw, x + int(w * 0.8)),
                     ]
                     if roi_hsv.size == 0 or float(roi_hsv[:, :, 1].mean()) > 64.0 or float(roi_hsv[:, :, 2].mean()) < 88.0:
                         continue
+                    pad = max(5, int(round(8.0 * sc)))
+                    x0, y0 = max(0, x - pad), max(0, y - pad)
+                    x1, y1 = min(iw, x + w + pad), min(ih, y + h + pad)
+                    outer_v = hsv[y0:y1, x0:x1, 2]
+                    ring_cnt = outer_v.size - box_v.size
+                    if ring_cnt > 0:
+                        ring_mean = (float(outer_v.sum()) - float(box_v.sum())) / ring_cnt
+                        if float(np.percentile(box_v, 85)) - ring_mean < 28.0:
+                            continue
                 elif color_name == "prismatic":
                     if (
                         solidity < 0.60
@@ -2363,6 +2462,10 @@ class BoardVisionScanner:
                                     if not is_crisp_coin:
                                         blocked = True
                                         break
+                            elif color_name == "silver":
+                                # Block bright white/silver armor/pauldrons on board units (Garen/Leona/Kayle)
+                                blocked = True
+                                break
                     if blocked:
                         continue
 
@@ -2617,10 +2720,20 @@ class ItemBenchScanner:
     )
 
     def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._cache_gen: int = 0
         self._templates: Dict[str, np.ndarray] = {}
         self._carousel_raw_templates: Dict[str, np.ndarray] = {}
         self._radiant_templates: Dict[str, np.ndarray] = {}
-        self._artifact_keys: set[str] = set()
+        self._distinct_radiant_templates: Dict[str, np.ndarray] = {}
+        self._artifact_keys: set[str] = set(self._ARTIFACT_KEYS) | set(ARTIFACT_ITEM_KEYS) | {
+            "trinityforce",
+            "ludensecho",
+            "flickerblade",
+        }
+        self._blas_keys: List[str] = []
+        self._blas_key_set: set[str] = set()
+        self._blas_mat16: Optional[np.ndarray] = None
         self._carousel_cache: Dict[Tuple[str, int], Tuple[np.ndarray, np.ndarray]] = {}
         self._carousel_vec_cache: Dict[str, np.ndarray] = {}
         self._carousel_mask_cache: Dict[Tuple[int, int, float, int, int], List[Tuple[int, int, int, int, np.ndarray]]] = {}
@@ -2632,7 +2745,11 @@ class ItemBenchScanner:
         new_templates: Dict[str, np.ndarray] = {}
         new_raw_templates: Dict[str, np.ndarray] = {}
         new_radiant: Dict[str, np.ndarray] = {}
-        new_artifacts: set[str] = set()
+        new_artifacts: set[str] = set(self._ARTIFACT_KEYS) | set(ARTIFACT_ITEM_KEYS) | {
+            "trinityforce",
+            "ludensecho",
+            "flickerblade",
+        }
         artifact_pending: List[Tuple[str, str, np.ndarray, np.ndarray]] = []
 
         for p in sorted(ICONS_ITEM_DIR.glob("*.png")):
@@ -2668,29 +2785,199 @@ class ItemBenchScanner:
                 new_templates[ik] = tmpl24
                 new_raw_templates[ik] = core
 
-        # Insert Ornn artifacts after normal templates so e.g. artifactstatikkshiv never clobbers voidstaff
+        # Insert Ornn artifacts after normal templates so e.g. artifactstatikkshiv never clobbers voidstaff,
+        # while avoiding pixel-identical alias duplicates (e.g. artifactinfinityforce == trinityforce).
         for stripped, ik, tmpl24, core in artifact_pending:
-            target_k = stripped if (ik in new_templates and stripped != ik) else ik
+            if ik in new_templates and stripped != ik:
+                if float(cv2.absdiff(tmpl24, new_templates[ik]).mean()) < 2.0:
+                    new_artifacts.add(ik)
+                    new_artifacts.add(stripped)
+                    continue
+                target_k = stripped
+            else:
+                target_k = ik
             new_templates[target_k] = tmpl24
             new_raw_templates[target_k] = core
             new_artifacts.add(target_k)
 
-        self._templates = new_templates
-        self._carousel_raw_templates = new_raw_templates
-        self._radiant_templates = new_radiant
-        self._artifact_keys = new_artifacts
-        self._carousel_cache.clear()
-        self._carousel_vec_cache.clear()
-        self._carousel_mask_cache.clear()
-        self._carousel_tmpl_mat_cache.clear()
+        # Keep only radiant templates that actually differ pixel-wise from their base icon
+        # (CDN *radiant.png icons are pixel-identical to base icons; Radiant is detected via gold-white rim!).
+        new_distinct_radiant: Dict[str, np.ndarray] = {}
+        for rk, r_tmpl in new_radiant.items():
+            b_tmpl = new_templates.get(rk)
+            if b_tmpl is None or float(cv2.absdiff(r_tmpl, b_tmpl).mean()) >= 2.0:
+                new_distinct_radiant[rk] = r_tmpl
+
+        # Exclude pixel-identical radiantluckyitemchest from BLAS shortlist when luckyitemchest exists
+        # so luckyitemchest always matches deterministically and upgrades via the Radiant rim check.
+        skip_dup_keys: set[str] = set()
+        if "luckyitemchest" in new_templates and "radiantluckyitemchest" in new_templates:
+            if float(cv2.absdiff(new_templates["luckyitemchest"], new_templates["radiantluckyitemchest"]).mean()) < 2.0:
+                skip_dup_keys.add("radiantluckyitemchest")
+
+        # Precompute compact L2-normalized zero-mean 16x16 BGR matrix of unique base templates for BLAS shortlisting
+        new_blas_keys: List[str] = []
+        cols16: List[np.ndarray] = []
+        for ik in sorted(new_templates.keys()):
+            if ik in skip_dup_keys:
+                continue
+            src16 = cv2.resize(new_templates[ik], (16, 16), interpolation=cv2.INTER_AREA)
+            vec = src16.astype(np.float32).ravel()
+            vec -= float(vec.mean())
+            nrm = float(np.linalg.norm(vec))
+            if nrm > 1e-5:
+                new_blas_keys.append(ik)
+                cols16.append(vec / nrm)
+        new_blas_mat16: Optional[np.ndarray] = (
+            np.ascontiguousarray(np.stack(cols16, axis=1)) if cols16 else None
+        )
+        new_blas_key_set = set(new_blas_keys) | skip_dup_keys
+
+        with self._lock:
+            self._cache_gen += 1
+            self._templates = new_templates
+            self._carousel_raw_templates = new_raw_templates
+            self._radiant_templates = new_radiant
+            self._distinct_radiant_templates = new_distinct_radiant
+            self._artifact_keys = new_artifacts
+            self._blas_keys = new_blas_keys
+            self._blas_key_set = new_blas_key_set
+            self._blas_mat16 = new_blas_mat16
+            self._carousel_cache.clear()
+            self._carousel_vec_cache.clear()
+            self._carousel_mask_cache.clear()
+            self._carousel_tmpl_mat_cache.clear()
         return len(new_templates) + len(new_radiant)
 
+    @staticmethod
+    def _blas_shortlist_16(
+        img_bgr: np.ndarray,
+        scale_specs: Sequence[Tuple[int, int]],
+        blas_keys: List[str],
+        blas_mat16: Optional[np.ndarray],
+        top_k: int = 14,
+    ) -> Optional[List[Tuple[str, int]]]:
+        """Vectorized BLAS cosine shortlist returning [(item_key, best_scale_idx), ...] for top-K 16x16 base icons."""
+        if blas_mat16 is None or not blas_keys or img_bgr is None or img_bgr.size == 0:
+            return None
+        n_all = len(blas_keys)
+        max_sims = np.full(n_all, -1.0, dtype=np.float32)
+        best_sc = np.zeros(n_all, dtype=np.int32)
+        any_valid = False
+        for sc_idx, (sz, stride) in enumerate(scale_specs):
+            if sz < 16:
+                continue
+            resized = cv2.resize(img_bgr, (sz, sz), interpolation=cv2.INTER_AREA).astype(np.float32)
+            win_v = sliding_window_view(resized, (16, 16, 3))[::stride, ::stride, 0]
+            patches = win_v.reshape(-1, 768)
+            patches = patches - patches.mean(axis=1, keepdims=True)
+            norms = np.linalg.norm(patches, axis=1, keepdims=True)
+            valid = norms[:, 0] > 1e-4
+            if not np.any(valid):
+                continue
+            any_valid = True
+            sims = (patches[valid] / norms[valid]) @ blas_mat16  # (M_windows, N_templates)
+            smax = sims.max(axis=0)
+            better = smax > max_sims
+            max_sims[better] = smax[better]
+            best_sc[better] = sc_idx
+        if not any_valid:
+            return None
+        k = min(top_k, n_all)
+        if k < n_all:
+            top_idx = np.argpartition(max_sims, -k)[-k:]
+            top_idx = top_idx[np.argsort(max_sims[top_idx])[::-1]]
+        else:
+            top_idx = np.argsort(max_sims)[::-1]
+        return [(blas_keys[int(i)], int(best_sc[int(i)])) for i in top_idx]
+
+    @staticmethod
+    def _is_radiant_eligible_key(base_key: str, all_artifact_keys: Sequence[str] | set[str] | frozenset[str]) -> bool:
+        """Return True if base_key can legitimately have a Radiant variant (excludes Ornn Artifacts, emblems, components)."""
+        if not base_key:
+            return False
+        if base_key == "luckyitemchest":
+            return True
+        if (
+            base_key in BASE_COMPONENTS_VI
+            or base_key in ItemBenchScanner.STACKABLE_CONSUMABLE_KEYS
+            or base_key.endswith("emblem")
+            or base_key == "tftemblemchangeme"
+            or base_key in all_artifact_keys
+            or base_key.startswith("tacticians")
+        ):
+            return False
+        return True
+
+    @staticmethod
+    def _check_armory_radiant_rim(
+        icon_sz_img: np.ndarray,
+        mx: int,
+        my: int,
+        tmpl_sz: int = 24,
+    ) -> bool:
+        """Detect bright gold-white Radiant icon border surrounding a matched 24x24 Armory icon core."""
+        sh, sw = icon_sz_img.shape[:2]
+        pad = 4
+        x0 = max(0, mx - pad)
+        y0 = max(0, my - pad)
+        x1 = min(sw, mx + tmpl_sz + pad)
+        y1 = min(sh, my + tmpl_sz + pad)
+        if (x1 - x0) < tmpl_sz + 2 or (y1 - y0) < tmpl_sz + 2:
+            return False
+        sub_hsv = cv2.cvtColor(icon_sz_img[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
+        rh = sub_hsv[:, :, 0]
+        rs = sub_hsv[:, :, 1]
+        rv = sub_hsv[:, :, 2]
+        ix0 = max(0, mx - x0)
+        iy0 = max(0, my - y0)
+        ix1 = min(sub_hsv.shape[1], ix0 + tmpl_sz)
+        iy1 = min(sub_hsv.shape[0], iy0 + tmpl_sz)
+
+        rim_mask = np.ones((sub_hsv.shape[0], sub_hsv.shape[1]), dtype=bool)
+        rim_mask[iy0:iy1, ix0:ix1] = False
+        if not np.any(rim_mask):
+            return False
+
+        gold_white = (rv >= 200) & (
+            ((rh >= 12) & (rh <= 40) & (rs >= 55))
+            | ((rv >= 232) & (rs <= 75))
+        )
+        gw_rim = float(gold_white[rim_mask].mean())
+        v_rim = float(rv[rim_mask].mean())
+        if gw_rim < 0.30 or v_rim < 150.0:
+            return False
+
+        # Require >= 3 of 4 border edges glowing gold-white so one-sided background highlights never false-trigger
+        sides = [
+            gold_white[:iy0, :] if iy0 > 0 else None,
+            gold_white[iy1:, :] if iy1 < sub_hsv.shape[0] else None,
+            gold_white[:, :ix0] if ix0 > 0 else None,
+            gold_white[:, ix1:] if ix1 < sub_hsv.shape[1] else None,
+        ]
+        valid_sides = [s for s in sides if s is not None and s.size > 0]
+        if len(valid_sides) >= 3:
+            lit_sides = sum(1 for s in valid_sides if float(s.mean()) >= 0.20)
+            if lit_sides < 3:
+                return False
+        return True
+
     def scan_slots(self, win_bgr: np.ndarray, win_left: int, win_top: int, item_slots: List[List[int]]) -> List[Dict]:
-        """Scan 10 item bench slots via translational 36x36 vs 24x24 matching (+ stacked-consumable & Radiant templates)."""
-        templates = self._templates
-        radiant_templates = self._radiant_templates
-        if win_bgr is None or win_bgr.size == 0 or (not templates and not radiant_templates):
+        """Scan 10 item bench slots via BLAS top-14 shortlist + translational 36x36 vs 24x24 fine matching."""
+        with self._lock:
+            templates = dict(self._templates)
+            distinct_radiant = dict(self._distinct_radiant_templates)
+            all_artifact_keys = frozenset(self._artifact_keys) | self._ARTIFACT_KEYS | ARTIFACT_ITEM_KEYS | {
+                "trinityforce",
+                "ludensecho",
+                "flickerblade",
+            }
+            blas_keys = list(self._blas_keys)
+            blas_key_set = set(self._blas_key_set)
+            blas_mat16 = self._blas_mat16
+        if win_bgr is None or win_bgr.size == 0 or (not templates and not distinct_radiant):
             return []
+        extra_manual_keys = [k for k in templates.keys() if k not in blas_key_set]
         ih, iw = win_bgr.shape[:2]
         detected: List[Dict] = []
         rim_mask = np.zeros((36, 36), dtype=bool)
@@ -2711,13 +2998,33 @@ class ItemBenchScanner:
             if inn.size == 0 or (float(inn.mean()) < 18.0 and float(inn.std()) < 20.0):
                 continue
             slot_36 = cv2.resize(crop, (36, 36), interpolation=cv2.INTER_AREA)
-            # Detect stacked-consumable yellow number badge in top-left quadrant (e.g. Magnetic Remover x5)
-            tl_hsv = cv2.cvtColor(slot_36[:15, :15], cv2.COLOR_BGR2HSV)
+            # Detect stacked-consumable yellow number badge inside inner top-left corner (avoids outer 4px Radiant rim!)
+            tl_hsv = cv2.cvtColor(slot_36[4:16, 4:16], cv2.COLOR_BGR2HSV)
             has_stack_badge = float(((tl_hsv[:, :, 0] >= 16) & (tl_hsv[:, :, 0] <= 36) & (tl_hsv[:, :, 1] >= 130) & (tl_hsv[:, :, 2] >= 160)).mean()) > 0.18
+
+            shortlist = self._blas_shortlist_16(slot_36, ((24, 2),), blas_keys, blas_mat16, top_k=14)
+            if shortlist is None:
+                cand_keys = list(templates.keys())
+            else:
+                cand_keys = [k for k, _sc in shortlist]
+                seen_c = set(cand_keys)
+                if has_stack_badge:
+                    for sk in self.STACKABLE_CONSUMABLE_KEYS:
+                        if sk in templates and sk not in seen_c:
+                            cand_keys.append(sk)
+                            seen_c.add(sk)
+                for ek in extra_manual_keys:
+                    if ek not in seen_c:
+                        cand_keys.append(ek)
+                        seen_c.add(ek)
+
             best_k = ""
             best_s = 0.0
             best_is_rad = False
-            for ik, tmpl24 in templates.items():
+            for ik in cand_keys:
+                tmpl24 = templates.get(ik)
+                if tmpl24 is None:
+                    continue
                 if has_stack_badge and ik in self.STACKABLE_CONSUMABLE_KEYS:
                     # Search clean lower half unaffected by top-left stack counter badge
                     res = cv2.matchTemplate(slot_36[14:, :], tmpl24[10:, :], cv2.TM_CCOEFF_NORMED)
@@ -2731,7 +3038,9 @@ class ItemBenchScanner:
                     best_s = score
                     best_k = ik
                     best_is_rad = False
-            for ik, tmpl24 in radiant_templates.items():
+                    if score >= 0.90 and not has_stack_badge and not distinct_radiant:
+                        break
+            for ik, tmpl24 in distinct_radiant.items():
                 res = cv2.matchTemplate(slot_36, tmpl24, cv2.TM_CCOEFF_NORMED)
                 _, max_val, _, _ = cv2.minMaxLoc(res)
                 score = float(max_val)
@@ -2742,15 +3051,7 @@ class ItemBenchScanner:
             if best_k:
                 base_key = best_k
                 is_radiant = best_is_rad
-                if (
-                    not is_radiant
-                    and base_key not in BASE_COMPONENTS_VI
-                    and base_key not in self.STACKABLE_CONSUMABLE_KEYS
-                    and not base_key.endswith("emblem")
-                    and base_key != "tftemblemchangeme"
-                    and base_key not in self._artifact_keys
-                    and not base_key.startswith("tacticians")
-                ):
+                if not is_radiant and self._is_radiant_eligible_key(base_key, all_artifact_keys):
                     rim_hsv = cv2.cvtColor(slot_36, cv2.COLOR_BGR2HSV)
                     rh_v = rim_hsv[:, :, 0][rim_mask]
                     rs_v = rim_hsv[:, :, 1][rim_mask]
@@ -2760,11 +3061,15 @@ class ItemBenchScanner:
                         | ((rv_v >= 232) & (rs_v <= 75))
                     )
                     is_radiant = float(gold_white.mean()) >= 0.38 and float(rv_v.mean()) >= 170.0
-                emit_key = (
-                    (f"{base_key}radiant" if not base_key.endswith("radiant") else base_key)
-                    if is_radiant
-                    else base_key
-                )
+                if is_radiant:
+                    if base_key == "luckyitemchest":
+                        emit_key = "radiantluckyitemchest"
+                    elif not base_key.endswith("radiant"):
+                        emit_key = f"{base_key}radiant"
+                    else:
+                        emit_key = base_key
+                else:
+                    emit_key = base_key
                 vi_name = ITEM_VI_NAMES.get(emit_key) or ITEM_VI_NAMES.get(base_key, base_key)
                 if is_radiant and "ánh sáng" not in vi_name.lower():
                     vi_name = f"{vi_name} (Ánh Sáng)"
@@ -2785,9 +3090,22 @@ class ItemBenchScanner:
         win: Dict[str, Any],
         anvil_pending: bool = False,
     ) -> List[Dict[str, Any]]:
-        """Multi-layout Armory / Anvil modal scanner (5-card, 4-card Anvil, and 3-card Armory/Support layouts)."""
+        """Multi-layout Armory / Anvil modal scanner with <2ms dark-arena pre-gate, BLAS shortlist & Radiant rim check."""
         if win_bgr is None or win_bgr.size == 0 or not win:
             return []
+        with self._lock:
+            templates = dict(self._templates)
+            distinct_radiant = dict(self._distinct_radiant_templates)
+            all_artifact_keys = frozenset(self._artifact_keys) | self._ARTIFACT_KEYS | ARTIFACT_ITEM_KEYS | {
+                "trinityforce",
+                "ludensecho",
+                "flickerblade",
+            }
+            blas_keys = list(self._blas_keys)
+            blas_key_set = set(self._blas_key_set)
+            blas_mat16 = self._blas_mat16
+        extra_manual_keys = [k for k in templates.keys() if k not in blas_key_set]
+
         ih, iw = win_bgr.shape[:2]
         win_left = int(win.get("left", 0))
         win_top = int(win.get("top", 0))
@@ -2830,17 +3148,17 @@ class ItemBenchScanner:
                 "click_pt": (sx, sy),
             })
 
-        templates = self._templates
-        radiant_templates = self._radiant_templates
         min_score = 0.66 if anvil_pending else 0.78
         min_matches = 2 if anvil_pending else 3
 
         def _eval_layout(slots: List[Dict[str, Any]], layout_name: str) -> Tuple[int, int, int, float, List[Dict[str, Any]]]:
+            # Pass 1 (<0.15ms): fast card visual-activity pre-gate (dark card + white text + icon brightness/contrast)
+            # so dark arenas with no Armory modal exit in <2ms instead of running thousands of matchTemplate calls!
             dark_count = 0
             text_dark_count = 0
-            matched_dark = 0
-            matched_scores: List[float] = []
-            entries: List[Dict[str, Any]] = []
+            icon_active_count = 0
+            smooth_icon_cards = 0
+            staged_cards: List[Tuple[int, List[int], Tuple[int, int], Optional[np.ndarray], bool]] = []
             for i, sl in enumerate(slots):
                 rect = sl.get("rect") or []
                 if len(rect) != 4:
@@ -2854,57 +3172,162 @@ class ItemBenchScanner:
                 txt_roi = card[int(rh * 0.55) : int(rh * 0.90), int(rw * 0.10) : int(rw * 0.90)]
                 if txt_roi.size == 0:
                     continue
-                txt_hsv = cv2.cvtColor(txt_roi, cv2.COLOR_BGR2HSV)
-                txt_v = txt_hsv[:, :, 2]
-                txt_s = txt_hsv[:, :, 1]
-                if float(np.median(txt_v)) >= 105.0:
+                # 2x2 strided subsampling (zero-copy view) keeps pre-gate <1.5ms even on 100% dark arenas
+                txt_sub = txt_roi[::2, ::2] if (txt_roi.shape[0] >= 16 and txt_roi.shape[1] >= 16) else txt_roi
+                txt_v_est = txt_sub.max(axis=2)
+                txt_med_v = float(np.median(txt_v_est))
+                if txt_med_v >= 105.0:
                     continue
                 dark_count += 1
-                white_ratio = float(((txt_v >= 155) & (txt_s <= 105)).mean())
-                if 0.015 <= white_ratio <= 0.45:
-                    text_dark_count += 1
+                if int(txt_v_est.max()) >= 155:
+                    txt_hsv = cv2.cvtColor(txt_sub, cv2.COLOR_BGR2HSV)
+                    txt_v = txt_hsv[:, :, 2]
+                    txt_s = txt_hsv[:, :, 1]
+                    white_ratio = float(((txt_v >= 155) & (txt_s <= 105)).mean())
+                    if 0.015 <= white_ratio <= 0.45:
+                        text_dark_count += 1
 
+                icon_roi = card[int(rh * 0.10) : int(rh * 0.58), int(rw * 0.18) : int(rw * 0.82)]
+                icon_ok = False
+                if icon_roi.size > 0:
+                    icon_sub = icon_roi[::2, ::2] if (icon_roi.shape[0] >= 16 and icon_roi.shape[1] >= 16) else icon_roi
+                    max_v = int(icon_sub.max())
+                    if max_v >= 115:
+                        icon_std = float(icon_sub.std())
+                        if icon_std >= 12.0:
+                            icon_v = icon_sub.max(axis=2)
+                            p95_v = float(np.percentile(icon_v, 95))
+                            if p95_v >= 95.0:
+                                icon_ok = True
+                                icon_active_count += 1
+                                if float(txt_v_est.std()) < 14.0 and txt_med_v < 65.0 and icon_std >= 22.0 and p95_v >= 135.0:
+                                    smooth_icon_cards += 1
+
+                click_pt = sl.get("click_pt") or (int(rect[0]) + rw // 2, int(rect[1]) + rh // 2)
+                click_xy = (int(click_pt[0]), int(click_pt[1]))
+                slot_i = int(sl.get("index", i))
+                staged_cards.append((slot_i, [int(rect[0]), int(rect[1]), rw, rh], click_xy, icon_roi if icon_ok else None, icon_ok))
+
+            # Pre-gate decision BEFORE any template matching:
+            can_match = (
+                dark_count >= 3
+                and icon_active_count >= min_matches
+                and bool(templates or distinct_radiant)
+                and (
+                    text_dark_count >= (1 if anvil_pending else 2)
+                    or smooth_icon_cards >= min_matches
+                )
+            )
+            if not can_match:
+                if anvil_pending and dark_count >= 3 and text_dark_count >= 3:
+                    synth_entries = [
+                        {
+                            "slot_idx": slot_i,
+                            "index": slot_i,
+                            "key": "",
+                            "name": f"Món #{slot_i + 1}",
+                            "is_radiant": False,
+                            "rect": r_abs,
+                            "click_pt": click_xy,
+                            "score": 0.0,
+                            "layout": layout_name,
+                        }
+                        for slot_i, r_abs, click_xy, _iroi, _iok in staged_cards
+                    ]
+                    return dark_count, text_dark_count, 0, 0.0, synth_entries
+                return dark_count, text_dark_count, 0, 0.0, []
+
+            # Pass 2: BLAS top-14 shortlist + fine matchTemplate only on top-14 unique base templates + Radiant rim check
+            matched_dark = 0
+            matched_scores: List[float] = []
+            entries: List[Dict[str, Any]] = []
+            for slot_i, r_abs, click_xy, icon_roi, icon_ok in staged_cards:
                 best_k = ""
                 best_s = 0.0
                 best_rad = False
-                if templates or radiant_templates:
-                    icon_roi = card[int(rh * 0.10) : int(rh * 0.58), int(rw * 0.18) : int(rw * 0.82)]
-                    if icon_roi.size > 0 and float(icon_roi.std()) >= 10.0:
-                        scaled_rois = [
-                            cv2.resize(icon_roi, (sz, sz), interpolation=cv2.INTER_AREA)
-                            for sz in (44, 52, 62)
-                        ]
+                best_loc: Tuple[int, int] = (0, 0)
+                best_sz_img: Optional[np.ndarray] = None
+                if icon_ok and icon_roi is not None:
+                    shortlist = self._blas_shortlist_16(
+                        icon_roi,
+                        ((29, 3), (35, 3), (41, 4)),
+                        blas_keys,
+                        blas_mat16,
+                        top_k=14,
+                    )
+                    if shortlist is None:
+                        cand_pairs = [(k, 1) for k in templates.keys()]
+                    else:
+                        cand_pairs = list(shortlist)
+                        seen_c = {k for k, _sc in cand_pairs}
+                        for ek in extra_manual_keys:
+                            if ek not in seen_c:
+                                cand_pairs.append((ek, 1))
+                                seen_c.add(ek)
+                    scaled_rois = [
+                        cv2.resize(icon_roi, (sz, sz), interpolation=cv2.INTER_AREA)
+                        for sz in (44, 52, 62)
+                    ]
+                    early_done = False
+                    for c_rank, (ik, pref_sc) in enumerate(cand_pairs):
+                        tmpl24 = templates.get(ik)
+                        if tmpl24 is None:
+                            continue
+                        # Check all 3 scales for top-4 BLAS candidates, and BLAS-winning scale for ranks 4..13
+                        sc_order = (
+                            (pref_sc,) + tuple(si for si in (0, 1, 2) if si != pref_sc)
+                            if c_rank < 4
+                            else (pref_sc,)
+                        )
+                        for si in sc_order:
+                            icon_sz_img = scaled_rois[si]
+                            res = cv2.matchTemplate(icon_sz_img, tmpl24, cv2.TM_CCOEFF_NORMED)
+                            _, max_val, _, max_loc = cv2.minMaxLoc(res)
+                            sc = float(max_val)
+                            if sc >= min_score and sc > best_s:
+                                best_s = sc
+                                best_k = ik
+                                best_rad = False
+                                best_loc = (int(max_loc[0]), int(max_loc[1]))
+                                best_sz_img = icon_sz_img
+                                if sc >= 0.86 and not distinct_radiant:
+                                    early_done = True
+                                    break
+                        if early_done:
+                            break
+                    if not early_done and distinct_radiant:
                         for icon_sz_img in scaled_rois:
-                            for ik, tmpl24 in templates.items():
+                            for ik, tmpl24 in distinct_radiant.items():
                                 res = cv2.matchTemplate(icon_sz_img, tmpl24, cv2.TM_CCOEFF_NORMED)
-                                _, max_val, _, _ = cv2.minMaxLoc(res)
-                                sc = float(max_val)
-                                if sc >= min_score and sc > best_s:
-                                    best_s = sc
-                                    best_k = ik
-                                    best_rad = False
-                            for ik, tmpl24 in radiant_templates.items():
-                                res = cv2.matchTemplate(icon_sz_img, tmpl24, cv2.TM_CCOEFF_NORMED)
-                                _, max_val, _, _ = cv2.minMaxLoc(res)
+                                _, max_val, _, max_loc = cv2.minMaxLoc(res)
                                 sc = float(max_val)
                                 if sc >= min_score and sc > best_s:
                                     best_s = sc
                                     best_k = ik
                                     best_rad = True
+                                    best_loc = (int(max_loc[0]), int(max_loc[1]))
+                                    best_sz_img = icon_sz_img
 
-                click_pt = sl.get("click_pt") or (int(rect[0]) + rw // 2, int(rect[1]) + rh // 2)
-                click_xy = (int(click_pt[0]), int(click_pt[1]))
-                slot_i = int(sl.get("index", i))
                 if best_k:
                     matched_dark += 1
                     matched_scores.append(best_s)
                     base_key = best_k
                     is_rad = bool(best_rad)
-                    emit_key = (
-                        (f"{base_key}radiant" if not base_key.endswith("radiant") else base_key)
-                        if is_rad
-                        else base_key
-                    )
+                    if (
+                        not is_rad
+                        and best_sz_img is not None
+                        and self._is_radiant_eligible_key(base_key, all_artifact_keys)
+                    ):
+                        is_rad = self._check_armory_radiant_rim(best_sz_img, best_loc[0], best_loc[1], tmpl_sz=24)
+                    if is_rad:
+                        if base_key == "luckyitemchest":
+                            emit_key = "radiantluckyitemchest"
+                        elif not base_key.endswith("radiant"):
+                            emit_key = f"{base_key}radiant"
+                        else:
+                            emit_key = base_key
+                    else:
+                        emit_key = base_key
                     vi_name = ITEM_VI_NAMES.get(emit_key) or ITEM_VI_NAMES.get(base_key, base_key)
                     if is_rad and "ánh sáng" not in vi_name.lower():
                         vi_name = f"{vi_name} (Ánh Sáng)"
@@ -2914,7 +3337,7 @@ class ItemBenchScanner:
                         "key": emit_key,
                         "name": vi_name,
                         "is_radiant": is_rad,
-                        "rect": [int(rect[0]), int(rect[1]), rw, rh],
+                        "rect": r_abs,
                         "click_pt": click_xy,
                         "score": round(best_s, 3),
                         "layout": layout_name,
@@ -2926,7 +3349,7 @@ class ItemBenchScanner:
                         "key": "",
                         "name": f"Món #{slot_i + 1}",
                         "is_radiant": False,
-                        "rect": [int(rect[0]), int(rect[1]), rw, rh],
+                        "rect": r_abs,
                         "click_pt": click_xy,
                         "score": 0.0,
                         "layout": layout_name,
@@ -2934,11 +3357,16 @@ class ItemBenchScanner:
             mean_sc = (sum(matched_scores) / len(matched_scores)) if matched_scores else 0.0
             return dark_count, text_dark_count, matched_dark, mean_sc, entries
 
-        evals = [
-            ("armory_5", *_eval_layout(layout_a, "armory_5")),
-            ("anvil_4", *_eval_layout(layout_b, "anvil_4")),
-            ("anvil_3", *_eval_layout(layout_c, "anvil_3")),
-        ]
+        evals: List[Tuple[str, int, int, int, float, List[Dict[str, Any]]]] = []
+        ev_a = ("armory_5", *_eval_layout(layout_a, "armory_5"))
+        evals.append(ev_a)
+        # Mathematically, anvil_4 (max 4 matches) and anvil_3 (max 3 matches) can never beat a 5/5 armory_5 match
+        if not (ev_a[1] >= 3 and ev_a[3] >= 5 and ev_a[4] >= 0.85):
+            ev_b = ("anvil_4", *_eval_layout(layout_b, "anvil_4"))
+            evals.append(ev_b)
+            # anvil_3 (max 3 matches) can never beat a 4/4 anvil_4 match
+            if not (ev_b[1] >= 3 and ev_b[3] >= 4 and ev_b[4] >= 0.85):
+                evals.append(("anvil_3", *_eval_layout(layout_c, "anvil_3")))
         # Valid layouts meeting dark-card & icon-match thresholds
         valid = [e for e in evals if e[1] >= 3 and e[3] >= min_matches]
         if valid:
@@ -2967,28 +3395,35 @@ class ItemBenchScanner:
         return []
 
     def _get_carousel_template(self, ik: str, size: int) -> Optional[Tuple[np.ndarray, np.ndarray]]:
-        """Get cached (bgr, gray) carousel item template resized to (size, size)."""
+        """Get cached (bgr, gray) carousel item template resized to (size, size) (thread-safe)."""
         ck = (ik, int(size))
-        cached = self._carousel_cache.get(ck)
-        if cached is not None:
-            return cached
-        src = self._carousel_raw_templates.get(ik)
-        if src is None:
-            src = self._templates.get(ik)
+        with self._lock:
+            cached = self._carousel_cache.get(ck)
+            if cached is not None:
+                return cached
+            src = self._carousel_raw_templates.get(ik)
+            if src is None:
+                src = self._templates.get(ik)
+            gen_snap = self._cache_gen
         if src is None or src.size == 0:
             return None
-        if len(self._carousel_cache) >= 2048:
-            self._carousel_cache.clear()
         interp = cv2.INTER_AREA if src.shape[0] >= size else cv2.INTER_LINEAR
         tmpl_bgr = cv2.resize(src, (size, size), interpolation=interp)
         tmpl_gray = cv2.cvtColor(tmpl_bgr, cv2.COLOR_BGR2GRAY)
         cached = (tmpl_bgr, tmpl_gray)
-        self._carousel_cache[ck] = cached
+        with self._lock:
+            if self._cache_gen == gen_snap:
+                if len(self._carousel_cache) >= 2048:
+                    self._carousel_cache.clear()
+                self._carousel_cache[ck] = cached
         return cached
 
     def _get_carousel_key_pools(self) -> Tuple[List[str], List[str], List[str]]:
-        """Partition loaded item icons into (base_components, emblems, stage5_all)."""
-        all_keys = list(self._templates.keys())
+        """Partition loaded item icons into (base_components, emblems, stage5_all) (thread-safe snapshot)."""
+        with self._lock:
+            tmpl_keys_set = set(self._templates.keys())
+            all_keys = list(tmpl_keys_set)
+            artifact_keys_snap = set(self._artifact_keys) | set(self._ARTIFACT_KEYS) | set(ARTIFACT_ITEM_KEYS)
         base_comps: List[str] = []
         emblems: List[str] = []
         s5p: List[str] = []
@@ -3003,7 +3438,7 @@ class ItemBenchScanner:
 
         # All 10 BASE_COMPONENTS_VI (incl. spatula & fryingpan)
         for k in BASE_COMPONENTS_VI.keys():
-            if k in self._templates and k not in seen_base:
+            if k in tmpl_keys_set and k not in seen_base:
                 base_comps.append(k)
                 seen_base.add(k)
 
@@ -3017,11 +3452,11 @@ class ItemBenchScanner:
 
         # Stage 5+: ALL cached completed items + Emblems + Artifacts + Spatula/Pan
         for k in ITEM_ROLE_MAP.keys():
-            if k in self._templates and not _excluded(k) and k not in seen_s5p:
+            if k in tmpl_keys_set and not _excluded(k) and k not in seen_s5p:
                 s5p.append(k)
                 seen_s5p.add(k)
         for k in ("spatula", "fryingpan"):
-            if k in self._templates and k not in seen_s5p:
+            if k in tmpl_keys_set and k not in seen_s5p:
                 s5p.append(k)
                 seen_s5p.add(k)
         for k in all_keys:
@@ -3030,8 +3465,7 @@ class ItemBenchScanner:
             if (
                 "emblem" in k
                 or k.startswith("artifact")
-                or k in self._artifact_keys
-                or k in self._ARTIFACT_KEYS
+                or k in artifact_keys_snap
                 or k not in BASE_COMPONENTS_VI
             ):
                 s5p.append(k)
@@ -3140,6 +3574,35 @@ class ItemBenchScanner:
         edge_energy = float(np.mean(np.hypot(gx, gy))) * 0.15
         return round(glow_energy + edge_energy, 3)
 
+    @staticmethod
+    def _has_carousel_dark_item_frame(
+        src_bgr: np.ndarray,
+        mx0: int,
+        my0: int,
+        tw_f: int,
+        rim_pad: int,
+    ) -> bool:
+        """Verify dark UI item frame perimeter around a matched carousel icon (rejects bright floor FPs & track drift)."""
+        fh, fw = src_bgr.shape[:2]
+        rx0 = max(0, mx0 - rim_pad)
+        ry0 = max(0, my0 - rim_pad)
+        rx1 = min(fw, mx0 + tw_f + rim_pad)
+        ry1 = min(fh, my0 + tw_f + rim_pad)
+        rim_crop = src_bgr[ry0:ry1, rx0:rx1]
+        if rim_crop.shape[0] < tw_f + 2 or rim_crop.shape[1] < tw_f + 2:
+            return True
+        rim_v = rim_crop.max(axis=2)
+        rim_strips = [
+            rim_v[: max(1, my0 - ry0), :].ravel(),
+            rim_v[min(rim_v.shape[0] - 1, my0 - ry0 + tw_f) :, :].ravel(),
+            rim_v[:, : max(1, mx0 - rx0)].ravel(),
+            rim_v[:, min(rim_v.shape[1] - 1, mx0 - rx0 + tw_f) :].ravel(),
+        ]
+        rim_all = np.concatenate([st for st in rim_strips if st.size > 0])
+        if rim_all.size == 0:
+            return True
+        return float((rim_all < 85).mean()) >= 0.12
+
     def _match_carousel_stage14(
         self,
         icon_ann_bgr: np.ndarray,
@@ -3185,11 +3648,13 @@ class ItemBenchScanner:
             (c26, f35, "lower"),
         ]
 
-        # Precompute & cache annulus inside_u8 masks per (full_w, full_h, s, cx_d, cy_d)
+        # Precompute & cache annulus inside_u8 masks per (full_w, full_h, s, cx_d, cy_d) under self._lock
         mask_key = (full_w, full_h, round(s, 3), int(round(cx_d)), int(round(cy_d)))
-        cached_masks = self._carousel_mask_cache.get(mask_key)
+        with self._lock:
+            cached_masks = self._carousel_mask_cache.get(mask_key)
+            gen_snap = self._cache_gen
         if cached_masks is None:
-            cached_masks = []
+            built_masks: List[Tuple[int, int, int, int, np.ndarray]] = []
             for tw_c, tw_f, half_mode in scale_specs:
                 if tw_c >= ds_w - 2 or tw_c >= ds_h - 2 or tw_f >= full_w - 2 or tw_f >= full_h - 2:
                     continue
@@ -3218,10 +3683,13 @@ class ItemBenchScanner:
                     outside |= (dy_n < -0.16)
                 if not bool(outside.all()):
                     inside_u8 = (~outside).astype(np.uint8)
-                    cached_masks.append((tw_c, tw_f, sy0, sy1, inside_u8))
-            if len(self._carousel_mask_cache) >= 32:
-                self._carousel_mask_cache.clear()
-            self._carousel_mask_cache[mask_key] = cached_masks
+                    built_masks.append((tw_c, tw_f, sy0, sy1, inside_u8))
+            cached_masks = built_masks
+            with self._lock:
+                if self._cache_gen == gen_snap:
+                    if len(self._carousel_mask_cache) >= 32:
+                        self._carousel_mask_cache.clear()
+                    self._carousel_mask_cache[mask_key] = cached_masks
 
         scale_slices: List[Tuple[int, int, int, np.ndarray, np.ndarray]] = [
             (tw_c, tw_f, sy0, ann_ds_gray[sy0:sy1, :], inside_u8)
@@ -3272,25 +3740,10 @@ class ItemBenchScanner:
                     sc_val = float(max_b)
                     if sc_val >= fine_thresh:
                         # For medium-confidence hits (<0.82), verify dark UI item frame perimeter (rejects bright floor FPs)
-                        if sc_val < 0.82:
-                            mx0 = fx0 + max_loc[0]
-                            my0 = fy0 + max_loc[1]
-                            rx0 = max(0, mx0 - rim_pad)
-                            ry0 = max(0, my0 - rim_pad)
-                            rx1 = min(full_w, mx0 + tw_f + rim_pad)
-                            ry1 = min(full_h, my0 + tw_f + rim_pad)
-                            rim_crop = icon_ann_bgr[ry0:ry1, rx0:rx1]
-                            if rim_crop.shape[0] >= tw_f + 2 and rim_crop.shape[1] >= tw_f + 2:
-                                rim_v = rim_crop.max(axis=2)
-                                rim_strips = [
-                                    rim_v[: max(1, my0 - ry0), :].ravel(),
-                                    rim_v[min(rim_v.shape[0] - 1, my0 - ry0 + tw_f) :, :].ravel(),
-                                    rim_v[:, : max(1, mx0 - rx0)].ravel(),
-                                    rim_v[:, min(rim_v.shape[1] - 1, mx0 - rx0 + tw_f) :].ravel(),
-                                ]
-                                rim_all = np.concatenate([st for st in rim_strips if st.size > 0])
-                                if rim_all.size > 0 and float((rim_all < 85).mean()) < 0.12:
-                                    continue
+                        if sc_val < 0.82 and not self._has_carousel_dark_item_frame(
+                            icon_ann_bgr, fx0 + int(max_loc[0]), fy0 + int(max_loc[1]), tw_f, rim_pad
+                        ):
+                            continue
                         ix_abs = arena_ox + ax0 + fx0 + max_loc[0] + tw_f * 0.5
                         iy_abs = arena_oy + ay0 + fy0 + max_loc[1] + tw_f * 0.5
                         raw_hits.append((sc_val, ik, ix_abs, iy_abs))
@@ -3365,12 +3818,14 @@ class ItemBenchScanner:
 
     def _get_carousel_vec16(self, ik: str) -> Optional[np.ndarray]:
         """Get cached zero-mean unit-norm 16x16 BGR float32 vector (768-D) for ultra-fast BLAS pre-screening."""
-        vec = self._carousel_vec_cache.get(ik)
-        if vec is not None:
-            return vec
-        src = self._carousel_raw_templates.get(ik)
-        if src is None:
-            src = self._templates.get(ik)
+        with self._lock:
+            vec = self._carousel_vec_cache.get(ik)
+            if vec is not None:
+                return vec
+            src = self._carousel_raw_templates.get(ik)
+            if src is None:
+                src = self._templates.get(ik)
+            gen_snap = self._cache_gen
         if src is None or src.size == 0:
             return None
         v = cv2.resize(src, (16, 16), interpolation=cv2.INTER_AREA).astype(np.float32).ravel()
@@ -3379,7 +3834,9 @@ class ItemBenchScanner:
         if nrm < 1e-5:
             return None
         v /= nrm
-        self._carousel_vec_cache[ik] = v
+        with self._lock:
+            if self._cache_gen == gen_snap:
+                self._carousel_vec_cache[ik] = v
         return v
 
     def _classify_carousel_proposals(
@@ -3402,10 +3859,13 @@ class ItemBenchScanner:
         f29 = max(19, int(round(29.0 * s)))
         f35 = max(22, int(round(35.0 * s)))
         pad = max(8, int(round(9.0 * s)))
+        rim_pad = max(3, int(round(4.0 * s)))
         fine_thresh = 0.65
 
         mat_key = tuple(cand_keys)
-        cached_mat = self._carousel_tmpl_mat_cache.get(mat_key)
+        with self._lock:
+            cached_mat = self._carousel_tmpl_mat_cache.get(mat_key)
+            gen_snap = self._cache_gen
         if cached_mat is None:
             valid_keys: List[str] = []
             vec_rows: List[np.ndarray] = []
@@ -3417,9 +3877,11 @@ class ItemBenchScanner:
             if not valid_keys:
                 return []
             tmpl_mat = np.stack(vec_rows, axis=1)  # (768, N)
-            if len(self._carousel_tmpl_mat_cache) >= 16:
-                self._carousel_tmpl_mat_cache.clear()
-            self._carousel_tmpl_mat_cache[mat_key] = (valid_keys, tmpl_mat)
+            with self._lock:
+                if self._cache_gen == gen_snap:
+                    if len(self._carousel_tmpl_mat_cache) >= 16:
+                        self._carousel_tmpl_mat_cache.clear()
+                    self._carousel_tmpl_mat_cache[mat_key] = (valid_keys, tmpl_mat)
         else:
             valid_keys, tmpl_mat = cached_mat
         n_cands = len(valid_keys)
@@ -3465,7 +3927,7 @@ class ItemBenchScanner:
             else:
                 shortlist_keys = valid_keys
 
-            # 2) Exact full-res 3-channel BGR matchTemplate verify (>= 0.65) with >= 0.84 early-exit
+            # 2) Exact full-res 3-channel BGR matchTemplate verify (>= 0.65) with dark UI frame gate & >= 0.84 early-exit
             max_tw = max(scales)
             half = max_tw // 2 + pad
             x0 = max(0, pcx - half)
@@ -3491,9 +3953,15 @@ class ItemBenchScanner:
                     _, max_b, _, max_loc = cv2.minMaxLoc(res_b)
                     sc_val = float(max_b)
                     if sc_val >= fine_thresh and sc_val > best_sc:
+                        mx0 = x0 + int(max_loc[0])
+                        my0 = y0 + int(max_loc[1])
+                        if sc_val < 0.82 and not self._has_carousel_dark_item_frame(
+                            icon_ann_bgr, mx0, my0, tw_f, rim_pad
+                        ):
+                            continue
                         best_sc = sc_val
-                        ix_abs = arena_ox + ax0 + x0 + max_loc[0] + tw_f * 0.5
-                        iy_abs = arena_oy + ay0 + y0 + max_loc[1] + tw_f * 0.5
+                        ix_abs = arena_ox + ax0 + mx0 + tw_f * 0.5
+                        iy_abs = arena_oy + ay0 + my0 + tw_f * 0.5
                         best_hit = (sc_val, ik, ix_abs, iy_abs)
                         if sc_val >= 0.84:
                             early_done = True
@@ -3519,6 +3987,7 @@ class ItemBenchScanner:
         f29 = max(19, int(round(29.0 * s)))
         f35 = max(22, int(round(35.0 * s)))
         half_p = max(20, int(round(32.0 * s)))
+        rim_pad = max(3, int(round(4.0 * s)))
         fine_thresh = 0.65
 
         confirmed: List[Tuple[float, str, float, float]] = []
@@ -3563,9 +4032,18 @@ class ItemBenchScanner:
                 _, max_b, _, max_loc = cv2.minMaxLoc(res_b)
                 sc_val = float(max_b)
                 if sc_val >= fine_thresh and sc_val > best_sc:
+                    mx0 = x0 + int(max_loc[0])
+                    my0 = y0 + int(max_loc[1])
+                    matched_crop = arena_bgr[my0 : my0 + tw_f, mx0 : mx0 + tw_f]
+                    if matched_crop.size == 0 or float(matched_crop.std()) < 14.0:
+                        continue
+                    if sc_val < 0.82 and not self._has_carousel_dark_item_frame(
+                        arena_bgr, mx0, my0, tw_f, rim_pad
+                    ):
+                        continue
                     best_sc = sc_val
-                    ix_abs = arena_ox + x0 + max_loc[0] + tw_f * 0.5
-                    iy_abs = arena_oy + y0 + max_loc[1] + tw_f * 0.5
+                    ix_abs = arena_ox + mx0 + tw_f * 0.5
+                    iy_abs = arena_oy + my0 + tw_f * 0.5
                     best_hit = (sc_val, ik, ix_abs, iy_abs)
                     if sc_val >= 0.84:
                         break
@@ -3650,7 +4128,7 @@ class ItemBenchScanner:
                 arena, pt_xy, origin_xy=(arena_ox, arena_oy), scale=s, radius=radius
             )
 
-        # Full-res (ds=1.0) HP-invariant Ally & Enemy Tactician detection
+        # Full-res (ds=1.0) HP-invariant Ally & Enemy Tactician detection (multi-monitor relative coords)
         tac_res = BoardVisionScanner.detect_carousel_tacticians(
             arena,
             origin_x=arena_ox,
@@ -3659,12 +4137,16 @@ class ItemBenchScanner:
             my_hp=my_hp,
             colorblind_fallback=colorblind_fallback,
             win_right=win_right,
+            win_left=win_left,
+            win_top=win_top,
         )
         tac_xy = tac_res["ally_xy"]
         ally_candidates = tac_res["ally_candidates"]
         enemy_tacticians_xy = tac_res["enemies_xy"]
 
-        if not self._templates:
+        with self._lock:
+            has_templates = bool(self._templates)
+        if not has_templates:
             return {
                 "center_xy": center_xy,
                 "ring_radii": ring_radii,
@@ -3806,6 +4288,7 @@ class AugmentModalScanner:
         s = max(0.4, float(hud_scale))
         cx = win_left + win_w / 2.0
         modal_cy = win_top + win_h * (535.0 / 1080.0)
+        gold_wide_top = int(round((win_top + win_h) - (1080.0 - 876.0) * s))
         cards: List[Dict[str, Any]] = []
         for idx, dx in enumerate((-430.0, 0.0, 430.0)):
             card_cx = cx + dx * s
@@ -3813,37 +4296,11 @@ class AugmentModalScanner:
             card_y = int(round(modal_cy - 260.0 * s))
             card_w = max(1, int(round(340.0 * s)))
             card_h = max(1, int(round(520.0 * s)))
-            card_bottom = card_y + card_h
-            cards.append({
-                "index": idx,
-                "card_rect": [card_x, card_y, card_w, card_h],
-                "icon_rect": [
-                    int(round(card_cx - 88.0 * s)),
-                    int(round(card_y + 70.0 * s)),
-                    max(1, int(round(176.0 * s))),
-                    max(1, int(round(152.0 * s))),
-                ],
-                "title_search_rect": [
-                    int(round(card_cx - 128.0 * s)),
-                    int(round(card_y + 242.0 * s)),
-                    max(1, int(round(256.0 * s))),
-                    max(1, int(round(84.0 * s))),
-                ],
-                "title_rect": [
-                    int(round(card_cx - 126.0 * s)),
-                    int(round(card_y + 258.0 * s)),
-                    max(1, int(round(252.0 * s))),
-                    max(1, int(round(56.0 * s))),
-                ],
-                "reroll_rect": [
-                    int(round(card_cx - 56.0 * s)),
-                    int(round(card_bottom + 52.0 * s)),
-                    max(1, int(round(112.0 * s))),
-                    max(1, int(round(44.0 * s))),
-                ],
-                "click_pt": (int(round(card_cx)), int(round(modal_cy))),
-                "reroll_pt": (int(round(card_cx)), int(round(card_bottom + 74.0 * s))),
-            })
+            cards.append(
+                AugmentModalScanner._rebuild_card_dict(
+                    idx, card_x, card_y, card_w, card_h, s, gold_wide_top=gold_wide_top
+                )
+            )
         return cards
 
     @staticmethod
@@ -3854,12 +4311,21 @@ class AugmentModalScanner:
         w: int,
         h: int,
         hud_scale: float,
+        gold_wide_top: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Rebuild all derived sub-rectangles & click points from a refined card_rect."""
         s = max(0.4, float(hud_scale))
         s_card = max(0.4, float(h) / 520.0)
         card_cx = abs_x + w * 0.5
         card_bottom = abs_y + h
+        reroll_y = int(round(card_bottom + 52.0 * s))
+        reroll_h = max(1, int(round(44.0 * s)))
+        reroll_pt_y = int(round(card_bottom + 74.0 * s))
+        if int(idx) == 1 and gold_wide_top is not None:
+            max_mid_bottom = int(gold_wide_top) - 1
+            if reroll_y + reroll_h > max_mid_bottom:
+                reroll_h = max(12, max_mid_bottom - reroll_y)
+                reroll_pt_y = min(reroll_pt_y, reroll_y + max(1, reroll_h // 2))
         return {
             "index": int(idx),
             "card_rect": [int(abs_x), int(abs_y), int(w), int(h)],
@@ -3883,12 +4349,12 @@ class AugmentModalScanner:
             ],
             "reroll_rect": [
                 int(round(card_cx - 56.0 * s)),
-                int(round(card_bottom + 52.0 * s)),
+                reroll_y,
                 max(1, int(round(112.0 * s))),
-                max(1, int(round(44.0 * s))),
+                reroll_h,
             ],
             "click_pt": (int(round(card_cx)), int(round(abs_y + h * 0.5))),
-            "reroll_pt": (int(round(card_cx)), int(round(card_bottom + 74.0 * s))),
+            "reroll_pt": (int(round(card_cx)), reroll_pt_y),
         }
 
     @staticmethod
@@ -3933,6 +4399,7 @@ class AugmentModalScanner:
         in_w = max(10, int(round(18.0 * s)))
 
         # Normalize nominal cards into relative rectangles and clean fallback dicts
+        gold_wide_top = int(round((win_top + ih) - (1080.0 - 876.0) * s))
         nom_rects: List[Tuple[int, int, int, int, int]] = []
         nom_clean: List[Dict[str, Any]] = []
         for i, card in enumerate(nominal_cards):
@@ -3945,7 +4412,11 @@ class AugmentModalScanner:
             rw = max(24, int(cr[2]))
             rh = max(40, int(cr[3]))
             nom_rects.append((idx, rx, ry, rw, rh))
-            nom_clean.append(AugmentModalScanner._rebuild_card_dict(idx, int(cr[0]), int(cr[1]), rw, rh, s))
+            nom_clean.append(
+                AugmentModalScanner._rebuild_card_dict(
+                    idx, int(cr[0]), int(cr[1]), rw, rh, s, gold_wide_top=gold_wide_top
+                )
+            )
 
         # Convert a single bounding box around all 3 cards (+search margin) to HSV once
         pad_roi = max_shift + in_off + in_w + 8
@@ -4130,7 +4601,9 @@ class AugmentModalScanner:
             if strong:
                 strong_border_count += 1
             refined_cards.append(
-                AugmentModalScanner._rebuild_card_dict(idx, win_left + rx, win_top + ry, rw, rh, s)
+                AugmentModalScanner._rebuild_card_dict(
+                    idx, win_left + rx, win_top + ry, rw, rh, s, gold_wide_top=gold_wide_top
+                )
             )
 
         # Symmetry validation across left/center/right cards

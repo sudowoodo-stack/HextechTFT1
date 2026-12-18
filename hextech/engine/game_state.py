@@ -499,13 +499,32 @@ class TFTGameStateTracker:
             if streak is not None:
                 self.streak = streak
             if in_combat is not None:
-                self.in_combat = in_combat
+                was_in_combat = bool(self.in_combat)
+                self.in_combat = bool(in_combat)
+                if was_in_combat and not self.in_combat:
+                    self._reconcile_deferred_star_merges()
             if shop is not None and not self._is_stale("shop", capture_ts):
                 self.shop = list(shop[:5]) + [None] * max(0, 5 - len(shop))
                 self._touch_domain("shop", ts=capture_ts)
             if item_bench is not None and not self._is_stale("item_bench", capture_ts):
                 self.item_bench = list(item_bench)
                 self._touch_domain("item_bench", ts=capture_ts)
+
+    def set_in_combat(self, in_combat: bool) -> None:
+        """Thread-safely update combat flag and reconcile deferred board+bench star merges on combat -> planning exit."""
+        with self._lock:
+            was_in_combat = bool(self.in_combat)
+            self.in_combat = bool(in_combat)
+            if was_in_combat and not self.in_combat:
+                self._reconcile_deferred_star_merges()
+
+    def update_phase(self, phase: str) -> None:
+        """Update combat state from normalized phase string ('combat' | 'planning' | 'carousel' | 'augment') with deferred star-merge reconciliation."""
+        p = str(phase or "").strip().lower()
+        if p == "combat":
+            self.set_in_combat(True)
+        elif p in ("planning", "carousel", "augment"):
+            self.set_in_combat(False)
 
     def clear_shop_slot(self, slot_idx: int) -> None:
         """Thread-safely clear a purchased shop slot and stamp shop domain freshness."""
@@ -774,12 +793,12 @@ class TFTGameStateTracker:
             if changed:
                 self._touch_domain("board")
 
-    def _check_star_merge_detail(self, ck: str) -> Tuple[bool, bool]:
-        """Automatically merge 3 identical-star units (1★->2★->3★) prioritizing board; returns (merged_any, merged_board)."""
+    def _check_star_merge_detail(self, ck: str, *, bench_only: bool = False) -> Tuple[bool, bool]:
+        """Automatically merge 3 identical-star units (1★->2★->3★) prioritizing board (or bench-only during combat); returns (merged_any, merged_board)."""
         merged_any = False
         merged_board = False
         for star in (1, 2):
-            board_locs = [rc for rc, u in self.board.items() if u.key == ck and u.star == star]
+            board_locs = [] if bench_only else [rc for rc, u in self.board.items() if u.key == ck and u.star == star]
             # Sort real bench slots (0..8) before any temporary sentinel (-1) so real slots are kept & sentinel consumed first
             bench_locs = sorted(
                 (idx for idx, u in self.bench.items() if u.key == ck and u.star == star),
@@ -835,7 +854,7 @@ class TFTGameStateTracker:
                 if keeper_loc[0] == "board" and u.identity_verified:
                     self._set_last_known_hex(ck, keeper_loc[1], u.star)
                 merged_any = True
-                board_locs = [rc for rc, unit in self.board.items() if unit.key == ck and unit.star == star]
+                board_locs = [] if bench_only else [rc for rc, unit in self.board.items() if unit.key == ck and unit.star == star]
                 bench_locs = sorted(
                     (idx for idx, unit in self.bench.items() if unit.key == ck and unit.star == star),
                     key=lambda idx: (1 if idx < 0 else 0, idx),
@@ -843,9 +862,33 @@ class TFTGameStateTracker:
                 total = len(board_locs) + len(bench_locs)
         return merged_any, merged_board
 
-    def _check_star_merge(self, ck: str) -> bool:
-        """Automatically merge 3 identical-star units (1★->2★->3★) prioritizing units on board."""
-        merged_any, _ = self._check_star_merge_detail(ck)
+    def _reconcile_deferred_star_merges(self) -> Tuple[bool, bool]:
+        """Sweep all champion keys on bench and apply full board+bench star merges deferred during combat."""
+        merged_any_all = False
+        merged_board_all = False
+        bench_keys = list(
+            dict.fromkeys(
+                u.key for u in self.bench.values()
+                if u.key and u.key != "unknown"
+            )
+        )
+        for ck in bench_keys:
+            m_any, m_board = self._check_star_merge_detail(ck, bench_only=False)
+            if m_any:
+                merged_any_all = True
+            if m_board:
+                merged_board_all = True
+        if merged_any_all:
+            self._recount_equipped()
+            if merged_board_all:
+                self._touch_domain("bench", "board")
+            else:
+                self._touch_domain("bench")
+        return merged_any_all, merged_board_all
+
+    def _check_star_merge(self, ck: str, *, bench_only: bool = False) -> bool:
+        """Automatically merge 3 identical-star units (1★->2★->3★) prioritizing units on board (or bench-only during combat)."""
+        merged_any, _ = self._check_star_merge_detail(ck, bench_only=bench_only)
         return merged_any
 
     def record_buy(self, champ_key: str) -> Optional[int]:
@@ -854,6 +897,7 @@ class TFTGameStateTracker:
         if not ck:
             return None
         with self._lock:
+            bench_only = bool(self.in_combat)
             first_empty = next((i for i in range(9) if i not in self.bench), None)
             max_search = first_empty if first_empty is not None else 9
             reclaim_slot = next(
@@ -869,19 +913,19 @@ class TFTGameStateTracker:
                 self.bench[slot] = TrackedUnit(key=ck, star=1)
                 self._unknown_bench_created_ts.pop(slot, None)
                 self._pending_bench_unknowns.pop(slot, None)
-                _, merged_board = self._check_star_merge_detail(ck)
+                _, merged_board = self._check_star_merge_detail(ck, bench_only=bench_only)
                 self._recount_equipped()
                 if merged_board:
                     self._touch_domain("bench", "board")
                 else:
                     self._touch_domain("bench")
                 return slot
-            # Bench 9/9 full: allow legal 3-copy merge via temporary sentinel slot (-1)
-            c1_board = sum(1 for u in self.board.values() if u.key == ck and u.star == 1)
+            # Bench 9/9 full: allow legal 3-copy merge via temporary sentinel slot (-1) (bench-only during combat!)
+            c1_board = 0 if bench_only else sum(1 for u in self.board.values() if u.key == ck and u.star == 1)
             c1_bench = sum(1 for u in self.bench.values() if u.key == ck and u.star == 1)
             if c1_board + c1_bench >= 2:
                 self.bench[-1] = TrackedUnit(key=ck, star=1)
-                merged, merged_board = self._check_star_merge_detail(ck)
+                merged, merged_board = self._check_star_merge_detail(ck, bench_only=bench_only)
                 if -1 in self.bench:
                     sentinel_u = self.bench.pop(-1)
                     if merged:

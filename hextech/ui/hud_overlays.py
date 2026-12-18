@@ -36,6 +36,17 @@ if sys.platform == "win32":
         wintypes.LPARAM,
     )
 
+    try:
+        _USER32 = ctypes.WinDLL("user32", use_last_error=True)
+        _USER32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.c_void_p]
+        _USER32.GetMonitorInfoW.restype = wintypes.BOOL
+        _USER32.EnumDisplayMonitors.argtypes = [wintypes.HDC, ctypes.c_void_p, _MONITOR_ENUM_PROC, wintypes.LPARAM]
+        _USER32.EnumDisplayMonitors.restype = wintypes.BOOL
+    except Exception:
+        _USER32 = None
+else:
+    _USER32 = None
+
 from PySide6.QtCore import QPointF, QRect, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QGuiApplication, QLinearGradient, QPainter, QPen
 from PySide6.QtWidgets import QWidget
@@ -48,18 +59,12 @@ from ..theme import TIER_COLORS, apply_win32_click_through
 
 def _get_win32_monitor_rects() -> List[Tuple[str, int, int, int, int]]:
     """Return [(device_name, left, top, width, height), ...] in Win32 physical pixels."""
-    if sys.platform != "win32":
+    if sys.platform != "win32" or _USER32 is None:
         return []
     monitors: List[Tuple[str, int, int, int, int]] = []
     try:
-        user32 = ctypes.windll.user32
-        get_monitor_info = user32.GetMonitorInfoW
-        get_monitor_info.argtypes = [wintypes.HMONITOR, ctypes.c_void_p]
-        get_monitor_info.restype = wintypes.BOOL
-
-        enum_monitors = user32.EnumDisplayMonitors
-        enum_monitors.argtypes = [wintypes.HDC, ctypes.c_void_p, _MONITOR_ENUM_PROC, wintypes.LPARAM]
-        enum_monitors.restype = wintypes.BOOL
+        get_monitor_info = _USER32.GetMonitorInfoW
+        enum_monitors = _USER32.EnumDisplayMonitors
 
         def _cb(hmon, _hdc, lprect, _lparam) -> bool:
             mi = _MONITORINFOEXW()
@@ -800,27 +805,35 @@ class CardTagOverlay(_ClickThroughLayer):
         super().__init__()
         self._tags: List[Tuple[QRect, str, QColor]] = []
         self._dpr: float = 1.0
+        self._last_tags_sig: Optional[Tuple] = None
 
     def show_tags(self, win: Dict[str, Any], tags: List[Tuple[List[int], str, str]]) -> None:
         if not win.get("found") or not tags:
-            self.hide()
+            self._tags = []
+            self._last_tags_sig = None
+            if self.isVisible():
+                self.hide()
             return
         wl, wt = int(win["left"]), int(win["top"])
-        dpr = self.set_physical_geometry(wl, wt, int(win["width"]), int(win["height"]))
+        ww, wh = int(win["width"]), int(win["height"])
+        dpr = self.set_physical_geometry(wl, wt, ww, wh)
         self._dpr = dpr
-        self._tags = [
-            (
-                QRect(
-                    int(round((r[0] - wl) / dpr)),
-                    int(round((r[1] - wt) / dpr)),
-                    max(1, int(round(r[2] / dpr))),
-                    max(1, int(round(r[3] / dpr))),
-                ),
-                txt,
-                QColor(col),
-            )
-            for r, txt, col in tags
-        ]
+        parsed: List[Tuple[QRect, str, QColor]] = []
+        tag_sig_items = []
+        for r, txt, col in tags:
+            qx = int(round((r[0] - wl) / dpr))
+            qy = int(round((r[1] - wt) / dpr))
+            qw = max(1, int(round(r[2] / dpr)))
+            qh = max(1, int(round(r[3] / dpr)))
+            t_s = str(txt)
+            c_s = str(col)
+            parsed.append((QRect(qx, qy, qw, qh), t_s, QColor(c_s)))
+            tag_sig_items.append((qx, qy, qw, qh, t_s, c_s))
+        sig = (wl, wt, ww, wh, round(float(dpr or 1.0), 3), tuple(tag_sig_items))
+        if self.isVisible() and sig == self._last_tags_sig:
+            return
+        self._tags = parsed
+        self._last_tags_sig = sig
         if not self.isVisible():
             self.show()
         self.update()
@@ -890,6 +903,7 @@ class AugmentOverlay(_ClickThroughLayer):
         self._payload: Dict[str, Any] = {}
         self._choices: List[Dict[str, Any]] = []
         self._dpr: float = 1.0
+        self._last_render_sig: Optional[Tuple] = None
 
     @staticmethod
     def _normalize_rarity(raw: Any) -> Tuple[str, str]:
@@ -1088,7 +1102,9 @@ class AugmentOverlay(_ClickThroughLayer):
         if not payload or (not force_show and not win.get("found")):
             self._payload = {}
             self._choices = []
-            self.hide()
+            self._last_render_sig = None
+            if self.isVisible():
+                self.hide()
             return
 
         if isinstance(payload, dict):
@@ -1100,13 +1116,17 @@ class AugmentOverlay(_ClickThroughLayer):
         else:
             self._payload = {}
             self._choices = []
-            self.hide()
+            self._last_render_sig = None
+            if self.isVisible():
+                self.hide()
             return
 
         if not raw_choices:
             self._payload = {}
             self._choices = []
-            self.hide()
+            self._last_render_sig = None
+            if self.isVisible():
+                self.hide()
             return
 
         wl = int(win.get("left") or 0)
@@ -1115,12 +1135,12 @@ class AugmentOverlay(_ClickThroughLayer):
         ph = max(400, int(win.get("height") or 1080))
         if force_show:
             self._dpr = 1.0
-            self.setGeometry(wl, wt, pw, ph)
+            target_rect = QRect(wl, wt, pw, ph)
+            if self.geometry() != target_rect:
+                self.setGeometry(target_rect)
         else:
             self._dpr = self.set_physical_geometry(wl, wt, pw, ph)
 
-        self._win = win
-        self._payload = norm_payload
         aug_cards = win.get("augment_cards") or []
         best_idx = norm_payload.get("best_idx")
         reroll_indices = set(norm_payload.get("reroll_indices") or [])
@@ -1145,11 +1165,59 @@ class AugmentOverlay(_ClickThroughLayer):
             enriched.append(entry)
 
         if not enriched:
+            self._payload = {}
             self._choices = []
-            self.hide()
+            self._last_render_sig = None
+            if self.isVisible():
+                self.hide()
             return
 
+        def _t_seq(val: Any) -> Tuple[Any, ...]:
+            return tuple(val) if isinstance(val, (list, tuple)) else ()
+
+        sc_raw = round(float(win.get("hud_scale") or win.get("scale") or 1.0), 3)
+        choices_sig = tuple(
+            (
+                _t_seq(ch.get("card_rect")),
+                _t_seq(ch.get("title_rect")),
+                _t_seq(ch.get("reroll_rect")),
+                _t_seq(ch.get("reroll_pt")),
+                bool(ch.get("is_best")),
+                bool(ch.get("reroll_recommended")),
+                str(ch.get("tier") or ""),
+                str(ch.get("score") if ch.get("score") is not None else ""),
+                str(ch.get("avg_place") if ch.get("avg_place") is not None else ""),
+                str(ch.get("meta_tier") or ""),
+                str(ch.get("rarity") or ""),
+                tuple(ch.get("categories") or ())
+                if isinstance(ch.get("categories"), (list, tuple))
+                else (str(ch.get("categories") or ""),),
+                str(ch.get("name") or ""),
+                str(ch.get("badge") or ""),
+                str(ch.get("action") or ""),
+                str(ch.get("pivot_comp_title") or ""),
+                tuple(self._extract_breakdown(ch)),
+            )
+            for ch in enriched
+        )
+        sig = (
+            wl,
+            wt,
+            pw,
+            ph,
+            round(float(self._dpr or 1.0), 3),
+            sc_raw,
+            str(norm_payload.get("stage") or ""),
+            str(norm_payload.get("comp_title") or ""),
+            choices_sig,
+        )
+        if self.isVisible() and sig == self._last_render_sig:
+            return
+
+        self._win = win
+        self._payload = norm_payload
         self._choices = enriched
+        self._last_render_sig = sig
         if not self.isVisible():
             self.show()
         self.update()
@@ -1526,6 +1594,7 @@ class HUDManager:
         self._dnd_mode: bool = bool(cfg.dnd_mode)
         self._fg_pending_hide: bool = False
         self._overlays_hidden_by_fg: bool = True
+        self._signals_disconnected: bool = False
 
         self.pool_overlay = PoolWinOverlay()
         self.board_overlay = BoardGridGhostOverlay()
@@ -1585,21 +1654,22 @@ class HUDManager:
     def set_foreground(self, is_fg: bool, is_app_fg: bool = False, immediate: bool = False) -> None:
         new_fg = bool(is_fg)
         self._is_tft_fg = new_fg
-        if new_fg:
+        if new_fg and self._is_tft_fg_live():
             was_pending = self._fg_pending_hide
             if self._fg_hide_timer.isActive():
                 self._fg_hide_timer.stop()
             self._fg_pending_hide = False
             if self._overlays_hidden_by_fg or was_pending:
                 self._overlays_hidden_by_fg = False
-                if self.board_grid_visible:
+                if self.board_grid_visible and self._is_tft_fg_live():
                     self.refresh_board_grid()
-                if self.pool_enabled and self._last_aug_payload:
+                if self.pool_enabled and self._last_aug_payload and self._is_tft_fg_live():
                     self.augment_overlay.show_advice(self.runner.roi.last_window, self._last_aug_payload)
-                if self.pool_enabled and self._last_armory_tags:
+                if self.pool_enabled and self._last_armory_tags and self._is_tft_fg_live():
                     self.armory_overlay.show_tags(self.runner.roi.last_window, self._last_armory_tags)
             return
 
+        self._is_tft_fg = False
         # Transitioning to non-TFT foreground: hide immediately on explicit DND/minimize/app-fg or already hidden;
         # otherwise wait 400ms (2 ticks) so transient UE 5.7/DWM focus flickers never hide+reshow WDA overlays.
         if immediate or bool(is_app_fg) or self._overlays_hidden_by_fg:
@@ -1744,6 +1814,23 @@ class HUDManager:
         )
 
     def close_all(self) -> None:
+        if not self._signals_disconnected:
+            self._signals_disconnected = True
+            for sig_name, slot in (
+                ("pool_hud_signal", self._on_pool_update),
+                ("item_hud_signal", self._on_item_advice),
+                ("augment_hud_signal", self._on_augment_tags),
+                ("armory_hud_signal", self._on_armory_tags),
+                ("scout_toast_signal", self._on_scout_report),
+                ("shadow_plan_signal", self._on_shadow_plan),
+                ("step_guide_signal", self._on_step_guide),
+            ):
+                sig = getattr(self.runner, sig_name, None)
+                if sig is not None:
+                    try:
+                        sig.disconnect(slot)
+                    except (RuntimeError, TypeError):
+                        pass
         if self._fg_hide_timer.isActive():
             self._fg_hide_timer.stop()
         self._fg_pending_hide = False

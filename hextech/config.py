@@ -4,14 +4,28 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import math
 import os
+import shutil
 import threading
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
+_LOGGER = logging.getLogger(__name__)
 _CONFIG_SAVE_LOCK = threading.RLock()
+
+_INT_CLAMP_BOUNDS: Dict[str, Tuple[int, int]] = {
+    "roll_delay_ms": (150, 2000),
+    "eco_threshold": (0, 100),
+    "overlay_w": (320, 2400),
+    "overlay_h": (120, 900),
+}
+_FLOAT_CLAMP_BOUNDS: Dict[str, Tuple[float, float]] = {
+    "match_threshold": (0.45, 0.98),
+}
+_RECT_LIST_KEYS = {"vung_cua_hang", "vung_vang"}
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
@@ -123,14 +137,27 @@ class BotConfig:
             try:
                 raw = json.loads(path.read_text(encoding="utf-8"))
                 if not isinstance(raw, dict):
-                    return cls()
+                    raise ValueError(f"Expected JSON object in {path.name}, got {type(raw).__name__}")
                 defaults = asdict(cls())
                 filtered: Dict[str, Any] = {}
                 for k, default_val in defaults.items():
                     if k in raw:
-                        filtered[k] = _coerce_config_value(raw[k], default_val)
+                        filtered[k] = _coerce_config_value(raw[k], default_val, key=k)
                 return cls(**filtered)
-            except Exception:
+            except Exception as exc:
+                bak_path = path.with_name(f"{path.stem}.corrupt.bak")
+                try:
+                    os.replace(str(path), str(bak_path))
+                except Exception:
+                    try:
+                        shutil.copy2(str(path), str(bak_path))
+                    except Exception:
+                        pass
+                warn_msg = (
+                    f"[HextechTFT] Warning: Failed to parse config '{path}' ({exc}); "
+                    f"backed up corrupt file to '{bak_path}' and fell back to defaults."
+                )
+                _LOGGER.warning(warn_msg)
                 return cls()
 
 
@@ -150,8 +177,8 @@ def _atomic_write_json(path: Path, payload: Any) -> None:
         raise
 
 
-def _coerce_config_value(raw_val: Any, default_val: Any) -> Any:
-    """Safely validate/coerce a loaded JSON field to match default_val's type, falling back to default_val."""
+def _coerce_config_value(raw_val: Any, default_val: Any, key: str = "") -> Any:
+    """Safely validate/coerce a loaded JSON field to match default_val's type & numeric bounds, falling back to default_val."""
     if raw_val is None:
         return copy.deepcopy(default_val)
     if isinstance(default_val, bool):
@@ -173,18 +200,28 @@ def _coerce_config_value(raw_val: Any, default_val: Any) -> Any:
             if isinstance(raw_val, float):
                 if not math.isfinite(raw_val):
                     return default_val
-                return int(round(raw_val))
-            return int(raw_val)
+                val_i = int(round(raw_val))
+            else:
+                val_i = int(raw_val)
         except (TypeError, ValueError, OverflowError):
             return default_val
+        if key in _INT_CLAMP_BOUNDS:
+            lo_i, hi_i = _INT_CLAMP_BOUNDS[key]
+            val_i = max(lo_i, min(hi_i, val_i))
+        return val_i
     if isinstance(default_val, float):
         if isinstance(raw_val, bool):
             return default_val
         try:
             f = float(raw_val)
-            return f if math.isfinite(f) else default_val
+            if not math.isfinite(f):
+                return default_val
         except (TypeError, ValueError, OverflowError):
             return default_val
+        if key in _FLOAT_CLAMP_BOUNDS:
+            lo_f, hi_f = _FLOAT_CLAMP_BOUNDS[key]
+            f = max(lo_f, min(hi_f, f))
+        return f
     if isinstance(default_val, str):
         return raw_val if isinstance(raw_val, str) else default_val
     if isinstance(default_val, list):
@@ -201,6 +238,12 @@ def _coerce_config_value(raw_val: Any, default_val: Any) -> Any:
                     coerced_ints.append(int(item))
                 except (TypeError, ValueError, OverflowError):
                     return copy.deepcopy(default_val)
+            is_rect_field = (
+                key in _RECT_LIST_KEYS
+                or (len(coerced_ints) == 4 and default_val[2] > 0 and default_val[3] > 0)
+            )
+            if is_rect_field and (coerced_ints[2] <= 0 or coerced_ints[3] <= 0):
+                return copy.deepcopy(default_val)
             return coerced_ints
         return list(raw_val)
     return copy.deepcopy(default_val)

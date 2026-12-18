@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import math
-from typing import Callable, Dict, List, Optional, Set, Tuple
+import threading
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from PySide6.QtCore import QPointF, Qt, Signal
+from PySide6.QtCore import QObject, QPointF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QDialog,
@@ -137,6 +138,12 @@ class HexBoardCanvas(QWidget):
                 break
 
 
+class _ScanResultBridge(QObject):
+    """Thread-safe Qt signal bridge marshalling background board scans back to the GUI thread."""
+
+    scan_finished = Signal(object)
+
+
 class TacticalBoardDialog(QDialog):
     """Floating tactical 28-hex board manager (Scan, Clear, Grid Overlay, ±4px Nudge, Mirror F10)."""
 
@@ -156,6 +163,13 @@ class TacticalBoardDialog(QDialog):
         self.on_scan = on_scan
         self.on_mirror = on_mirror
         self.nudge_x, self.nudge_y = initial_nudge
+        self._closed: bool = False
+        self._scanning: bool = False
+        self._scan_bridge = _ScanResultBridge(self)
+        self._scan_bridge.scan_finished.connect(
+            self._on_scan_finished,
+            Qt.ConnectionType.QueuedConnection,
+        )
 
         self.setWindowTitle("⬡ SA BÀN TỰ ĐỘNG (4×7)")
         if stay_on_top:
@@ -176,11 +190,11 @@ class TacticalBoardDialog(QDialog):
 
         # Row 1: Primary board controls
         r1 = QHBoxLayout()
-        scan_btn = QPushButton("🔍 QUÉT BÀN")
-        scan_btn.setToolTip("Tự nhận diện các ô đang có tướng trên bàn cờ (không cần kẻ F11)")
-        scan_btn.setObjectName("primary_btn")
-        scan_btn.clicked.connect(self._do_scan)
-        r1.addWidget(scan_btn)
+        self.scan_btn = QPushButton("🔍 QUÉT BÀN")
+        self.scan_btn.setToolTip("Tự nhận diện các ô đang có tướng trên bàn cờ (không cần kẻ F11)")
+        self.scan_btn.setObjectName("primary_btn")
+        self.scan_btn.clicked.connect(self._do_scan)
+        r1.addWidget(self.scan_btn)
 
         clr_btn = QPushButton("🗑️ XÓA")
         clr_btn.clicked.connect(self._clear_occupied)
@@ -222,9 +236,58 @@ class TacticalBoardDialog(QDialog):
         r2.addWidget(reset_b)
         lay.addLayout(r2)
 
+    def showEvent(self, ev) -> None:
+        self._closed = False
+        super().showEvent(ev)
+
+    def closeEvent(self, ev) -> None:
+        self._closed = True
+        self._scanning = False
+        try:
+            self.scan_btn.setEnabled(True)
+            self.scan_btn.setText("🔍 QUÉT BÀN")
+        except RuntimeError:
+            pass
+        super().closeEvent(ev)
+
     def _do_scan(self) -> None:
-        occ = self.on_scan()
-        self.canvas.set_occupied(occ)
+        if self._scanning or self._closed:
+            return
+        self._scanning = True
+        self.scan_btn.setEnabled(False)
+        self.scan_btn.setText("⏳ ĐANG QUÉT...")
+
+        def _worker() -> None:
+            occ: Optional[List[Tuple[int, int]]] = None
+            try:
+                res = self.on_scan()
+                occ = list(res) if res is not None else []
+            except Exception:
+                occ = None
+            finally:
+                try:
+                    from ..vision.capture import close_mss
+
+                    close_mss()
+                except Exception:
+                    pass
+            if not self._closed:
+                try:
+                    self._scan_bridge.scan_finished.emit(occ)
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=_worker, name="TacticalBoardScan", daemon=True).start()
+
+    def _on_scan_finished(self, occ: Any) -> None:
+        self._scanning = False
+        try:
+            self.scan_btn.setEnabled(True)
+            self.scan_btn.setText("🔍 QUÉT BÀN")
+            if not self._closed and isinstance(occ, list):
+                self.canvas.set_occupied(occ)
+        except RuntimeError:
+            pass
 
     def _clear_occupied(self) -> None:
         self.canvas.set_occupied([])

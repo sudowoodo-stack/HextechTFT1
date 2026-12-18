@@ -179,6 +179,7 @@ ORNN_ARTIFACTS: List[Dict[str, str]] = [
     {"key": "horizonfocus", "name": "Kính Nhắm Ma Pháp", "role": "ap", "desc": "Làm choáng kẻ địch gọi sét gây sát thương theo % máu tối đa"},
     {"key": "seekersarmguard", "name": "Giáp Tay Seeker", "role": "ap", "desc": "Tham gia hạ gục cộng dồn AP, Giáp và Kháng Phép"},
     {"key": "eternalpact", "name": "Khế Ước Vĩnh Hằng", "role": "ap", "desc": "Liên kết đồng minh nhiều máu nhất để tăng hồi năng lượng & AP"},
+    {"key": "artifactstatikkshiv", "name": "Dao Điện Statikk", "role": "ap", "desc": "Mỗi đòn đánh thứ 3 phóng sét gây sát thương phép theo AP & tốc đánh"},
     {"key": "statikkshiv", "name": "Dao Điện Statikk", "role": "ap", "desc": "Mỗi đòn đánh thứ 3 phóng sét gây sát thương phép theo AP"},
     {"key": "mogulsmail", "name": "Giáp Đại Hãn", "role": "tank", "desc": "Chịu đòn tích cộng dồn Máu, Giáp & sinh vàng"},
     {"key": "hullcrusher", "name": "Búa Tiến Công", "role": "tank", "desc": "Đứng 1 mình tăng mạnh Máu, Giáp & Kháng phép"},
@@ -196,6 +197,17 @@ ORNN_ARTIFACTS: List[Dict[str, str]] = [
     {"key": "cappajuice", "name": "Nước Cappa", "role": "flex", "desc": "Cộng dồn mũ tăng SMCK & SMPT theo mỗi lần tham gia hạ gục"},
 ]
 _ORNN_ARTIFACT_KEYS = {a["key"] for a in ORNN_ARTIFACTS}
+
+# Legacy pre-Set-19 Ornn Artifacts retired from active Set 19 pool (kept in ORNN_ARTIFACTS for backward-compatible lookups)
+REMOVED_LEGACY_ARTIFACTS: FrozenSet[str] = frozenset({
+    "animavisage",
+    "eternalwinter",
+    "innervatinglocket",
+    "prowlersclaw",
+    "spectralcutlass",
+    "suspicioustrenchcoat",
+    "unendingdespair",
+})
 
 # All 33 Set 19 Artifact keys + legacy/alias ORNN_ARTIFACTS keys for reliable power scoring
 ARTIFACT_ITEM_KEYS: FrozenSet[str] = frozenset({

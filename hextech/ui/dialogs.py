@@ -50,7 +50,25 @@ except ImportError:
     def get_tier_s_blueprint(_comp_or_key: Any) -> Optional[Dict[str, Any]]:
         return None
 from ..theme import COST_COLORS, TIER_COLORS
-from ..vision.capture import grab_region_bgr
+from ..vision.capture import close_mss, grab_region_bgr
+from .tier_s_ui_helpers import (
+    extract_unlock_text,
+    fmt_rate_pct,
+    get_tier_s_rank,
+    is_tier_s_comp,
+    order_teams_tier_s_first,
+)
+
+_is_tier_s_comp = is_tier_s_comp
+_get_tier_s_rank = get_tier_s_rank
+_order_teams_tier_s_first = order_teams_tier_s_first
+_extract_unlock_text = extract_unlock_text
+_fmt_rate_pct = fmt_rate_pct
+
+_picker_is_tier_s = is_tier_s_comp
+_picker_tier_s_rank = get_tier_s_rank
+_picker_order_tier_s_first = order_teams_tier_s_first
+_picker_fmt_pct = fmt_rate_pct
 
 
 def _make_avatar_pixmap(db: MetaTFTDatabase, champ_key: str, size: int = 38) -> QPixmap:
@@ -73,125 +91,27 @@ def _make_avatar_pixmap(db: MetaTFTDatabase, champ_key: str, size: int = 38) -> 
 # ---------------------------------------------------------------------------
 # 1. Meta Comp Picker Dialog
 # ---------------------------------------------------------------------------
-def _picker_is_tier_s(comp: MetaComp) -> bool:
-    return bool(getattr(comp, "is_tier_s_pinned", False) or getattr(comp, "tier", "") == "S")
-
-
-def _picker_tier_s_rank(comp: MetaComp, fallback_rank: int) -> int:
-    bp = getattr(comp, "build_path", None) or getattr(comp, "build_plan", None)
-    for src in (comp, bp):
-        if src is None:
-            continue
-        for attr in ("tier_s_rank", "pin_rank", "s_rank", "rank"):
-            raw = src.get(attr) if isinstance(src, dict) else getattr(src, attr, None)
-            if raw is not None and not isinstance(raw, bool):
-                try:
-                    val = int(raw)
-                    if val > 0:
-                        return val
-                except (TypeError, ValueError):
-                    pass
-    return max(1, int(fallback_rank))
-
-
-def _picker_order_tier_s_first(comps: List[MetaComp]) -> List[MetaComp]:
-    pinned: List[Tuple[int, int, MetaComp]] = []
-    tier_s_meta: List[Tuple[int, MetaComp]] = []
-    rest: List[MetaComp] = []
-    for idx, c in enumerate(comps):
-        if getattr(c, "is_tier_s_pinned", False):
-            pinned.append((_picker_tier_s_rank(c, 90 + idx), idx, c))
-        elif getattr(c, "tier", "") == "S" and getattr(c, "source", "") not in ("riot_ingame", "yaml", "code"):
-            tier_s_meta.append((idx, c))
-        else:
-            rest.append(c)
-    pinned.sort(key=lambda it: (it[0], it[1]))
-    return [c for _, _, c in pinned] + [c for _, c in tier_s_meta] + rest
-
-
-def _picker_fmt_pct(val: Any) -> str:
-    if val is None or val == "" or isinstance(val, bool):
-        return ""
-    if isinstance(val, str):
-        s = val.strip()
-        if not s:
-            return ""
-        if s.endswith("%"):
-            return s
-        try:
-            val = float(s)
-        except ValueError:
-            return s
-    try:
-        f = float(val)
-    except (TypeError, ValueError):
-        return ""
-    if f <= 0.0:
-        return ""
-    if f <= 1.0:
-        f *= 100.0
-    return f"{f:.1f}%"
-
-
 def _picker_extract_stats_unlock(comp: MetaComp) -> Tuple[str, str, str]:
     bp = getattr(comp, "build_path", None) or getattr(comp, "build_plan", None) or getattr(comp, "comp_build_path", None)
     tier_bp = get_tier_s_blueprint(comp)
     top4_s = ""
     win_s = ""
-    unlock_s = ""
     for src in (comp, bp, tier_bp):
         if src is None:
             continue
         if not top4_s:
             for attr in ("top4_rate", "top4_pct", "top4", "top_4_rate"):
                 raw = src.get(attr) if isinstance(src, dict) else getattr(src, attr, None)
-                top4_s = _picker_fmt_pct(raw)
+                top4_s = fmt_rate_pct(raw)
                 if top4_s:
                     break
         if not win_s:
             for attr in ("win_rate", "win_pct", "win", "first_rate"):
                 raw = src.get(attr) if isinstance(src, dict) else getattr(src, attr, None)
-                win_s = _picker_fmt_pct(raw)
+                win_s = fmt_rate_pct(raw)
                 if win_s:
                     break
-        if not unlock_s:
-            for attr in ("unlock_badge_vi", "unlock_rule_vi", "unlock_rule", "unlock_summary", "unlock_mission_vi", "unlock_mission", "unlock_vi", "unlock_tip"):
-                raw = src.get(attr) if isinstance(src, dict) else getattr(src, attr, None)
-                if isinstance(raw, str) and raw.strip():
-                    unlock_s = raw.strip()
-                    break
-        if not unlock_s:
-            missions = src.get("unlock_missions") if isinstance(src, dict) else getattr(src, "unlock_missions", None)
-            if isinstance(missions, (list, tuple)) and missions:
-                for m in missions[:1]:
-                    if isinstance(m, str) and m.strip():
-                        unlock_s = m.strip()
-                    elif isinstance(m, dict):
-                        txt = str(
-                            m.get("desc_vi")
-                            or m.get("summary_vi")
-                            or m.get("rule_vi")
-                            or m.get("condition_vi")
-                            or m.get("text")
-                            or ""
-                        ).strip()
-                        ch = str(m.get("champ_name") or m.get("champ") or "").strip().title()
-                        if txt:
-                            unlock_s = f"{ch}: {txt}" if ch and ch.lower() not in txt.lower() else txt
-                    else:
-                        txt = str(
-                            getattr(m, "desc_vi", "")
-                            or getattr(m, "summary_vi", "")
-                            or getattr(m, "rule_vi", "")
-                            or getattr(m, "condition_vi", "")
-                            or ""
-                        ).strip()
-                        ch = str(getattr(m, "champ_name", "") or getattr(m, "champ", "") or "").strip().title()
-                        if txt:
-                            unlock_s = f"{ch}: {txt}" if ch and ch.lower() not in txt.lower() else txt
-                    if unlock_s:
-                        break
-    return top4_s, win_s, unlock_s
+    return top4_s, win_s, extract_unlock_text(comp)
 
 
 def _picker_plan_preview(comp: MetaComp, db: MetaTFTDatabase, is_tier_s: bool, unlock_s: str) -> str:
@@ -675,8 +595,108 @@ class ArtifactAdvisorDialog(QDialog):
 
 
 # ---------------------------------------------------------------------------
-# 3. Advanced Settings Dialog
+# 3. Advanced Settings Dialog & Hotkey Validation Helpers
 # ---------------------------------------------------------------------------
+_ALL_HOTKEY_SPECS: Tuple[Tuple[str, str], ...] = (
+    ("hotkey_auto", "Phím Bật/Tắt Auto (F2):"),
+    ("hotkey_xa", "Phím Xả Vàng (F3):"),
+    ("hotkey_roll", "Phím Bật/Tắt Roll (F4):"),
+    ("hotkey_scout", "Phím Soi 7 Nhà (F5):"),
+    ("hotkey_cat", "Phím Cắt Ảnh Tướng (F6):"),
+    ("hotkey_dinh_vi", "Định Vị Cửa Hàng (F7):"),
+    ("hotkey_dinh_vi_vang", "Định Vị Vàng (F8):"),
+    ("hotkey_overlay", "Bật/Tắt Overlay (F9):"),
+    ("hotkey_dao", "Phím Đảo Bài (F10):"),
+    ("hotkey_dinh_vi_bc", "Định Vị Bàn Cờ (F11):"),
+    ("hotkey_prev_team", "Đội Hình Trước (F12):"),
+    ("hotkey_next_team", "Đội Hình Sau (PageDown):"),
+    ("hotkey_panic", "Dừng Khẩn Cấp (Pause):"),
+)
+
+_HOTKEY_LABELS: Dict[str, str] = {attr: lbl.rstrip(":") for attr, lbl in _ALL_HOTKEY_SPECS}
+
+
+def _canonicalize_hotkey(raw: str) -> Tuple[Optional[str], Optional[str]]:
+    """Validate and canonicalize a hotkey string for `keyboard.add_hotkey()`."""
+    text = str(raw or "").strip()
+    if not text:
+        return None, "không được để trống"
+    if "," in text:
+        return None, "không hỗ trợ chuỗi phím cách nhau bằng dấu phẩy"
+
+    if text == "+":
+        raw_parts = ["+"]
+    else:
+        raw_parts = [p.strip() for p in text.split("+")]
+        if any(not p for p in raw_parts):
+            return None, f"cú pháp tổ hợp phím không hợp lệ ('{text}')"
+
+    try:
+        import keyboard as _kb
+
+        norm_parts = [_kb.normalize_name(p) for p in raw_parts]
+        canonical = "+".join(norm_parts)
+        parsed = _kb.parse_hotkey(canonical)
+        if not parsed or not any(step for step in parsed):
+            return None, f"phím không hợp lệ ('{text}')"
+        return canonical, None
+    except ImportError:
+        canonical = "+".join(p.lower() for p in raw_parts)
+        if not re.fullmatch(r"[a-z0-9_+ \-]+", canonical):
+            return None, f"phím không hợp lệ ('{text}')"
+        return canonical, None
+    except Exception:
+        return None, f"phím '{text}' không tồn tại hoặc không được hỗ trợ"
+
+
+def _hotkey_dedup_key(canonical: str) -> Tuple[str, ...]:
+    """Order-insensitive chord key so 'ctrl+f2' and 'f2+ctrl' are detected as duplicates."""
+    parts = [p.strip().lower() for p in canonical.split("+") if p.strip()]
+    return tuple(sorted(parts))
+
+
+def _validate_hotkey_updates(
+    cfg: BotConfig,
+    inputs: Dict[str, QLineEdit],
+) -> Tuple[Optional[Dict[str, str]], Optional[str]]:
+    """Validate all edited hotkeys are non-empty, canonical, and unique across all active bindings."""
+    validated: Dict[str, str] = {}
+    seen: Dict[Tuple[str, ...], Tuple[str, str]] = {}
+
+    for attr, inp in inputs.items():
+        label = _HOTKEY_LABELS.get(attr, attr)
+        canonical, err = _canonicalize_hotkey(inp.text())
+        if canonical is None:
+            return None, f"Phím tắt [{label}] {err}."
+        dkey = _hotkey_dedup_key(canonical)
+        if dkey in seen:
+            other_label, _other_hk = seen[dkey]
+            return None, f"Phím tắt '{canonical.upper()}' bị trùng giữa [{other_label}] và [{label}]."
+        seen[dkey] = (label, canonical)
+        validated[attr] = canonical
+
+    # Also guard against collisions with other existing hotkeys not present in this dialog (e.g. QuickSettings)
+    for attr, raw_lbl in _ALL_HOTKEY_SPECS:
+        if attr in validated:
+            continue
+        existing_raw = str(getattr(cfg, attr, "") or "").strip()
+        if not existing_raw:
+            continue
+        canonical, _err = _canonicalize_hotkey(existing_raw)
+        if canonical is None:
+            continue
+        dkey = _hotkey_dedup_key(canonical)
+        if dkey in seen:
+            conflict_label, _ = seen[dkey]
+            other_label = raw_lbl.rstrip(":")
+            return (
+                None,
+                f"Phím tắt '{canonical.upper()}' của [{conflict_label}] đang trùng với [{other_label}].",
+            )
+
+    return validated, None
+
+
 class SettingsDialog(QDialog):
     def __init__(
         self,
@@ -704,23 +724,8 @@ class SettingsDialog(QDialog):
         grid.setContentsMargins(14, 12, 14, 12)
         grid.setSpacing(8)
 
-        hk_specs = [
-            ("hotkey_auto", "Phím Bật/Tắt Auto (F2):"),
-            ("hotkey_xa", "Phím Xả Vàng (F3):"),
-            ("hotkey_roll", "Phím Bật/Tắt Roll (F4):"),
-            ("hotkey_scout", "Phím Soi 7 Nhà (F5):"),
-            ("hotkey_cat", "Phím Cắt Ảnh Tướng (F6):"),
-            ("hotkey_dinh_vi", "Định Vị Cửa Hàng (F7):"),
-            ("hotkey_dinh_vi_vang", "Định Vị Vàng (F8):"),
-            ("hotkey_overlay", "Bật/Tắt Overlay (F9):"),
-            ("hotkey_dao", "Phím Đảo Bài (F10):"),
-            ("hotkey_dinh_vi_bc", "Định Vị Bàn Cờ (F11):"),
-            ("hotkey_prev_team", "Đội Hình Trước (F12):"),
-            ("hotkey_next_team", "Đội Hình Sau (PageDown):"),
-            ("hotkey_panic", "Dừng Khẩn Cấp (Pause):"),
-        ]
         self._inputs: Dict[str, QLineEdit] = {}
-        for row, (attr, label) in enumerate(hk_specs):
+        for row, (attr, label) in enumerate(_ALL_HOTKEY_SPECS):
             lbl = QLabel(label)
             inp = QLineEdit(str(getattr(cfg, attr, "")))
             inp.setObjectName("hk_input")
@@ -773,10 +778,17 @@ class SettingsDialog(QDialog):
             self.on_roi_action(action)
 
     def _save(self) -> None:
-        for attr, inp in self._inputs.items():
-            val = inp.text().strip().lower()
-            if val:
-                setattr(self.cfg, attr, val)
+        validated, err = _validate_hotkey_updates(self.cfg, self._inputs)
+        if validated is None:
+            QMessageBox.warning(
+                self,
+                "Phím tắt không hợp lệ",
+                f"{err}\n\nVui lòng sửa lại phím tắt hợp lệ và không trùng lặp trước khi lưu.",
+            )
+            return
+        for attr, canonical in validated.items():
+            setattr(self.cfg, attr, canonical)
+            self._inputs[attr].setText(canonical)
         self.cfg.match_threshold = round(self.thr_slider.value() / 100.0, 2)
         self.cfg.sound_enabled = self.sound_chk.isChecked()
         self.cfg.save()
@@ -884,9 +896,17 @@ class QuickSettingsDialog(QDialog):
             self.on_eco_changed(clamped)
 
     def _save_mini(self) -> None:
-        for attr, ed in self._mini.items():
-            if ed.text().strip():
-                setattr(self.cfg, attr, ed.text().strip().lower())
+        validated, err = _validate_hotkey_updates(self.cfg, self._mini)
+        if validated is None:
+            QMessageBox.warning(
+                self,
+                "Phím tắt không hợp lệ",
+                f"{err}\n\nVui lòng sửa lại phím tắt hợp lệ và không trùng lặp trước khi lưu.",
+            )
+            return
+        for attr, canonical in validated.items():
+            setattr(self.cfg, attr, canonical)
+            self._mini[attr].setText(canonical)
         self.cfg.save()
         self._dirty = False
         self.accept()
@@ -1045,26 +1065,58 @@ class ROISelectorOverlay(QWidget):
                 py = int(round(g_pos.y() * dpr))
                 pw = int(round(r.width() * dpr))
                 ph = int(round(r.height() * dpr))
+            self._origin = None
+            self._current = None
             self.hide()
             if pw >= 10 and ph >= 10:
                 rect_list = [px, py, pw, ph]
                 if self.mode == "capture_tpl":
-                    self._save_custom_template(rect_list)
+                    # Defer capture 80ms after hide() so DWM finishes compositing away translucent overlay tint
+                    QTimer.singleShot(80, lambda rl=rect_list: self._deferred_capture_template(rl))
+                    return
                 else:
                     self.region_selected.emit(self.mode, rect_list)
             self.close()
 
+    def _deferred_capture_template(self, rect_list: List[int]) -> None:
+        try:
+            self._save_custom_template(rect_list)
+        finally:
+            self.close()
+
     def _save_custom_template(self, rect_list: List[int]) -> None:
-        bgr = grab_region_bgr(rect_list)
-        if bgr is None:
+        try:
+            bgr = grab_region_bgr(rect_list)
+        finally:
+            close_mss()
+        if bgr is None or getattr(bgr, "size", 0) == 0:
+            QMessageBox.warning(
+                None,
+                "Lỗi Chụp Ảnh Tướng (F6)",
+                "Không thể chụp được vùng màn hình đã chọn. Hãy thử kéo lại vùng ảnh tướng.",
+            )
             return
         name, ok = QInputDialog.getText(None, "Lưu Ảnh Tướng (F6)", "Nhập tên tướng (VD: 4_Ahri hoặc Draven):")
-        if ok and name.strip():
-            ensure_dirs()
-            safe = "".join(ch for ch in name.strip() if ch.isalnum() or ch in "_-")
-            out_p = CUSTOM_TEMPLATES_DIR / f"{safe}.png"
-            cv2.imwrite(str(out_p), bgr)
-            self.region_selected.emit("capture_tpl", rect_list)
+        if not ok or not name.strip():
+            return
+        ensure_dirs()
+        safe = "".join(ch for ch in name.strip() if ch.isalnum() or ch in "_-")
+        if not safe:
+            safe = "custom_champ"
+        out_p = CUSTOM_TEMPLATES_DIR / f"{safe}.png"
+        try:
+            enc_ok, enc = cv2.imencode(".png", bgr)
+            if not enc_ok or enc is None:
+                raise RuntimeError("cv2.imencode('.png') thất bại.")
+            out_p.write_bytes(enc.tobytes())
+        except Exception as exc:
+            QMessageBox.warning(
+                None,
+                "Lỗi Lưu Ảnh Tướng (F6)",
+                f"Không thể lưu ảnh mẫu '{out_p.name}':\n{exc}",
+            )
+            return
+        self.region_selected.emit("capture_tpl", rect_list)
 
     def keyPressEvent(self, ev) -> None:
         if ev.key() == Qt.Key.Key_Escape:

@@ -51,6 +51,19 @@ from .dialogs import (
     ROISelectorOverlay,
     SettingsDialog,
 )
+from .tier_s_ui_helpers import (
+    extract_unlock_text,
+    fmt_rate_pct,
+    get_tier_s_rank,
+    is_tier_s_comp,
+    order_teams_tier_s_first,
+)
+
+_is_tier_s_comp = is_tier_s_comp
+_get_tier_s_rank = get_tier_s_rank
+_order_teams_tier_s_first = order_teams_tier_s_first
+_fmt_rate_pct = fmt_rate_pct
+_extract_unlock_text = extract_unlock_text
 
 # Subtle dark-tinted background & bright name tint per champion cost tier (matches screenshot)
 CARD_BG_TINTS: Dict[int, str] = {
@@ -108,45 +121,6 @@ _TIER_S_PILL_ACTIVE_QSS = (
 )
 
 
-def _is_tier_s_comp(comp: Optional[MetaComp]) -> bool:
-    if comp is None:
-        return False
-    return bool(getattr(comp, "is_tier_s_pinned", False) or getattr(comp, "tier", "") == "S")
-
-
-def _get_tier_s_rank(comp: MetaComp, fallback_rank: int) -> int:
-    bp = getattr(comp, "build_path", None) or getattr(comp, "build_plan", None)
-    for src in (comp, bp):
-        if src is None:
-            continue
-        for attr in ("tier_s_rank", "pin_rank", "s_rank", "rank"):
-            raw = src.get(attr) if isinstance(src, dict) else getattr(src, attr, None)
-            if raw is not None and not isinstance(raw, bool):
-                try:
-                    val = int(raw)
-                    if val > 0:
-                        return val
-                except (TypeError, ValueError):
-                    pass
-    return max(1, int(fallback_rank))
-
-
-def _order_teams_tier_s_first(teams: List[MetaComp]) -> List[MetaComp]:
-    """Pin Tier S comps at the very top while preserving relative order inside each bucket."""
-    pinned: List[Tuple[int, int, MetaComp]] = []
-    tier_s_meta: List[Tuple[int, MetaComp]] = []
-    rest: List[MetaComp] = []
-    for idx, comp in enumerate(teams):
-        if getattr(comp, "is_tier_s_pinned", False):
-            pinned.append((_get_tier_s_rank(comp, 90 + idx), idx, comp))
-        elif getattr(comp, "tier", "") == "S" and getattr(comp, "source", "") not in ("riot_ingame", "yaml", "code"):
-            tier_s_meta.append((idx, comp))
-        else:
-            rest.append(comp)
-    pinned.sort(key=lambda item: (item[0], item[1]))
-    return [c for _, _, c in pinned] + [c for _, c in tier_s_meta] + rest
-
-
 def _comps_equal(a: Optional[MetaComp], b: Optional[MetaComp]) -> bool:
     if a is None or b is None:
         return False
@@ -157,82 +131,6 @@ def _comps_equal(a: Optional[MetaComp], b: Optional[MetaComp]) -> bool:
     if ack and bck:
         return ack == bck and getattr(a, "source", "") == getattr(b, "source", "")
     return str(getattr(a, "title", "")) == str(getattr(b, "title", ""))
-
-
-def _fmt_rate_pct(val: Any) -> str:
-    if val is None or val == "" or isinstance(val, bool):
-        return ""
-    if isinstance(val, str):
-        s = val.strip()
-        if not s:
-            return ""
-        if s.endswith("%"):
-            return s
-        try:
-            val = float(s)
-        except ValueError:
-            return s
-    try:
-        f = float(val)
-    except (TypeError, ValueError):
-        return ""
-    if f <= 0.0:
-        return ""
-    if f <= 1.0:
-        f *= 100.0
-    return f"{f:.1f}%"
-
-
-def _extract_unlock_text(comp: Optional[MetaComp]) -> str:
-    if comp is None:
-        return ""
-    bp = (
-        getattr(comp, "build_path", None)
-        or getattr(comp, "build_plan", None)
-        or getattr(comp, "comp_build_path", None)
-    )
-    tier_bp = get_tier_s_blueprint(comp)
-    for src in (comp, bp, tier_bp):
-        if src is None:
-            continue
-        for attr in ("unlock_badge_vi", "unlock_rule_vi", "unlock_rule", "unlock_summary", "unlock_mission_vi", "unlock_mission", "unlock_vi", "unlock_tip"):
-            raw = src.get(attr) if isinstance(src, dict) else getattr(src, attr, None)
-            if isinstance(raw, str) and raw.strip():
-                return raw.strip()
-        missions = src.get("unlock_missions") if isinstance(src, dict) else getattr(src, "unlock_missions", None)
-        if isinstance(missions, (list, tuple)) and missions:
-            parts: List[str] = []
-            for m in missions[:2]:
-                if isinstance(m, str) and m.strip():
-                    parts.append(m.strip())
-                elif isinstance(m, dict):
-                    txt = str(
-                        m.get("desc_vi")
-                        or m.get("summary_vi")
-                        or m.get("rule_vi")
-                        or m.get("condition_vi")
-                        or m.get("text")
-                        or m.get("title")
-                        or ""
-                    ).strip()
-                    ch = str(m.get("champ_name") or m.get("champ") or "").strip()
-                    if txt:
-                        parts.append(f"{ch.title()}: {txt}" if ch and ch.lower() not in txt.lower() else txt)
-                else:
-                    txt = str(
-                        getattr(m, "desc_vi", "")
-                        or getattr(m, "summary_vi", "")
-                        or getattr(m, "rule_vi", "")
-                        or getattr(m, "condition_vi", "")
-                        or getattr(m, "description_vi", "")
-                        or ""
-                    ).strip()
-                    ch = str(getattr(m, "champ_name", "") or getattr(m, "champ", "") or "").strip()
-                    if txt:
-                        parts.append(f"{ch.title()}: {txt}" if ch and ch.lower() not in txt.lower() else txt)
-            if parts:
-                return parts[0]
-    return ""
 
 
 def _extract_comp_meta_stats(comp: MetaComp) -> Tuple[str, str, str]:
@@ -797,6 +695,9 @@ class HextechMainWindow(QMainWindow):
         self._augment_dialog_dnd_hidden: bool = False
         self._latest_aug_payload: Any = None
         self._closing: bool = False
+        self._runner_signals_disconnected: bool = False
+        self._overlay_signals_connected: bool = False
+        self._overlay_open_aug_connected: bool = False
         self._comp_picker_syncing: bool = False
         self._active_comp_picker: Optional[MetaCompPickerDialog] = None
         self._last_auto_btn_visual: Optional[Tuple] = None
@@ -817,6 +718,7 @@ class HextechMainWindow(QMainWindow):
         self.active_team_idx: int = -1
         self.cost_filter: int = 0
         self._cards: Dict[str, ChampionCard] = {}
+        self._card_pool_cache: Dict[str, Tuple[int, int, int, int]] = {}
         self._roi_overlay: Optional[ROISelectorOverlay] = None
         self.board_dialog: Optional[TacticalBoardDialog] = None
         self.augment_dialog: Optional[AugmentAdvisorDialog] = None
@@ -853,11 +755,13 @@ class HextechMainWindow(QMainWindow):
                 self.floating_overlay.set_play_style_visual(cur_ps)
             if hasattr(self.floating_overlay, "dnd_toggled_signal"):
                 self.floating_overlay.dnd_toggled_signal.connect(self._apply_dnd_state)
+                self._overlay_signals_connected = True
             if (
                 getattr(self.floating_overlay, "on_open_augments", None) is None
                 and hasattr(self.floating_overlay, "open_augments_signal")
             ):
                 self.floating_overlay.open_augments_signal.connect(self.open_augment_advisor)
+                self._overlay_open_aug_connected = True
         if self.hud_manager and hasattr(self.hud_manager, "set_dnd_mode"):
             self.hud_manager.set_dnd_mode(self.cfg.dnd_mode)
 
@@ -980,14 +884,14 @@ class HextechMainWindow(QMainWindow):
         el.setSpacing(4)
         self.ed_tag = QLabel("🛡️ SAFE CO-PILOT  •  CHỈ ĐỌC (0 INPUT)")
         self.ed_tag.setStyleSheet("font-size: 10px; font-weight: 900; color: #34D399; letter-spacing: 0.6px;")
-        ed_main = QLabel(f"HEXTECH TFT  •  MÙA {self.cfg.season}")
-        ed_main.setStyleSheet("font-size: 15px; font-weight: 900; color: #F8FAFC;")
+        self._ed_main_lbl = QLabel(f"HEXTECH TFT  •  MÙA {self.cfg.season}")
+        self._ed_main_lbl.setStyleSheet("font-size: 15px; font-weight: 900; color: #F8FAFC;")
         ocr_tag = "ddddocr VI/EN ✓" if self.runner.ocr.has_ddddocr else "Template OCR"
         adm_tag = " • Admin" if is_current_process_admin() else ""
         ed_sub = QLabel(f"Auto-ROI UE5 • {ocr_tag}{adm_tag}")
         ed_sub.setStyleSheet("font-size: 10px; color: #64748B;")
         el.addWidget(self.ed_tag)
-        el.addWidget(ed_main)
+        el.addWidget(self._ed_main_lbl)
         el.addWidget(ed_sub)
 
         self.row_safe_mode = ToggleRow(
@@ -1405,6 +1309,7 @@ class HextechMainWindow(QMainWindow):
         # Compact collapsible status / log bar at very bottom
         log_hdr = QHBoxLayout()
         self.last_log_lbl = QLabel("Hệ thống đã sẵn sàng.")
+        self.last_log_lbl.setTextFormat(Qt.TextFormat.PlainText)
         self.last_log_lbl.setStyleSheet("font-size: 11px; color: #94A3B8;")
         log_hdr.addWidget(self.last_log_lbl, 1)
 
@@ -1418,6 +1323,7 @@ class HextechMainWindow(QMainWindow):
         self.log_console = QTextEdit()
         self.log_console.setObjectName("log_console")
         self.log_console.setReadOnly(True)
+        self.log_console.document().setMaximumBlockCount(1500)
         self.log_console.setFixedHeight(96)
         self.log_console.setVisible(False)
         lay.addWidget(self.log_console)
@@ -1455,7 +1361,7 @@ class HextechMainWindow(QMainWindow):
         self.runner.teamplanner_changed_signal.connect(self._on_teamplanner_saved)
         self.runner.hotkey_action_signal.connect(self._on_hotkey_ui_action)
         if hasattr(self.runner, "auto_pivot_signal"):
-            self.runner.auto_pivot_signal.connect(self.apply_comp)
+            self.runner.auto_pivot_signal.connect(self._on_auto_pivot)
         if hasattr(self.runner, "foreground_signal"):
             self.runner.foreground_signal.connect(self._on_foreground_changed)
         if hasattr(self.runner, "step_guide_signal"):
@@ -1492,6 +1398,8 @@ class HextechMainWindow(QMainWindow):
         threading.Thread(target=_worker, daemon=True).start()
 
     def _on_sync_done(self, ok: bool, msg: str) -> None:
+        if self._closing:
+            return
         self.append_log(f"{'✅' if ok else '⚠️'} {msg}")
         self.runner.augment_advisor.rebuild_index()
 
@@ -1522,6 +1430,8 @@ class HextechMainWindow(QMainWindow):
             self.augment_dialog.refresh_augment_index()
 
     def _on_icons_downloaded(self, count: int) -> None:
+        if self._closing:
+            return
         if count > 0:
             self.append_log(f"🖼️ Đã tải {count} ảnh tướng & trang bị Set {self.cfg.season}.")
         for card in self._cards.values():
@@ -1672,6 +1582,7 @@ class HextechMainWindow(QMainWindow):
             if item.widget():
                 item.widget().deleteLater()
         self._cards.clear()
+        self._card_pool_cache.clear()
 
         if not self.db.champions:
             lbl = QLabel("⏳ Đang nạp danh sách tướng MetaTFT...")
@@ -1780,9 +1691,9 @@ class HextechMainWindow(QMainWindow):
         if self.augment_dialog is not None:
             self.augment_dialog.set_active_comp(None)
 
-    def apply_comp(self, comp: MetaComp) -> None:
+    def _apply_comp_ui_state(self, comp: MetaComp) -> List[str]:
+        """Synchronize MainWindow cards, dropdown, and selection counter for `comp`."""
         self.active_comp = comp
-        self._has_live_step_guide = False
         self.selected_champs = {c for c in comp.champs if c in self.db.champions} or set(comp.champs)
         for ck, card in self._cards.items():
             card.set_selected(ck in self.selected_champs)
@@ -1815,20 +1726,41 @@ class HextechMainWindow(QMainWindow):
             self.comp_cb.setCurrentIndex(match_idx + 1)
             self.comp_cb.blockSignals(False)
 
-        self._sync_selection_to_runner()
+        sorted_targets = sorted(
+            self.selected_champs,
+            key=lambda k: (self.db.champions[k].cost if k in self.db.champions else 9, k),
+        )
+        self.sel_count_lbl.setText(f"{len(sorted_targets)} tướng")
+        return sorted_targets
+
+    def apply_comp(self, comp: MetaComp) -> None:
+        self._has_live_step_guide = False
+        sorted_targets = self._apply_comp_ui_state(comp)
+        # runner.set_targets() already performs deduplicated _ensure_comp_details_loaded() + signal refreshes
+        self.runner.set_targets(sorted_targets, self.active_comp)
+        if self.floating_overlay:
+            self.floating_overlay.update_targets(sorted_targets, self.active_comp)
         self._refresh_tier_s_pill_highlight()
         self._refresh_plan_banner_from_comp(comp)
         if self.augment_dialog is not None:
             self.augment_dialog.set_active_comp(comp)
         self.append_log(f"🎯 Đã chọn đội hình: {comp.title} ({len(self.selected_champs)} tướng • {comp.play_style} • {comp.avg_place})")
 
-        def _fetch_det() -> None:
-            self.db.fetch_comp_details(comp)
-            self.comp_details_ready_signal.emit(comp)
-
-        threading.Thread(target=_fetch_det, daemon=True).start()
+    def _on_auto_pivot(self, comp: MetaComp) -> None:
+        """Update UI selection/banner when BotRunner.apply_pivoted_comp() already updated runner & ghost board."""
+        if self._closing or comp is None:
+            return
+        sorted_targets = self._apply_comp_ui_state(comp)
+        if self.floating_overlay:
+            self.floating_overlay.update_targets(sorted_targets, self.active_comp)
+        self._refresh_tier_s_pill_highlight()
+        self._refresh_plan_banner_from_comp(comp)
+        if self.augment_dialog is not None:
+            self.augment_dialog.set_active_comp(comp)
 
     def _on_comp_details_ready(self, comp: MetaComp) -> None:
+        if self._closing:
+            return
         if self.active_comp is comp:
             self.runner.refresh_ghost_board()
             if not self._has_live_step_guide:
@@ -2120,7 +2052,12 @@ class HextechMainWindow(QMainWindow):
         self.cfg.season = s
         self.db.season = s
         self.cfg.save()
-        self.setWindowTitle(tr(self.cfg.language, "app_title", season=s))
+        title = tr(self.cfg.language, "app_title", season=s)
+        self.setWindowTitle(title)
+        if hasattr(self, "_ed_main_lbl"):
+            self._ed_main_lbl.setText(f"HEXTECH TFT  •  MÙA {s}")
+        if self.tray_icon is not None:
+            self.tray_icon.setToolTip(title)
         self.initialize_data_async()
 
     def _on_res_changed(self, r: str) -> None:
@@ -2502,10 +2439,41 @@ class HextechMainWindow(QMainWindow):
             self.btn_elevate_admin.setToolTip(info["uipi_msg"])
 
     def _on_pool_hud_update(self, summary: dict) -> None:
-        if self.isVisible() and not self.isMinimized():
-            for ck, card in self._cards.items():
-                pinfo = self.runner.live_pool.get_pool_info(ck)
-                card.set_pool_remaining(pinfo["remaining"], pinfo["own_copies"])
+        if self._closing:
+            return
+        if self.isVisible() and not self.isMinimized() and self._cards:
+            pool = self.runner.live_pool
+            lock = getattr(pool, "_lock", None)
+            own_fn = getattr(pool, "_effective_own_copies_locked", None)
+            enemy_map = getattr(pool, "live_enemy_copies", None)
+            holders_map = getattr(pool, "enemy_holders", None)
+            if lock is not None and callable(own_fn) and enemy_map is not None and holders_map is not None:
+                dirty_cards: List[Tuple[ChampionCard, int, int]] = []
+                with lock:
+                    for ck, card in self._cards.items():
+                        total = card.info.pool_size
+                        own = int(own_fn(ck))
+                        enemy = max(0, int(enemy_map.get(ck, 0)))
+                        taken = min(total, own + enemy)
+                        remaining = max(0, total - taken)
+                        contested = len(holders_map.get(ck) or ())
+                        sig = (remaining, taken, contested, own)
+                        if self._card_pool_cache.get(ck) != sig:
+                            self._card_pool_cache[ck] = sig
+                            dirty_cards.append((card, remaining, own))
+                for card, remaining, own in dirty_cards:
+                    card.set_pool_remaining(remaining, own)
+            else:
+                for ck, card in self._cards.items():
+                    pinfo = pool.get_pool_info(ck)
+                    rem = int(pinfo.get("remaining", 0))
+                    taken = int(pinfo.get("taken", 0))
+                    contested = int(pinfo.get("contesters", 0))
+                    own = int(pinfo.get("own_copies", 0))
+                    sig = (rem, taken, contested, own)
+                    if self._card_pool_cache.get(ck) != sig:
+                        self._card_pool_cache[ck] = sig
+                        card.set_pool_remaining(rem, own)
         if self.floating_overlay:
             self.floating_overlay.update_pool_summary(summary)
 
@@ -2520,13 +2488,25 @@ class HextechMainWindow(QMainWindow):
             self.hud_manager.set_ghost_board(ghost_map)
 
     def _on_hotkey_ui_action(self, action: str) -> None:
+        if self._closing:
+            return
         if action == "toggle_overlay":
             if self.floating_overlay:
-                vis = not self.floating_overlay.isVisible()
+                if getattr(self.floating_overlay, "_suppressed_by_dnd", False):
+                    vis = not bool(self.cfg.show_overlay_on_start)
+                else:
+                    vis = not self.floating_overlay.isVisible()
                 self.cfg.show_overlay_on_start = vis
                 self.cfg.save()
-                self.floating_overlay._suppressed_by_dnd = False
-                self.floating_overlay.setVisible(vis)
+                if self.cfg.dnd_mode and hasattr(self.floating_overlay, "set_foreground_state"):
+                    self.floating_overlay.set_foreground_state(
+                        self._last_is_tft_fg,
+                        self._last_is_app_fg,
+                        self.cfg.dnd_mode,
+                    )
+                else:
+                    self.floating_overlay._suppressed_by_dnd = False
+                    self.floating_overlay.setVisible(vis)
                 self.row_overlay.switch.blockSignals(True)
                 self.row_overlay.switch.setChecked(vis)
                 self.row_overlay.switch.blockSignals(False)
@@ -2538,9 +2518,38 @@ class HextechMainWindow(QMainWindow):
             self.apply_comp(self.all_teams[self.active_team_idx])
 
     def append_log(self, msg: str) -> None:
+        if self._closing:
+            return
         ts = time.strftime("%H:%M:%S")
-        self.last_log_lbl.setText(f"[{ts}] {msg}")
-        self.log_console.append(f"<span style='color:#64748B;'>[{ts}]</span> {msg}")
+        raw_msg = str(msg)
+        safe_msg = html.escape(raw_msg)
+        self.last_log_lbl.setText(f"[{ts}] {raw_msg}")
+        self.log_console.append(f"<span style='color:#64748B;'>[{ts}]</span> {safe_msg}")
+
+    def _disconnect_runner_signals(self) -> None:
+        if self._runner_signals_disconnected:
+            return
+        self._runner_signals_disconnected = True
+        for sig_name, slot in (
+            ("log_signal", self.append_log),
+            ("status_signal", self._on_status_update),
+            ("riot_status_signal", self._on_riot_status),
+            ("pool_hud_signal", self._on_pool_hud_update),
+            ("augment_hud_signal", self._on_augment_hud_update),
+            ("board_scan_signal", self._on_board_scanned),
+            ("ghost_board_signal", self._on_ghost_board_update),
+            ("teamplanner_changed_signal", self._on_teamplanner_saved),
+            ("hotkey_action_signal", self._on_hotkey_ui_action),
+            ("auto_pivot_signal", self._on_auto_pivot),
+            ("foreground_signal", self._on_foreground_changed),
+            ("step_guide_signal", self._on_step_guide_update),
+        ):
+            sig = getattr(self.runner, sig_name, None)
+            if sig is not None:
+                try:
+                    sig.disconnect(slot)
+                except (RuntimeError, TypeError):
+                    pass
 
     def closeEvent(self, ev) -> None:
         self._closing = True
@@ -2550,7 +2559,30 @@ class HextechMainWindow(QMainWindow):
                 app.applicationStateChanged.disconnect(self._on_app_state_changed)
             except (RuntimeError, TypeError):
                 pass
-        self.runner.stop()
+        try:
+            stop_ev = getattr(self.runner, "_stop_event", None)
+            if stop_ev is None or not stop_ev.is_set():
+                self.runner.stop()
+        except Exception:
+            pass
+        self._disconnect_runner_signals()
+        if self.floating_overlay:
+            if self._overlay_signals_connected:
+                self._overlay_signals_connected = False
+                sig = getattr(self.floating_overlay, "dnd_toggled_signal", None)
+                if sig is not None:
+                    try:
+                        sig.disconnect(self._apply_dnd_state)
+                    except (RuntimeError, TypeError):
+                        pass
+            if self._overlay_open_aug_connected:
+                self._overlay_open_aug_connected = False
+                sig = getattr(self.floating_overlay, "open_augments_signal", None)
+                if sig is not None:
+                    try:
+                        sig.disconnect(self.open_augment_advisor)
+                    except (RuntimeError, TypeError):
+                        pass
         if self.tray_icon:
             self.tray_icon.hide()
         if self.board_dialog:

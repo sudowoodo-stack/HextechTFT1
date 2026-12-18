@@ -239,9 +239,11 @@ class QwenLLMAdvisor:
             try:
                 from llama_cpp import Llama  # type: ignore
 
-                self._llama_inst = Llama(model_path=str(gguf), n_ctx=2048, n_threads=4, verbose=False)
-                self.backend = "llama_cpp"
-                self.model_name = gguf.name
+                inst = Llama(model_path=str(gguf), n_ctx=2048, n_threads=4, verbose=False)
+                with self._lock:
+                    self._llama_inst = inst
+                    self.backend = "llama_cpp"
+                    self.model_name = gguf.name
                 self.log_cb(f"🧠 [Qwen3 AI] Đã nạp {gguf.name} (llama-cpp-python)")
                 return True, f"llama-cpp-python ({gguf.name})"
             except Exception:
@@ -251,8 +253,9 @@ class QwenLLMAdvisor:
         try:
             r = requests.get(f"http://127.0.0.1:{self.server_port}/health", timeout=1.2)
             if r.status_code == 200:
-                self.backend = "llama_server"
-                self.model_name = gguf.name if gguf else "llama-server"
+                with self._lock:
+                    self.backend = "llama_server"
+                    self.model_name = gguf.name if gguf else "llama-server"
                 self.log_cb(f"🧠 [Qwen3 AI] Đã kết nối llama-server cục bộ (cổng {self.server_port})")
                 return True, f"llama-server:{self.server_port}"
         except Exception:
@@ -262,17 +265,24 @@ class QwenLLMAdvisor:
         srv_exe = MODELS_DIR / "llama-server.exe"
         if srv_exe.exists() and gguf is not None:
             try:
-                self._server_proc = subprocess.Popen(
+                proc = subprocess.Popen(
                     [str(srv_exe), "-m", str(gguf), "--port", str(self.server_port), "-c", "2048"],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     creationflags=0x08000000,  # CREATE_NO_WINDOW
                 )
+                with self._lock:
+                    old_proc = self._server_proc
+                    self._server_proc = proc
+                if old_proc is not None and old_proc is not proc:
+                    self._terminate_proc(old_proc)
                 deadline = time.monotonic() + 8.0
                 ready = False
                 health_url = f"http://127.0.0.1:{self.server_port}/health"
                 while time.monotonic() < deadline:
-                    if self._server_proc.poll() is not None:
+                    with self._lock:
+                        cur_proc = self._server_proc
+                    if cur_proc is None or cur_proc.poll() is not None:
                         break
                     try:
                         r = requests.get(health_url, timeout=0.5)
@@ -286,10 +296,14 @@ class QwenLLMAdvisor:
                         break
                     time.sleep(min(0.25, rem))
                 if ready:
-                    self.backend = "llama_server"
-                    self.model_name = gguf.name
-                    self.log_cb(f"🧠 [Qwen3 AI] Đã khởi chạy {gguf.name} trên llama-server cục bộ!")
-                    return True, f"llama-server ({gguf.name})"
+                    with self._lock:
+                        still_current = self._server_proc is proc
+                        if still_current:
+                            self.backend = "llama_server"
+                            self.model_name = gguf.name
+                    if still_current:
+                        self.log_cb(f"🧠 [Qwen3 AI] Đã khởi chạy {gguf.name} trên llama-server cục bộ!")
+                        return True, f"llama-server ({gguf.name})"
                 self.shutdown()
             except Exception:
                 self.shutdown()
@@ -301,18 +315,24 @@ class QwenLLMAdvisor:
                 models = (r.json() or {}).get("models") or []
                 if models:
                     picked = next((m["name"] for m in models if "qwen" in m.get("name", "").lower()), models[0]["name"])
-                    self.backend = "ollama"
-                    self.model_name = picked
+                    with self._lock:
+                        self.backend = "ollama"
+                        self.model_name = picked
                     self.log_cb(f"🧠 [Qwen3 AI] Đã kết nối Ollama cục bộ ({picked})")
                     return True, f"Ollama ({picked})"
         except Exception:
             pass
 
-        self.backend = "none"
+        with self._lock:
+            self.backend = "none"
         return False, "Chưa thấy model .gguf trong models/ hoặc Ollama cục bộ (chạy thuần Rule + MetaTFT)."
 
     def query_sync(self, state_tracker: TFTGameStateTracker) -> Optional[Dict[str, Any]]:
-        if self.backend == "none":
+        with self._lock:
+            backend = self.backend
+            llama_inst = self._llama_inst
+            model_name = self.model_name
+        if backend == "none":
             return None
         prompt = state_tracker.build_vietnamese_round_prompt()
         state_dict = state_tracker.to_dict()
@@ -320,8 +340,8 @@ class QwenLLMAdvisor:
         raw_text = ""
 
         try:
-            if self.backend == "llama_cpp" and self._llama_inst is not None:
-                resp = self._llama_inst.create_chat_completion(
+            if backend == "llama_cpp" and llama_inst is not None:
+                resp = llama_inst.create_chat_completion(
                     messages=[
                         {"role": "system", "content": SYSTEM_PROMPT_VI},
                         {"role": "user", "content": prompt},
@@ -332,7 +352,7 @@ class QwenLLMAdvisor:
                 choices = (resp or {}).get("choices") or []
                 if choices and isinstance(choices[0], dict):
                     raw_text = str((choices[0].get("message") or {}).get("content") or "")
-            elif self.backend == "llama_server":
+            elif backend == "llama_server":
                 url = f"http://127.0.0.1:{self.server_port}/v1/chat/completions"
                 base_payload: Dict[str, Any] = {
                     "messages": [
@@ -353,11 +373,11 @@ class QwenLLMAdvisor:
                     choices = body.get("choices") or []
                     if choices and isinstance(choices[0], dict):
                         raw_text = str((choices[0].get("message") or {}).get("content") or "")
-            elif self.backend == "ollama":
+            elif backend == "ollama":
                 r = requests.post(
                     f"{self.ollama_url}/api/chat",
                     json={
-                        "model": self.model_name,
+                        "model": model_name,
                         "stream": False,
                         "messages": [
                             {"role": "system", "content": SYSTEM_PROMPT_VI},
@@ -412,13 +432,29 @@ class QwenLLMAdvisor:
         threading.Thread(target=_worker, daemon=True).start()
         return True
 
+    @staticmethod
+    def _terminate_proc(proc: subprocess.Popen) -> None:
+        try:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=1)
+                except Exception:
+                    pass
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
     def shutdown(self) -> None:
         with self._lock:
             proc = self._server_proc
             self._server_proc = None
+            self._llama_inst = None
+            self.backend = "none"
         if proc is not None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=2)
-            except Exception:
-                pass
+            self._terminate_proc(proc)

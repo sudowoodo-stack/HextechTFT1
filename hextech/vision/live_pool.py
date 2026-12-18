@@ -52,6 +52,7 @@ class TFTLivePoolTracker:
     def __init__(self, db: MetaTFTDatabase) -> None:
         self.db = db
         self._lock = threading.RLock()
+        self._io_lock = threading.Lock()
         self.local_riot_id: str = ""
         self.local_puuid: str = ""
         self.phase: str = "unknown"  # planning | combat | carousel | unknown
@@ -64,6 +65,7 @@ class TFTLivePoolTracker:
         self.afk_players: Set[str] = set()
 
         self._log_offset: int = 0
+        self._log_file_id: Optional[Tuple[str, int, int]] = None
         self._eog_mtime: float = 0.0
         self._eog_sig: Tuple[int, int] = (0, 0)
         self._last_id_scan_ts: float = 0.0
@@ -154,6 +156,23 @@ class TFTLivePoolTracker:
                 if cnt > 0:
                     norm[ck] += cnt
         with self._lock:
+            prev_bench = self._own_bench_copies
+            # Reconcile midround_delta against freshly synced bench copy changes so vision/state sync
+            # never double-counts buys/sells while preserving unsynced manual buys or board-unit sells.
+            for ck in list(self.midround_delta.keys()):
+                delta = self.midround_delta[ck]
+                if delta == 0:
+                    del self.midround_delta[ck]
+                    continue
+                bench_diff = norm.get(ck, 0) - prev_bench.get(ck, 0)
+                if delta > 0 and bench_diff > 0:
+                    delta -= min(delta, bench_diff)
+                elif delta < 0 and bench_diff < 0:
+                    delta -= max(delta, bench_diff)
+                if delta == 0:
+                    del self.midround_delta[ck]
+                else:
+                    self.midround_delta[ck] = delta
             self._own_bench_copies = norm
             self._own_bench_synced = True
 
@@ -161,9 +180,7 @@ class TFTLivePoolTracker:
         board_cnt = max(0, self.live_own_board_copies[ck])
         bench_cnt = max(0, self._own_bench_copies.get(ck, 0))
         delta = self.midround_delta[ck]
-        if self._own_bench_synced or bench_cnt > 0:
-            return max(board_cnt + bench_cnt, board_cnt + max(0, delta))
-        return max(0, board_cnt + delta)
+        return max(0, board_cnt + bench_cnt + delta)
 
     def get_own_board_keys(self) -> List[str]:
         """Return a thread-safe snapshot of champion keys currently on our own board."""
@@ -295,74 +312,130 @@ class TFTLivePoolTracker:
             return None
 
     def _detect_local_identity_from_log(self, log_p: Path) -> None:
-        if self.local_riot_id and self.local_puuid:
-            return
-        now = time.monotonic()
-        if (now - self._last_id_scan_ts) < 30.0:
-            return
-        self._last_id_scan_ts = now
+        with self._lock:
+            if self.local_riot_id and self.local_puuid:
+                return
+            now = time.monotonic()
+            if (now - self._last_id_scan_ts) < 30.0:
+                return
+            self._last_id_scan_ts = now
+            need_rid = not self.local_riot_id
+            need_puuid = not self.local_puuid
         zero_puuid = "00000000-0000-0000-0000-000000000000"
+        found_rid = ""
+        found_puuid = ""
         try:
             with log_p.open("rb") as f:
                 chunk = f.read(65536).decode("utf-8", "ignore")
-            if not self.local_riot_id:
+            if need_rid:
                 m = re.search(r'"game_name"\s*:\s*"([^"]+)"[^}]{0,120}"tag_line"\s*:\s*"([^"]+)"', chunk)
                 if m:
-                    self.local_riot_id = f"{m.group(1)}#{m.group(2)}"
-            if not self.local_puuid:
+                    found_rid = f"{m.group(1)}#{m.group(2)}"
+            if need_puuid:
                 mp = re.search(r'"puuid"\s*:\s*"([a-zA-Z0-9_-]{20,})"', chunk)
                 if mp and mp.group(1) != zero_puuid:
-                    self.local_puuid = mp.group(1)
+                    found_puuid = mp.group(1)
         except Exception:
-            pass
+            return
+        if found_rid or found_puuid:
+            with self._lock:
+                if found_rid and not self.local_riot_id:
+                    self.local_riot_id = found_rid
+                if found_puuid and not self.local_puuid:
+                    self.local_puuid = found_puuid
 
     def _tail_tft_log(self) -> None:
-        log_p = find_tft_log_path()
-        if not log_p:
-            return
-        with self._lock:
+        with self._io_lock:
+            log_p = find_tft_log_path()
+            if not log_p:
+                return
             self._detect_local_identity_from_log(log_p)
             try:
-                size = log_p.stat().st_size
-                if size < self._log_offset:
-                    self._log_offset = 0
-                if self._log_offset == 0:
-                    self._log_offset = max(0, size - 32768)
-                if size == self._log_offset:
-                    return
-                with log_p.open("rb") as f:
-                    f.seek(self._log_offset)
-                    chunk = f.read().decode("utf-8", errors="ignore")
-                    self._log_offset = f.tell()
+                st = log_p.stat()
+                size = int(st.st_size)
+                file_id = (str(log_p), int(getattr(st, "st_dev", 0)), int(getattr(st, "st_ino", 0)))
+            except Exception:
+                return
 
+            with self._lock:
+                if self._log_file_id is not None and self._log_file_id != file_id:
+                    read_offset = 0
+                else:
+                    read_offset = self._log_offset
+                if size < read_offset:
+                    read_offset = 0
+                if read_offset == 0:
+                    read_offset = max(0, size - 32768)
+                elif (size - read_offset) > 4 * 1024 * 1024:
+                    read_offset = max(0, size - 524288)
+                if size == read_offset:
+                    self._log_file_id = file_id
+                    self._log_offset = read_offset
+                    return
+
+            # Perform blocking file reads & line parsing completely OUTSIDE self._lock
+            events: List[Tuple[str, Any]] = []
+            new_offset = read_offset
+            try:
+                buf_parts: List[bytes] = []
+                with log_p.open("rb") as f:
+                    f.seek(read_offset)
+                    while True:
+                        block = f.read(65536)
+                        if not block:
+                            break
+                        buf_parts.append(block)
+                    new_offset = f.tell()
+                chunk = b"".join(buf_parts).decode("utf-8", errors="ignore")
                 for line in chunk.splitlines():
                     if "ETFTPhaseType::PlanningDeparture" in line:
-                        self.phase = "combat"
-                    elif "ETFTPhaseType::CombatDeparture" in line or "ETFTPhaseType::DraftDeparture" in line or "Stop music [MS_Music_Set19_Carousel]" in line:
-                        self.phase = "planning"
-                    elif "ETFTPhaseType::DraftArrival" in line or "Switched to music [MS_Music_Set19_Carousel]" in line or "Play started Sound[MS_Music_Set19_Carousel]" in line or "leaf-most node [WB_Carousel_FG" in line:
-                        self.phase = "carousel"
+                        events.append(("phase", "combat"))
+                    elif (
+                        "ETFTPhaseType::CombatDeparture" in line
+                        or "ETFTPhaseType::DraftDeparture" in line
+                        or "Stop music [MS_Music_Set19_Carousel]" in line
+                    ):
+                        events.append(("phase", "planning"))
+                    elif (
+                        "ETFTPhaseType::DraftArrival" in line
+                        or "Switched to music [MS_Music_Set19_Carousel]" in line
+                        or "Play started Sound[MS_Music_Set19_Carousel]" in line
+                        or "leaf-most node [WB_Carousel_FG" in line
+                    ):
+                        events.append(("phase", "carousel"))
 
                     m_mid = re.search(r"MatchId\[([A-Za-z0-9_-]{8,})\]", line)
                     if m_mid:
-                        new_uuid = m_mid.group(1)
+                        events.append(("match_id", m_mid.group(1)))
+
+                    m_afk = re.search(r"PlayerName\[([^\]]+)\]\s+bNewIsAFK\[([01])\]", line)
+                    if m_afk:
+                        pname = m_afk.group(1).strip()
+                        if pname:
+                            events.append(("afk", (pname, m_afk.group(2) == "1")))
+            except Exception:
+                return
+
+            with self._lock:
+                self._log_file_id = file_id
+                self._log_offset = new_offset
+                for ev_kind, ev_val in events:
+                    if ev_kind == "phase":
+                        self.phase = str(ev_val)
+                    elif ev_kind == "match_id":
+                        new_uuid = str(ev_val)
                         if new_uuid != self._log_match_uuid:
                             had_prev_uuid = bool(self._log_match_uuid)
                             self._log_match_uuid = new_uuid
                             self.match_id = new_uuid
                             if had_prev_uuid:
                                 self.reset_match()
-
-                    m_afk = re.search(r"PlayerName\[([^\]]+)\]\s+bNewIsAFK\[([01])\]", line)
-                    if m_afk:
-                        pname = m_afk.group(1).strip()
-                        if pname:
-                            if m_afk.group(2) == "1":
-                                self.afk_players.add(pname)
-                            else:
-                                self.afk_players.discard(pname)
-            except Exception:
-                pass
+                    elif ev_kind == "afk":
+                        pname, is_afk = ev_val
+                        if is_afk:
+                            self.afk_players.add(pname)
+                        else:
+                            self.afk_players.discard(pname)
 
     def apply_log_phase(self, phase: str) -> None:
         if phase in ("planning", "combat", "carousel"):
@@ -380,24 +453,36 @@ class TFTLivePoolTracker:
                 self.afk_players.discard(pname)
 
     def poll(self, target_champs: Optional[List[str]] = None, current_stage: str = "") -> bool:
-        """Poll TFT.log + TFTEoGStats.json; returns True if lobby state updated."""
-        with self._lock:
-            if current_stage:
-                self.set_current_stage(current_stage)
-            self._tail_tft_log()
+        """Poll TFT.log + TFTEoGStats.json without holding self._lock during disk I/O; returns True if lobby updated."""
+        if current_stage:
+            self.set_current_stage(current_stage)
+        self._tail_tft_log()
+
+        with self._io_lock:
             eog_p = find_eog_stats_path()
             if not eog_p or not eog_p.exists():
                 return False
             try:
                 st = eog_p.stat()
                 sig = (st.st_mtime_ns, st.st_size)
-                if sig == self._eog_sig:
-                    return False
-                raw = json.loads(eog_p.read_text(encoding="utf-8", errors="ignore"))
+                with self._lock:
+                    if sig == self._eog_sig:
+                        return False
+                parts: List[bytes] = []
+                with eog_p.open("rb") as f:
+                    while True:
+                        blk = f.read(65536)
+                        if not blk:
+                            break
+                        parts.append(blk)
+                raw = json.loads(b"".join(parts).decode("utf-8", errors="ignore"))
             except Exception:
                 return False
 
-            if not isinstance(raw, dict):
+        if not isinstance(raw, dict):
+            return False
+        with self._lock:
+            if sig == self._eog_sig:
                 return False
             if not self._parse_eog_stats(raw, target_champs or [], current_stage=current_stage):
                 return False
@@ -870,11 +955,12 @@ class TFTLivePoolTracker:
             if not target_keys:
                 return {"hit_any_pct": 0.0, "per_champ": {}, "zero_odds_champs": []}
             lvl = max(1, min(11, level))
-            # Estimate total remaining pool per cost tier from DB (including bench copies & midround_delta)
+            # Estimate total remaining pool per exact cost tier from DB (keep Set 19 7-cost unlockables
+            # in their own cost_totals[7] bucket so 5-cost roll odds aren't underestimated by ~18-22%).
             cost_totals: Counter[int] = Counter()
             tier_taken: Counter[int] = Counter()
             for k, ch in self.db.champions.items():
-                tier = 5 if ch.cost >= 5 else ch.cost
+                tier = int(ch.cost)
                 cost_totals[tier] += ch.pool_size
                 own_k = self._effective_own_copies_locked(k)
                 enemy_k = max(0, self.live_enemy_copies[k])
@@ -891,8 +977,8 @@ class TFTLivePoolTracker:
                     continue
                 seen_keys.add(ck)
                 pinfo = self.get_pool_info(ck)
-                cost = pinfo["cost"]
-                tier = 5 if cost >= 5 else cost
+                cost = int(pinfo["cost"])
+                tier = cost if cost_totals.get(cost, 0) > 0 else (5 if cost >= 5 else max(1, min(5, cost)))
                 rem = pinfo["remaining"]
                 total_tier_pool = max(1, cost_totals[tier] - tier_taken[tier])
                 odds = calc_roll_odds(lvl, cost, rem, total_tier_pool, slots=5)

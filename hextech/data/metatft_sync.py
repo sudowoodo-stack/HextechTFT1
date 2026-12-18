@@ -5,7 +5,9 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import math
+import os
 import re
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1554,7 +1556,9 @@ class MetaTFTDatabase:
             res = None
             if cache_file.exists() and (time.time() - cache_file.stat().st_mtime) < 3600 * 12:
                 try:
-                    res = json.loads(cache_file.read_text(encoding="utf-8"))
+                    cached_res = json.loads(cache_file.read_text(encoding="utf-8"))
+                    if isinstance(cached_res, dict) and cached_res:
+                        res = cached_res
                 except Exception:
                     res = None
             if res is None:
@@ -1562,17 +1566,68 @@ class MetaTFTDatabase:
                     url = f"{METATFT_COMP_DETAILS_URL}?comp={comp.cluster_key}&cluster_id={comp.cluster_id}"
                     r = self._session.get(url, timeout=12)
                     r.raise_for_status()
-                    res = (r.json() or {}).get("results") or {}
-                    cache_file.write_text(json.dumps(res, ensure_ascii=False), encoding="utf-8")
+                    raw_payload = r.json() or {}
+                    if not isinstance(raw_payload, dict):
+                        raw_payload = {}
+                    raw_results = raw_payload.get("results")
+                    has_results = isinstance(raw_results, dict) and bool(raw_results)
+                    raw_pro_comps = raw_payload.get("proComps")
+                    has_top_pro = isinstance(raw_pro_comps, list) and bool(raw_pro_comps)
+                    if has_results:
+                        res = dict(raw_results)
+                        if not res.get("proComps") and has_top_pro:
+                            res["proComps"] = raw_pro_comps
+                    elif has_top_pro:
+                        res = {"proComps": raw_pro_comps}
+                    else:
+                        res = None
+
+                    if res is not None:
+                        tmp_path = ""
+                        try:
+                            ensure_dirs()
+                            with tempfile.NamedTemporaryFile(
+                                mode="w",
+                                encoding="utf-8",
+                                dir=str(cache_file.parent),
+                                prefix=f".{cache_file.name}.",
+                                suffix=".tmp",
+                                delete=False,
+                            ) as tf:
+                                tmp_path = tf.name
+                                json.dump(res, tf, ensure_ascii=False)
+                            os.replace(tmp_path, str(cache_file))
+                        except Exception:
+                            if tmp_path:
+                                try:
+                                    os.unlink(tmp_path)
+                                except OSError:
+                                    pass
+                    else:
+                        # Empty payload: fall back to existing valid disk cache without poisoning cache or wiping comp fields
+                        if cache_file.exists():
+                            try:
+                                cached_res = json.loads(cache_file.read_text(encoding="utf-8"))
+                                if isinstance(cached_res, dict) and cached_res:
+                                    res = cached_res
+                            except Exception:
+                                res = None
+                        if res is None:
+                            return comp.positioning, comp.early_options
                 except Exception:
                     if cache_file.exists():
                         try:
-                            res = json.loads(cache_file.read_text(encoding="utf-8"))
+                            cached_res = json.loads(cache_file.read_text(encoding="utf-8"))
+                            if isinstance(cached_res, dict) and cached_res:
+                                res = cached_res
+                            else:
+                                return comp.positioning, comp.early_options
                         except Exception:
                             return comp.positioning, comp.early_options
                     else:
                         return comp.positioning, comp.early_options
-            self._comp_details_cache[cache_key] = res
+            if isinstance(res, dict) and res:
+                self._comp_details_cache[cache_key] = res
 
         pos_weights = parse_metatft_positioning_weights(res.get("positioning") or {}, season=self.season)
         pos = {
@@ -1580,10 +1635,13 @@ class MetaTFTDatabase:
             for ck, w_map in pos_weights.items()
         }
         pro_pos = parse_pro_comp_positioning(res.get("proComps") or [], season=self.season)
-        if not pro_pos and not comp.pro_positioning:
-            bp = get_tier_s_blueprint(comp)
-            if bp and bp.get("pro_hex_hints"):
-                pro_pos = dict(bp["pro_hex_hints"])
+        if not pro_pos:
+            if comp.pro_positioning:
+                pro_pos = dict(comp.pro_positioning)
+            else:
+                bp = get_tier_s_blueprint(comp)
+                if bp and bp.get("pro_hex_hints"):
+                    pro_pos = dict(bp["pro_hex_hints"])
 
         early_raw = res.get("early_options") or {}
         early_clean: Dict[str, List[Dict[str, Any]]] = {}
@@ -1619,10 +1677,13 @@ class MetaTFTDatabase:
             if lvl_lines:
                 early_clean[lvl_str] = lvl_lines
 
-        comp.positioning = pos
-        comp.positioning_weights = pos_weights
-        comp.pro_positioning = pro_pos
-        comp.early_options = early_clean
+        if pos:
+            comp.positioning = pos
+            comp.positioning_weights = pos_weights
+        if pro_pos:
+            comp.pro_positioning = pro_pos
+        if early_clean:
+            comp.early_options = early_clean
 
         # Parse full MetaTFT build-guide fields
         parsed_timings = parse_level_timings(res.get("levels"))
@@ -1757,7 +1818,7 @@ class MetaTFTDatabase:
         if comp_aug_stats:
             comp.comp_augment_stats = comp_aug_stats
 
-        return pos, early_clean
+        return comp.positioning, comp.early_options
 
     def match_closest_meta_comp(self, champs: List[str]) -> Optional[MetaComp]:
         """Find the closest MetaTFT comp for an arbitrary custom/in-game champion list."""

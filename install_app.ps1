@@ -2,6 +2,19 @@ $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $Root
 
+function Invoke-Checked {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [Parameter(ValueFromRemainingArguments = $true)][string[]]$ArgumentList
+    )
+    $global:LASTEXITCODE = 0
+    & $FilePath @ArgumentList
+    if ($LASTEXITCODE -ne 0) {
+        $argSummary = ($ArgumentList | ForEach-Object { if ($_.Length -gt 80) { $_.Substring(0, 77) + "..." } else { $_ } }) -join ' '
+        throw "Command failed with exit code ${LASTEXITCODE}: $FilePath $argSummary"
+    }
+}
+
 $PyExe = Join-Path $Root ".venv\Scripts\python.exe"
 $PywExe = Join-Path $Root ".venv\Scripts\pythonw.exe"
 $MainPy = Join-Path $Root "main.py"
@@ -10,20 +23,23 @@ $IcoPath = Join-Path $Root "data\hextech_tft.ico"
 if (-not (Test-Path $PyExe)) {
     $UvExe = "$env:USERPROFILE\.local\bin\uv.exe"
     if (Test-Path $UvExe) {
-        & $UvExe venv .venv --python 3.12
+        Invoke-Checked $UvExe "venv" ".venv" "--python" "3.12"
     } else {
-        python -m venv .venv
+        Invoke-Checked "python" "-m" "venv" ".venv"
+    }
+    if (-not (Test-Path $PyExe)) {
+        throw "Virtual environment creation succeeded but Python executable was not found at: $PyExe"
     }
 }
 
 $UvExe = "$env:USERPROFILE\.local\bin\uv.exe"
 if (Test-Path $UvExe) {
-    & $UvExe pip install --python $PyExe -r (Join-Path $Root "requirements.txt")
+    Invoke-Checked $UvExe "pip" "install" "--python" $PyExe "-r" (Join-Path $Root "requirements.txt")
 } else {
-    & $PyExe -m pip install -r (Join-Path $Root "requirements.txt")
+    Invoke-Checked $PyExe "-m" "pip" "install" "-r" (Join-Path $Root "requirements.txt")
 }
 
-& $PyExe -m compileall -q (Join-Path $Root "hextech") $MainPy
+Invoke-Checked $PyExe "-m" "compileall" "-q" (Join-Path $Root "hextech") $MainPy
 
 # Generate crisp multi-resolution Hextech cyan-gold .ico icon
 $env:HEXTECH_ICO_OUT = $IcoPath
@@ -53,8 +69,7 @@ draw.ellipse([116, 116, 140, 140], fill=(254, 243, 199, 255))
 img.save(out, format='ICO', sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])
 print('Saved icon:', out, out.stat().st_size, 'bytes')
 '@
-& $PyExe -c $IconGen
-if ($LASTEXITCODE -ne 0) { throw "Failed to generate icon" }
+Invoke-Checked $PyExe "-c" $IconGen
 
 $WshShell = New-Object -ComObject WScript.Shell
 $Targets = @(

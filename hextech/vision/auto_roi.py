@@ -220,15 +220,16 @@ class TFTAutoROI:
         return found_info
 
     def is_tft_foreground(self) -> bool:
-        """Return True if the foreground window is TFT/LoL (strictly by cached HWND or game process)."""
+        """Return True if the foreground window is TFT/LoL (strictly by verified TFT game process)."""
         try:
             fg = win32gui.GetForegroundWindow()
             if not fg or _is_window_cloaked(fg):
                 return False
             with self._lock:
                 cached_hwnd = self._cached_hwnd
+                cached_process = self._cached_process
                 last_win = self.last_window
-            if cached_hwnd and fg == cached_hwnd:
+            if cached_hwnd and fg == cached_hwnd and cached_process in TFT_PROCESS_NAMES:
                 return True
             if last_win.get("found") and fg == last_win.get("hwnd") and last_win.get("process") in TFT_PROCESS_NAMES:
                 return True
@@ -240,8 +241,6 @@ class TFTAutoROI:
                         self._cached_hwnd = 0
                         self._cached_pid = 0
                         self._cached_process = ""
-                return True
-            if last_win.get("found") and fg == last_win.get("hwnd"):
                 return True
             return False
         except Exception:
@@ -343,7 +342,8 @@ class TFTAutoROI:
         bench_scan_rect = arena_rect(-620, 652, 1240, 183)
         combat_scan_rect = arena_rect(-620, 68, 1240, 622)
         orb_scan_rect = arena_rect(-580, 95, 1160, 608)
-        carousel_arena_rect = arena_rect(-620, 110, 1240, 810)
+        # Start at y_ref=62 (+48px taller upward, identical y_ref=920 bottom) so top-cage Tacticians are never clipped
+        carousel_arena_rect = arena_rect(-620, 62, 1240, 858)
 
         board_hexes = self.compute_board_hexes(left, top, width, height)
         bench_slots = self.compute_bench_slots(left, top, width, height)
@@ -394,6 +394,9 @@ class TFTAutoROI:
         manual_cfg: Optional[Tuple[int, int, int, int]] = None,
     ) -> Dict[Tuple[int, int], Tuple[int, int]]:
         """Compute 28 hex centers {(row, col): (screen_x, screen_y)} with TFT perspective projection."""
+        with self._lock:
+            nudge_x = self.nudge_x
+            nudge_y = self.nudge_y
         if manual_cfg is not None:
             sx, sy, hw, hh = manual_cfg
             out: Dict[Tuple[int, int], Tuple[int, int]] = {}
@@ -401,8 +404,8 @@ class TFTAutoROI:
                 stagger = (hw * 0.5) if (r % 2 == 1) else 0.0
                 for c in range(7):
                     out[(r, c)] = (
-                        int(round(sx + c * hw + stagger + self.nudge_x)),
-                        int(round(sy + r * hh + self.nudge_y)),
+                        int(round(sx + c * hw + stagger + nudge_x)),
+                        int(round(sy + r * hh + nudge_y)),
                     )
             return out
 
@@ -415,22 +418,25 @@ class TFTAutoROI:
 
         hexes: Dict[Tuple[int, int], Tuple[int, int]] = {}
         for r in range(4):
-            y = top + (row_y_ref[r] + self.nudge_y) * s
+            y = top + (row_y_ref[r] + nudge_y) * s
             step = row_dx_step[r] * s
             off = row_x_offset[r] * s
             for c in range(7):
-                x = cx + (c - 3.0) * step + off + self.nudge_x * s
+                x = cx + (c - 3.0) * step + off + nudge_x * s
                 hexes[(r, c)] = (int(round(x)), int(round(y)))
         return hexes
 
     def compute_bench_slots(self, left: int, top: int, width: int, height: int) -> List[Tuple[int, int]]:
         """Compute 9 bench slot centers [(sx, sy), ...] (live-verified UE 5.7 Hor+ 1080p ref)."""
+        with self._lock:
+            nudge_x = self.nudge_x
+            nudge_y = self.nudge_y
         s = height / 1080.0
         cx = left + width / 2.0
-        y = top + (780.3 + self.nudge_y) * s
+        y = top + (780.3 + nudge_y) * s
         step = 116.3 * s
         return [
-            (int(round(cx + (i - 4.0) * step - 66.8 * s + self.nudge_x * s)), int(round(y)))
+            (int(round(cx + (i - 4.0) * step - 66.8 * s + nudge_x * s)), int(round(y)))
             for i in range(9)
         ]
 
@@ -450,6 +456,7 @@ class TFTAutoROI:
         s = min(height / 1080.0, width / 1480.0)
         cx = left + width / 2.0
         modal_cy = top + height * (535.0 / 1080.0)
+        gold_wide_top = int(round((top + height) - (1080.0 - 876.0) * s))
         card_dx = [-430.0, 0.0, 430.0]
         cards: List[Dict[str, Any]] = []
         for idx, dx in enumerate(card_dx):
@@ -479,14 +486,23 @@ class TFTAutoROI:
                 max(1, int(round(252.0 * s))),
                 max(1, int(round(56.0 * s))),
             ]
+            reroll_y = int(round(card_bottom + 52.0 * s))
+            reroll_h = max(1, int(round(44.0 * s)))
+            reroll_pt_y = int(round(card_bottom + 74.0 * s))
+            if idx == 1:
+                # Clamp middle card reroll_rect strictly above gold_wide_rect top so 16:10 gold coin never overlaps
+                max_mid_bottom = gold_wide_top - 1
+                if reroll_y + reroll_h > max_mid_bottom:
+                    reroll_h = max(12, max_mid_bottom - reroll_y)
+                    reroll_pt_y = min(reroll_pt_y, reroll_y + max(1, reroll_h // 2))
             reroll_rect = [
                 int(round(card_cx - 56.0 * s)),
-                int(round(card_bottom + 52.0 * s)),
+                reroll_y,
                 max(1, int(round(112.0 * s))),
-                max(1, int(round(44.0 * s))),
+                reroll_h,
             ]
             click_pt = (int(round(card_cx)), int(round(modal_cy)))
-            reroll_pt = (int(round(card_cx)), int(round(card_bottom + 74.0 * s)))
+            reroll_pt = (int(round(card_cx)), reroll_pt_y)
 
             cards.append({
                 "index": idx,

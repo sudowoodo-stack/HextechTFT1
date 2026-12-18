@@ -291,32 +291,21 @@ _WS_EX_TOOLWINDOW = 0x00000080
 _WDA_EXCLUDEFROMCAPTURE = 0x00000011
 _SWP_STYLE_FLAGS = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020  # NOSIZE|NOMOVE|NOZORDER|NOACTIVATE|FRAMECHANGED
 
-_USER32_CONFIGURED = False
-_AFFINITY_APPLIED_HWNDS: set[int] = set()
-
-
-def _get_configured_user32():
-    """Return ctypes.windll.user32 with Win64-safe argtypes/restype configured once."""
-    global _USER32_CONFIGURED
-    user32 = ctypes.windll.user32
-    if not _USER32_CONFIGURED:
-        try:
-            user32.IsWindow.argtypes = [wintypes.HWND]
-            user32.IsWindow.restype = wintypes.BOOL
-        except Exception:
-            pass
-        try:
-            user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
-            user32.GetWindowLongW.restype = wintypes.LONG
-        except Exception:
-            pass
-        try:
-            user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.LONG]
-            user32.SetWindowLongW.restype = wintypes.LONG
-        except Exception:
-            pass
-        try:
-            user32.SetWindowPos.argtypes = [
+def _init_user32():
+    """Create a module-private WinDLL('user32') with Win64-safe argtypes/restype configured once."""
+    if sys.platform != "win32":
+        return None
+    try:
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+    except Exception:
+        return None
+    for fn_name, argtypes, restype in (
+        ("IsWindow", [wintypes.HWND], wintypes.BOOL),
+        ("GetWindowLongW", [wintypes.HWND, ctypes.c_int], wintypes.LONG),
+        ("SetWindowLongW", [wintypes.HWND, ctypes.c_int, wintypes.LONG], wintypes.LONG),
+        (
+            "SetWindowPos",
+            [
                 wintypes.HWND,
                 wintypes.HWND,
                 ctypes.c_int,
@@ -324,22 +313,29 @@ def _get_configured_user32():
                 ctypes.c_int,
                 ctypes.c_int,
                 wintypes.UINT,
-            ]
-            user32.SetWindowPos.restype = wintypes.BOOL
-        except Exception:
-            pass
+            ],
+            wintypes.BOOL,
+        ),
+        ("GetWindowDisplayAffinity", [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)], wintypes.BOOL),
+        ("SetWindowDisplayAffinity", [wintypes.HWND, wintypes.DWORD], wintypes.BOOL),
+    ):
         try:
-            user32.GetWindowDisplayAffinity.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
-            user32.GetWindowDisplayAffinity.restype = wintypes.BOOL
+            fn = getattr(u32, fn_name)
+            fn.argtypes = argtypes
+            fn.restype = restype
         except Exception:
             pass
-        try:
-            user32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
-            user32.SetWindowDisplayAffinity.restype = wintypes.BOOL
-        except Exception:
-            pass
-        _USER32_CONFIGURED = True
-    return user32
+    return u32
+
+
+_USER32 = _init_user32()
+_USER32_CONFIGURED = _USER32 is not None
+_AFFINITY_APPLIED_HWNDS: set[int] = set()
+
+
+def _get_configured_user32():
+    """Return the module-private WinDLL('user32') configured once at module load."""
+    return _USER32
 
 
 def _ensure_exclude_from_capture(user32, hwnd_w, hwnd: int) -> None:
@@ -369,6 +365,8 @@ def apply_win32_click_through(hwnd: int, exclude_from_capture: bool = True) -> N
         return
     try:
         user32 = _get_configured_user32()
+        if user32 is None:
+            return
         hwnd_w = wintypes.HWND(hwnd)
         if not user32.IsWindow(hwnd_w):
             return
@@ -391,6 +389,8 @@ def set_win32_click_through(hwnd: int, enabled: bool, keep_no_activate: bool = T
         return
     try:
         user32 = _get_configured_user32()
+        if user32 is None:
+            return
         hwnd_w = wintypes.HWND(hwnd)
         if not user32.IsWindow(hwnd_w):
             return
@@ -426,6 +426,8 @@ def apply_win32_acrylic_blur(
         return
     try:
         user32 = _get_configured_user32()
+        if user32 is None:
+            return
         hwnd_w = wintypes.HWND(hwnd)
         if not user32.IsWindow(hwnd_w):
             return

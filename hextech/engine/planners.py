@@ -20,6 +20,7 @@ from ..data.game_constants import (
     ITEM_TO_RECIPE,
     ITEM_VI_NAMES,
     ORNN_ARTIFACTS,
+    REMOVED_LEGACY_ARTIFACTS,
     normalize_champ_key,
     normalize_item_key,
     strip_accents,
@@ -1106,8 +1107,8 @@ class AugmentDirectives:
                 "patientstudy", "kiennhanhoctap",
                 "birthdaypresent", "quasinhnhat",
                 "shoppingspree", "tindomuasam",
-                "lategamespecialist",
-                "epicroldown", "epicrolldown",
+                "lategamespecialist", "huongdenhoiket",
+                "epicroldown", "epicrolldown", "xucxachoanhtrang",
             }:
                 d.fast_level = True
 
@@ -1143,7 +1144,7 @@ class AugmentDirectives:
                 d.double_trouble = True
             if toks & {"goldenegg", "thegoldenegg", "rongdetrungvang"}:
                 d.golden_egg_active = True
-            if toks & {"thegoldendragon", "goldendragon"}:
+            if toks & {"thegoldendragon", "goldendragon", "kimlong"}:
                 d.golden_dragon = True
             if toks & {
                 "builtdifferent", "builtdifferenti", "builtdifferentii", "builtdifferentiii",
@@ -1171,6 +1172,17 @@ class AugmentDirectives:
             if any(t.startswith(("glasscannon", "laycongbuthu")) for t in toks):
                 d.glass_cannon = True
                 d.pos_tags.add("line")
+            if any(
+                t.startswith((
+                    "chaliceofpower", "cocsucmanh",
+                    "zekesherald", "tubaozeke",
+                    "infinityprotection", "baohovotan",
+                ))
+                for t in toks
+            ):
+                d.pos_tags.add("line")
+            if any(t.startswith(("randuinsomen", "khienbangranduin")) for t in toks):
+                d.pos_tags.add("clump")
             if (
                 toks & {
                     "grouphug", "grouphugi", "grouphugii",
@@ -4657,6 +4669,24 @@ class ItemCraftPlanner:
                     continue
                 m_type = str(_sg_attr(m, "type", "") or _sg_attr(m, "kind", "") or _sg_attr(m, "mission_type", "") or "").lower().strip()
                 m_id = str(_sg_attr(m, "id", "") or _sg_attr(m, "mission_id", "") or _sg_attr(m, "key", "") or "").lower().strip()
+                # L13: Respect stage window (max_stage / urgent) so expired early-game unlock missions never hijack late-game carry BIS slams
+                raw_max_st = _sg_attr(m, "max_stage", None)
+                max_st_tuple: Optional[Tuple[int, int]] = None
+                if isinstance(raw_max_st, (tuple, list)) and len(raw_max_st) >= 2:
+                    try:
+                        max_st_tuple = (int(raw_max_st[0]), int(raw_max_st[1]))
+                    except (TypeError, ValueError):
+                        max_st_tuple = None
+                elif isinstance(raw_max_st, str) and raw_max_st.strip():
+                    max_st_tuple = parse_stage(raw_max_st)
+                m_urgent = _sg_attr(m, "urgent", None)
+                if max_st_tuple is not None:
+                    if st_parsed is not None and (s_num_st, r_num_st) > max_st_tuple:
+                        continue
+                    if m_urgent is False and str(_sg_attr(m, "progress_text", "") or "").strip():
+                        continue
+                elif m_urgent is False:
+                    continue
 
                 # Mission A: Ashe 2-item Beach Pop unlock (priority 96, tag 'MỞ KHÓA')
                 # Guard: never match non-item missions like 'zac_5_beachpop_jugg' (field_trait_count)!
@@ -6763,10 +6793,17 @@ class ArtifactAdvisor:
             role_champs.setdefault(ch.role, []).append(ch.name)
 
         results: List[Dict[str, Any]] = []
+        seen_names: Set[str] = set()
         for art in ORNN_ARTIFACTS:
+            art_key = normalize_item_key(art["key"])
+            if art_key in REMOVED_LEGACY_ARTIFACTS or art_key == "statikkshiv":
+                continue
+            if art["name"] in seen_names:
+                continue
             holders = role_champs.get(art["role"], [])
             if not holders:
                 continue
+            seen_names.add(art["name"])
             results.append({
                 "key": art["key"],
                 "name": art["name"],

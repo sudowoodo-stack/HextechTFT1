@@ -4283,6 +4283,449 @@ def test_cv_zero_mispick_fast_scan_and_combat_roll_suite(db: MetaTFTDatabase) ->
     )
 
 
+def test_full_app_audit_wave1_wave2_suite(db: MetaTFTDatabase) -> None:
+    """Section 19: Full-app Wave 1 + Wave 2 audit regression suite (C1-C11, M1, M5, M8, M12, M14, Config, Sound & UI)."""
+    import copy as _copy
+    import dataclasses as _dc
+    import tempfile as _tempfile
+    import threading as _threading
+    import time as _t
+    from PySide6.QtWidgets import QApplication
+    import hextech.data.riot_client as rc_mod
+    import hextech.sound as snd_mod
+    import hextech.ui.tier_s_ui_helpers as ts_ui
+    import hextech.vision.auto_roi as aroi_mod
+    from hextech.data.event_stream import TFTLogEventStream
+    from hextech.data.game_constants import ORNN_ARTIFACTS, REMOVED_LEGACY_ARTIFACTS
+    from hextech.engine.bot_runner import BotRunner
+    from hextech.engine.build_path import StageGuidePlanner
+    from hextech.engine.game_state import TrackedUnit
+    from hextech.ui.main_window import HextechMainWindow
+
+    # =========================================================================
+    # 1) C1 + C3 + C4: ItemBenchScanner Speed (<30ms), RLock Thread-Safety & Radiant/Artifact Disambiguation
+    # =========================================================================
+    item_scanner = ItemBenchScanner()
+    n_icons = item_scanner.load_icons()
+    assert n_icons > 0, "ItemBenchScanner failed to load cached item icons"
+
+    roi = TFTAutoROI()
+    win_1080 = roi.compute_rois(0, 0, 1920, 1080)
+    win_1080.update({"found": True, "left": 0, "top": 0, "width": 1920, "height": 1080})
+    dark_arena = np.full((1080, 1920, 3), (18, 22, 28), dtype=np.uint8)
+
+    # C1: scan_armory_modal on dark 1920x1080 arena completes in < 30.0 ms (was 1,353 ms!) and returns empty/inactive
+    armory_times_ms: list[float] = []
+    res_armory_dark = None
+    for _ in range(3):
+        t0_arm = _t.perf_counter()
+        res_armory_dark = item_scanner.scan_armory_modal(dark_arena, win_1080, anvil_pending=False)
+        armory_times_ms.append((_t.perf_counter() - t0_arm) * 1000.0)
+    armory_ms = min(armory_times_ms)
+    assert not res_armory_dark, f"C1: Dark 1920x1080 arena must return inactive/empty armory, got {res_armory_dark}"
+    assert armory_ms < 30.0, f"C1: scan_armory_modal on dark 1920x1080 arena must be < 30.0ms, got {armory_ms:.2f}ms ({armory_times_ms})"
+
+    # C3: ItemBenchScanner has RLock (_lock) and concurrent scan_slots + scan_armory_modal across 3 threads raises 0 exceptions
+    rlock_cls = type(_threading.RLock())
+    assert hasattr(item_scanner, "_lock") and isinstance(item_scanner._lock, rlock_cls), (
+        f"C3: ItemBenchScanner._lock must be an RLock, got {type(getattr(item_scanner, '_lock', None))}"
+    )
+    arena_with_item = dark_arena.copy()
+    sample_tmpl = item_scanner._templates.get("bfsword")
+    if sample_tmpl is None:
+        sample_tmpl = next(iter(item_scanner._templates.values()))
+    sl0 = win_1080["item_slots"][0]
+    arena_with_item[sl0[1] : sl0[1] + sl0[3], sl0[0] : sl0[0] + sl0[2]] = cv2.resize(
+        sample_tmpl, (sl0[2], sl0[3]), interpolation=cv2.INTER_LINEAR
+    )
+    c3_errors: list[str] = []
+
+    def _c3_item_worker(tid: int) -> None:
+        try:
+            for it in range(12):
+                if (tid + it) % 2 == 0:
+                    item_scanner.scan_slots(arena_with_item, 0, 0, win_1080["item_slots"])
+                else:
+                    res_a = item_scanner.scan_armory_modal(dark_arena, win_1080, anvil_pending=False)
+                    if res_a:
+                        c3_errors.append(f"t={tid} it={it} unexpected armory={res_a}")
+        except Exception as exc:
+            c3_errors.append(f"t={tid} exc={type(exc).__name__}: {exc}")
+
+    c3_threads = [_threading.Thread(target=_c3_item_worker, args=(ti,)) for ti in range(3)]
+    for th in c3_threads:
+        th.start()
+    for th in c3_threads:
+        th.join(timeout=15.0)
+    assert not any(th.is_alive() for th in c3_threads), "C3: ItemBenchScanner concurrent workers deadlocked!"
+    assert not c3_errors, f"C3: Concurrent scan_slots + scan_armory_modal raised errors: {c3_errors}"
+
+    # C4: Canonical Ornn Artifacts in _artifact_keys (never flagged Radiant) + artifactstatikkshiv + REMOVED_LEGACY_ARTIFACTS excluded
+    for canon_art in ("trinityforce", "ludensecho", "flickerblade"):
+        assert canon_art in item_scanner._artifact_keys, f"C4: {canon_art} missing from item_scanner._artifact_keys!"
+        assert ItemBenchScanner._is_radiant_eligible_key(canon_art, item_scanner._artifact_keys) is False, (
+            f"C4: Ornn Artifact {canon_art} must NEVER be Radiant-eligible!"
+        )
+    ornn_keys = {a["key"] for a in ORNN_ARTIFACTS}
+    assert "artifactstatikkshiv" in ornn_keys, "C4: 'artifactstatikkshiv' missing from ORNN_ARTIFACTS!"
+    assert len(REMOVED_LEGACY_ARTIFACTS) >= 5, "C4: REMOVED_LEGACY_ARTIFACTS must be populated!"
+    art_adv = ArtifactAdvisor(db)
+    for role_chk in ("ad", "ap", "bruiser", "tank"):
+        role_champs = [ck for ck, ch in db.champions.items() if ch.role == role_chk][:3]
+        recs_role = art_adv.recommend(role_champs)
+        rec_keys = {normalize_item_key(r["key"]) for r in recs_role}
+        leaked_legacy = rec_keys & set(REMOVED_LEGACY_ARTIFACTS)
+        assert not leaked_legacy, f"C4: REMOVED_LEGACY_ARTIFACTS leaked into ArtifactAdvisor({role_chk}): {leaked_legacy}"
+        assert "statikkshiv" not in {r["key"] for r in recs_role}, "C4: legacy 'statikkshiv' alias must not emit instead of 'artifactstatikkshiv'"
+
+    # =========================================================================
+    # 2) C2 + M1: TFTAutoROI Top-Cage Unclipped, Multi-Monitor Carousel Tactician & Strict Foreground Process
+    # =========================================================================
+    assert win_1080["carousel_arena_rect"][1] <= 65, (
+        f"C2: 1080p carousel_arena_rect top must start at y <= 65 (top-cage unclipped), got {win_1080['carousel_arena_rect']}"
+    )
+
+    # M1: Negative secondary-monitor offset (win_left=-1920, origin_x=-1920) produces identical relative detections to primary monitor
+    car_canvas = np.full((858, 1920, 3), (35, 38, 42), dtype=np.uint8)
+    # Draw UE 5.7 Steel-Blue local Tactician bar with dark left level-badge + white digit at x=450..554, y=294..306
+    car_canvas[290:310, 422:558] = (14, 14, 16)
+    car_canvas[296:304, 432:438] = (232, 232, 232)
+    sb_bgr = tuple(int(c) for c in cv2.cvtColor(np.array([[[105, 155, 200]]], dtype=np.uint8), cv2.COLOR_HSV2BGR)[0, 0])
+    car_canvas[294:306, 450:554] = sb_bgr
+    # Draw enemy red Tactician bar at x=680..780, y=214..225
+    car_canvas[211:228, 678:782] = (14, 14, 16)
+    car_canvas[214:225, 680:780] = (55, 55, 225)
+
+    det_pri = BoardVisionScanner.detect_carousel_tacticians(
+        car_canvas, origin_x=0, origin_y=0, scale=1.0, my_hp=100, win_right=1920, win_left=0, win_top=0
+    )
+    det_sec = BoardVisionScanner.detect_carousel_tacticians(
+        car_canvas, origin_x=-1920, origin_y=0, scale=1.0, my_hp=100, win_right=0, win_left=-1920, win_top=0
+    )
+    assert det_pri["ally_xy"] is not None and det_sec["ally_xy"] is not None, (
+        f"M1: Carousel Tactician missed on primary ({det_pri['ally_xy']}) or negative secondary ({det_sec['ally_xy']}) monitor!"
+    )
+    assert (det_sec["ally_xy"][0] + 1920, det_sec["ally_xy"][1]) == det_pri["ally_xy"], (
+        f"M1: Secondary monitor ally_xy mismatch: sec={det_sec['ally_xy']} vs pri={det_pri['ally_xy']}"
+    )
+    assert [(ex + 1920, ey) for ex, ey in det_sec["enemies_xy"]] == det_pri["enemies_xy"], (
+        f"M1: Secondary monitor enemies_xy mismatch: sec={det_sec['enemies_xy']} vs pri={det_pri['enemies_xy']}"
+    )
+    assert det_sec["ally_candidates"][0]["bar_rect"] == det_pri["ally_candidates"][0]["bar_rect"]
+    assert det_sec["ally_candidates"][0]["score"] == det_pri["ally_candidates"][0]["score"]
+
+    # is_tft_foreground() must reject a non-TFT title-only window (process="vlc.exe")
+    roi_fg = TFTAutoROI()
+    roi_fg.last_window = {"found": True, "hwnd": 77777, "process": "vlc.exe", "title": "Teamfight Tactics"}
+    roi_fg._cached_hwnd = 77777
+    roi_fg._cached_process = "vlc.exe"
+    orig_get_fg = aroi_mod.win32gui.GetForegroundWindow
+    orig_cloaked = aroi_mod._is_window_cloaked
+    orig_get_tid_pid = aroi_mod.win32process.GetWindowThreadProcessId
+    orig_ps_proc = aroi_mod.psutil.Process
+    try:
+        class _FakeVlcProc:
+            def __init__(self, _pid: int) -> None:
+                pass
+
+            def name(self) -> str:
+                return "vlc.exe"
+
+        aroi_mod.win32gui.GetForegroundWindow = lambda: 77777
+        aroi_mod._is_window_cloaked = lambda _h: False
+        aroi_mod.win32process.GetWindowThreadProcessId = lambda _h: (1, 42424)
+        aroi_mod.psutil.Process = _FakeVlcProc  # type: ignore[assignment]
+        assert roi_fg.is_tft_foreground() is False, "is_tft_foreground() MUST reject non-TFT process='vlc.exe'!"
+    finally:
+        aroi_mod.win32gui.GetForegroundWindow = orig_get_fg
+        aroi_mod._is_window_cloaked = orig_cloaked
+        aroi_mod.win32process.GetWindowThreadProcessId = orig_get_tid_pid
+        aroi_mod.psutil.Process = orig_ps_proc
+
+    # =========================================================================
+    # 3) C5: TFTGameStateTracker Combat Bench-Only Merge & Planning Reconcile
+    # =========================================================================
+    st_c5 = TFTGameStateTracker()
+    st_c5.set_board_unit(3, 0, "ashe", star=1, items=[])
+    st_c5.bench[0] = TrackedUnit(key="ashe", star=1, identity_verified=True)
+    st_c5.update_hud(in_combat=True)
+    bought_slot_c5 = st_c5.record_buy("ashe")
+    assert bought_slot_c5 is not None
+    assert st_c5.board[(3, 0)].key == "ashe" and st_c5.board[(3, 0)].star == 1, (
+        f"C5: Board ashe MUST remain 1★ during combat, got {st_c5.board[(3, 0)]}"
+    )
+    bench_ashes_combat = [u for u in st_c5.bench.values() if u.key == "ashe" and u.star == 1]
+    assert len(bench_ashes_combat) == 2, (
+        f"C5: Bench MUST hold 2x ashe (1★) during combat, got {st_c5.bench}"
+    )
+    st_c5.update_hud(in_combat=False)
+    assert st_c5.board[(3, 0)].key == "ashe" and st_c5.board[(3, 0)].star == 2, (
+        f"C5: Board ashe MUST reconcile to 2★ on combat -> planning transition, got {st_c5.board[(3, 0)]}"
+    )
+    assert not any(u.key == "ashe" for u in st_c5.bench.values()), (
+        f"C5: Bench ashe copies MUST clear after planning star-merge reconcile, got {st_c5.bench}"
+    )
+
+    # =========================================================================
+    # 4) C6 + C7 + M8 + M14: TacticalFSMPlanner & ActionInvariantValidator
+    # =========================================================================
+    c_ashe = db.comps[0]
+    sgp = StageGuidePlanner(db)
+    ip = ItemCraftPlanner(db)
+    adv_aug = AugmentAdvisor(db)
+    fsm = TacticalFSMPlanner(db, ip, adv_aug)
+
+    # C6: With Clear Mind (DA_ClearMind), a 2★ target unit sitting on bench emits SELL_BENCH when board is full
+    st_c6 = TFTGameStateTracker()
+    st_c6.update_hud(stage="3-2", level=5, gold=30, hp=85, in_combat=False)
+    st_c6.add_augment("DA_ClearMind")
+    for idx_b6, ck_b6 in enumerate(("taric", "annie", "ashe", "syndra", "ziggs")):
+        st_c6.set_board_unit(0 if idx_b6 < 2 else 3, idx_b6, ck_b6, star=2, items=[])
+    st_c6.bench[0] = TrackedUnit(key="ashe", star=2, identity_verified=True)
+    acts_c6 = fsm.plan(st_c6, win=win_1080, target_champs=c_ashe.champs, target_comp=c_ashe, phase="planning")
+    assert any(
+        a.action_type == ActionType.SELL_BENCH and a.params.get("bench_idx") == 0 and a.params.get("champ_key") == "ashe"
+        for a in acts_c6
+    ), f"C6: Clear Mind MUST emit SELL_BENCH for 2★ target unit on bench when board is full: {acts_c6}"
+
+    # C7: ActionInvariantValidator rejects USE_DUPLICATOR on board hex with identity_verified=False, allows True
+    act_dup_c7 = AgentAction(
+        ActionType.USE_DUPLICATOR,
+        {"slot_idx": 0, "duplicator_key": "lesserchampionduplicator", "unit_cost": 2, "zone": "board", "loc": [3, 0], "champ_key": "ashe"},
+    )
+    st_dup_unv = {
+        "gold": 20,
+        "board": {"3,0": {"key": "ashe", "star": 2, "items": [], "identity_verified": False}},
+        "bench": {},
+        "item_bench": [{"slot": 0, "key": "lesserchampionduplicator"}],
+    }
+    st_dup_ver = {
+        "gold": 20,
+        "board": {"3,0": {"key": "ashe", "star": 2, "items": [], "identity_verified": True}},
+        "bench": {},
+        "item_bench": [{"slot": 0, "key": "lesserchampionduplicator"}],
+    }
+    ok_dup_unv, _ = ActionInvariantValidator.validate(act_dup_c7, "planning", st_dup_unv, 6)
+    ok_dup_ver, _ = ActionInvariantValidator.validate(act_dup_c7, "planning", st_dup_ver, 6)
+    assert ok_dup_unv is False, "C7: USE_DUPLICATOR on unverified board hex MUST be rejected!"
+    assert ok_dup_ver is True, "C7: USE_DUPLICATOR on verified board hex MUST be allowed!"
+
+    # M8: On a 9/9 bench filled exclusively with 2★ secondary slow-roll targets, TacticalFSMPlanner emits last-resort SELL_BENCH
+    st_m8 = TFTGameStateTracker()
+    st_m8.update_hud(stage="3-5", level=6, gold=54, hp=80, in_combat=False)
+    st_m8.unlocked_champs = ["ashe", "kobuko"]
+    for idx_m8, ck_m8 in enumerate(("annie", "taric", "ashe", "syndra", "ziggs", "kobuko")):
+        st_m8.set_board_unit(0 if idx_m8 < 2 else 3, idx_m8, ck_m8, star=2, items=[])
+    sec_2stars = ["syndra", "syndra", "ziggs", "ziggs", "taric", "taric", "annie", "annie", "ashe"]
+    for bi_m8, ck_sec in enumerate(sec_2stars):
+        st_m8.bench[bi_m8] = TrackedUnit(key=ck_sec, star=2, identity_verified=True)
+    g_m8 = sgp.build_step_guide(c_ashe, st_m8.to_dict())
+    acts_m8 = fsm.plan(st_m8, win=win_1080, target_champs=c_ashe.champs, target_comp=c_ashe, phase="planning", step_guide=g_m8)
+    assert any(a.action_type == ActionType.SELL_BENCH for a in acts_m8), (
+        f"M8: 9/9 bench of 2★ slow-roll targets MUST emit last-resort SELL_BENCH (never deadlock!): {acts_m8}"
+    )
+
+    # M14: Reject CRAFT_BIS_PAIR on unit holding loose component ('bfsword'), and EQUIP_ITEM combining 'tearofthegoddess' into duplicate unique 'bluebuff'
+    st_m14_craft = {
+        "gold": 20,
+        "board": {"3,0": {"key": "ashe", "star": 2, "items": ["bfsword"], "identity_verified": True}},
+        "bench": {},
+        "item_bench": [{"slot": 0, "key": "recurvebow"}, {"slot": 1, "key": "needlesslylargerod"}],
+    }
+    act_craft_m14 = AgentAction(
+        ActionType.CRAFT_BIS_PAIR,
+        {"slot_a": 0, "slot_b": 1, "item_key": "guinsoosrageblade", "zone": "board", "loc": [3, 0], "champ_key": "ashe"},
+    )
+    ok_craft_m14, _ = ActionInvariantValidator.validate(act_craft_m14, "planning", st_m14_craft, 6)
+    assert ok_craft_m14 is False, "M14: CRAFT_BIS_PAIR MUST be rejected when target unit holds a loose base component (bfsword)!"
+
+    st_m14_eq = {
+        "gold": 20,
+        "board": {"3,0": {"key": "seraphine", "star": 2, "items": ["bluebuff", "tearofthegoddess"], "identity_verified": True}},
+        "bench": {},
+        "item_bench": [{"slot": 0, "key": "tearofthegoddess"}],
+    }
+    act_eq_m14 = AgentAction(
+        ActionType.EQUIP_ITEM,
+        {"slot_idx": 0, "item_key": "tearofthegoddess", "zone": "board", "loc": [3, 0], "champ_key": "seraphine"},
+    )
+    ok_eq_m14, _ = ActionInvariantValidator.validate(act_eq_m14, "planning", st_m14_eq, 6)
+    assert ok_eq_m14 is False, "M14: EQUIP_ITEM MUST reject combining tearofthegoddess+tearofthegoddess into duplicate unique bluebuff!"
+
+    # =========================================================================
+    # 5) C8 + C9 + C10 + C11: BotRunner, riot_client, config, sound & UI
+    # =========================================================================
+    # C8 & C9: Cold-start orb_pickup_enabled=False even when safe_copilot_mode=False & auto_orb_pickup=True; C9 autoplay off preserves Mode B auto_running
+    cfg_c8 = BotConfig(safe_copilot_mode=False, dnd_mode=True, auto_orb_pickup=True)
+    cfg_c8.save = lambda *_a, **_kw: None  # type: ignore[method-assign]
+    runner_c8 = BotRunner(cfg_c8, db)
+    assert runner_c8.orb_pickup_enabled is False, "C8: runner.orb_pickup_enabled MUST be False on cold start!"
+    runner_c8.toggle_agent_autoplay(True)
+    assert runner_c8.agent_autoplay_enabled is True and runner_c8.auto_running is True
+    runner_c8.toggle_agent_autoplay(False)
+    assert runner_c8.agent_autoplay_enabled is False and runner_c8.agent_executor.shadow_only is True and runner_c8.auto_running is True, (
+        "C9: Disabling Agent Autoplay must preserve auto_running=True for Classic Mode B!"
+    )
+
+    # C10: Start and immediately runner.stop() -> all _worker_threads terminate in < 1.0s
+    cfg_c10 = BotConfig(safe_copilot_mode=True, dnd_mode=True)
+    cfg_c10.save = lambda *_a, **_kw: None  # type: ignore[method-assign]
+    runner_c10 = BotRunner(cfg_c10, db)
+    runner_c10.register_hotkeys = lambda: None  # type: ignore[method-assign]
+    runner_c10.unregister_hotkeys = lambda: None  # type: ignore[method-assign]
+    runner_c10.riot.get_player_identity = lambda: ("", "")  # type: ignore[method-assign]
+    runner_c10.riot.get_gameflow_phase = lambda: None  # type: ignore[method-assign]
+    runner_c10.live_pool.poll = lambda *_a, **_kw: False  # type: ignore[method-assign]
+    runner_c10.roi.find_tft_window = lambda: {"found": False, "left": 0, "top": 0, "width": 1920, "height": 1080}  # type: ignore[method-assign]
+    runner_c10.start()
+    spawned_workers = list(runner_c10._worker_threads)
+    assert len(spawned_workers) == 3, f"C10: Expected 3 worker threads on start(), got {len(spawned_workers)}"
+    _t.sleep(0.02)
+    t0_stop = _t.perf_counter()
+    runner_c10.stop()
+    stop_elapsed_s = _t.perf_counter() - t0_stop
+    assert stop_elapsed_s < 1.0, f"C10: runner.stop() took {stop_elapsed_s:.3f}s (must be < 1.0s)!"
+    assert not runner_c10._worker_threads and all(not t.is_alive() for t in spawned_workers), (
+        f"C10: Worker threads still alive after stop(): {[t.name for t in spawned_workers if t.is_alive()]}"
+    )
+
+    # C11: check_uipi_elevation_mismatch(tft_hwnd=12345, safe_mode=True) returns (False, ...) with 0 Win32 process/message probes
+    win32_opens = {"open_proc": 0, "post_msg": 0}
+    orig_open_proc = rc_mod._KERNEL32.OpenProcess
+    orig_post_msg = rc_mod._USER32.PostMessageW
+    try:
+        def _spy_open_proc(*args):
+            win32_opens["open_proc"] += 1
+            return orig_open_proc(*args)
+
+        def _spy_post_msg(*args):
+            win32_opens["post_msg"] += 1
+            return orig_post_msg(*args)
+
+        rc_mod._KERNEL32.OpenProcess = _spy_open_proc
+        rc_mod._USER32.PostMessageW = _spy_post_msg
+        uipi_res, uipi_msg = check_uipi_elevation_mismatch(tft_hwnd=12345, safe_mode=True)
+        assert uipi_res is False and isinstance(uipi_msg, str), f"C11: Expected (False, str), got {(uipi_res, uipi_msg)}"
+        assert win32_opens == {"open_proc": 0, "post_msg": 0}, f"C11: Safe Mode UIPI check touched Win32 APIs: {win32_opens}"
+    finally:
+        rc_mod._KERNEL32.OpenProcess = orig_open_proc
+        rc_mod._USER32.PostMessageW = orig_post_msg
+
+    # SoundManager: direct SND_ASYNC (zero thread spawning) & dnd_muted=True mute guard
+    assert not hasattr(snd_mod, "threading"), "SoundManager module should use direct winsound SND_ASYNC without spawning threads"
+    sm_test = snd_mod.SoundManager(enabled=True, dnd_muted=True)
+    if snd_mod.winsound is not None:
+        snd_calls = 0
+        orig_play_snd = snd_mod.winsound.PlaySound
+        try:
+            def _spy_play_sound(*_a, **_kw):
+                nonlocal snd_calls
+                snd_calls += 1
+
+            snd_mod.winsound.PlaySound = _spy_play_sound
+            sm_test.play("select")
+            assert snd_calls == 0, "SoundManager must emit 0 sounds when dnd_muted=True!"
+            sm_test.dnd_muted = False
+            sm_test.play("select")
+            assert snd_calls == 1, "SoundManager failed to play async sound when enabled & unmuted!"
+        finally:
+            snd_mod.winsound.PlaySound = orig_play_snd
+
+    # Config clamping & defaults + tier_s_ui_helpers 5 exports + HextechMainWindow.log_console 1500 cap & HTML escape
+    cfg_defaults = BotConfig()
+    assert cfg_defaults.safe_copilot_mode is True and cfg_defaults.dnd_mode is True
+    with _tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_cfg_file = Path(tmp_dir) / "bot_config.json"
+        tmp_cfg_file.write_text(
+            '{"match_threshold": 9.9, "roll_delay_ms": 10, "eco_threshold": 250}',
+            encoding="utf-8",
+        )
+        cfg_clamped = BotConfig.load(tmp_cfg_file)
+    assert abs(cfg_clamped.match_threshold - 0.98) < 1e-6, f"Expected match_threshold clamped to 0.98, got {cfg_clamped.match_threshold}"
+    assert cfg_clamped.roll_delay_ms == 150, f"Expected roll_delay_ms clamped to 150, got {cfg_clamped.roll_delay_ms}"
+    assert cfg_clamped.eco_threshold == 100, f"Expected eco_threshold clamped to 100, got {cfg_clamped.eco_threshold}"
+    assert cfg_clamped.safe_copilot_mode is True and cfg_clamped.dnd_mode is True
+
+    expected_ui_helpers = (
+        "is_tier_s_comp",
+        "get_tier_s_rank",
+        "order_teams_tier_s_first",
+        "extract_unlock_text",
+        "fmt_rate_pct",
+    )
+    for h_name in expected_ui_helpers:
+        assert h_name in getattr(ts_ui, "__all__", []) and callable(getattr(ts_ui, h_name, None)), (
+            f"tier_s_ui_helpers missing canonical export {h_name}!"
+        )
+    assert ts_ui.fmt_rate_pct(0.592) == "59.2%" and ts_ui.is_tier_s_comp(c_ashe) is True
+
+    app = QApplication.instance() or QApplication([])
+    cfg_mw = BotConfig(safe_copilot_mode=True, dnd_mode=True)
+    cfg_mw.save = lambda *_a, **_kw: None  # type: ignore[method-assign]
+    runner_mw = BotRunner(cfg_mw, db)
+    mw = HextechMainWindow(cfg_mw, db, runner_mw)
+    try:
+        assert mw.log_console.document().maximumBlockCount() == 1500, (
+            f"log_console maximumBlockCount must be 1500, got {mw.log_console.document().maximumBlockCount()}"
+        )
+        mw.append_log("Seraphine mission <2-4> & check")
+        app.processEvents()
+        assert "<2-4>" in mw.log_console.toPlainText() and "&lt;2-4&gt;" in mw.log_console.toHtml(), (
+            f"log_console failed to HTML-escape '<2-4>': plain={mw.log_console.toPlainText()!r}"
+        )
+    finally:
+        mw.close()
+
+    # =========================================================================
+    # 6) M5 + M12: TFTLivePoolTracker (7-cost isolation & bench 2★ buy) & TFTLogEventStream (2-1 PvP)
+    # =========================================================================
+    pool_trk = TFTLivePoolTracker(db)
+    c5_champ_key = next(ck for ck, ch in db.champions.items() if int(ch.cost) == 5)
+    exact_5_total = sum(ch.pool_size for ch in db.champions.values() if int(ch.cost) == 5)
+    exp_5_odds = calc_roll_odds(9, 5, db.champions[c5_champ_key].pool_size, exact_5_total, slots=5)
+    live_5_odds = pool_trk.calc_targets_roll_odds(9, [c5_champ_key])["per_champ"][c5_champ_key]
+    assert abs(live_5_odds - exp_5_odds) < 1e-6, (
+        f"M5: 5-cost roll odds polluted by non-5-cost pool! got {live_5_odds} vs expected {exp_5_odds}"
+    )
+    orig_champs = db.champions
+    try:
+        champs_with_7 = _copy.copy(orig_champs)
+        champs_with_7["__synth7cost__"] = _dc.replace(
+            db.champions[c5_champ_key],
+            key="__synth7cost__",
+            cost=7,
+            pool_size=99,
+        )
+        db.champions = champs_with_7
+        odds_after_7 = pool_trk.calc_targets_roll_odds(9, [c5_champ_key])["per_champ"][c5_champ_key]
+        assert abs(odds_after_7 - live_5_odds) < 1e-6, (
+            f"M5: 7-cost units inflated cost_totals[5]! before={live_5_odds}, with_7cost={odds_after_7}"
+        )
+    finally:
+        db.champions = orig_champs
+
+    pool_trk.set_own_bench_copies({"ashe": 2})
+    buy3_info = pool_trk.record_midround_buy("ashe")
+    assert buy3_info["bought"] == 3 and buy3_info["reached_2star"] is True, (
+        f"M5: Buying 3rd copy with 2 on bench MUST trigger reached_2star=True, got {buy3_info}"
+    )
+
+    ev_stream = TFTLogEventStream(start_at_end=False)
+    ev_stream._saw_match_start = True
+    ev_stream._combat_rounds_seen = 3
+    ev_stream.set_current_stage("2-1")
+    assert ev_stream._is_pve_round() is False, (
+        "M12: _is_pve_round() at current_stage='2-1' MUST return False (PvP) even when _combat_rounds_seen == 3!"
+    )
+
+    print(
+        f"[PASS] Section 19 Full-App Audit Wave 1 + Wave 2 Suite "
+        f"(Armory pre-gate {armory_ms:.2f}ms < 30ms, ItemScanner RLock + Artifact/Radiant guard, "
+        f"y<=65 & -1920px multi-monitor Carousel, combat bench-only merge -> 2★ reconcile, "
+        f"Clear Mind/C7/M8/M14 FSM+Validator, C8-C11 stop {stop_elapsed_s * 1000.0:.1f}ms, Config/UI/M5/M12)"
+    )
+
+
 if __name__ == "__main__":
     if os.environ.get("QT_QPA_PLATFORM") == "offscreen" and Path(r"C:\Windows\Fonts").exists():
         os.environ.setdefault("QT_QPA_FONTDIR", r"C:\Windows\Fonts")
@@ -4306,5 +4749,6 @@ if __name__ == "__main__":
     test_live_top1_match_6_bugs_regression_suite(database)
     test_sim10_all_16_fixes_regression_suite(database)
     test_cv_zero_mispick_fast_scan_and_combat_roll_suite(database)
+    test_full_app_audit_wave1_wave2_suite(database)
     render_ui_snapshots(database)
     print("\nALL TESTS PASSED SUCCESSFULLY!")
