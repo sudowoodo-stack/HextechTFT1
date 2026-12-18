@@ -8,7 +8,8 @@ import re
 import threading
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from functools import lru_cache
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 from ..data import game_constants as _gc
 from ..data.game_constants import (
@@ -29,6 +30,15 @@ try:
     from ..data.tier_s_plans import get_tier_s_blueprint
 except Exception:
     get_tier_s_blueprint = None  # type: ignore[assignment]
+
+try:
+    from ..data.augment_data import (
+        _normalize_ocr_text as _aug_normalize_ocr_text,
+        normalize_tier_name as _aug_normalize_tier_name,
+    )
+except Exception:
+    _aug_normalize_ocr_text = None  # type: ignore[assignment]
+    _aug_normalize_tier_name = None  # type: ignore[assignment]
 
 
 def _sg_attr(obj: Any, key: str, default: Any = None) -> Any:
@@ -739,9 +749,9 @@ def is_board_stabilized(
 # ---------------------------------------------------------------------------
 # 1. Augment Directives (Set 19 canonical tokens, Hero Augments & active rules)
 # ---------------------------------------------------------------------------
-def _canonical_token(raw: str) -> str:
-    """Normalize VI/EN/Riot DA_* / TFT19_Augment_* identifiers into a canonical matching token."""
-    s = strip_accents(str(raw or "")).lower().strip()
+@lru_cache(maxsize=4096)
+def _canonical_token_cached(raw_s: str) -> str:
+    s = strip_accents(raw_s).lower().strip()
     if not s:
         return ""
     s = re.sub(r"^(?:tft\d*_augment_|da_(?:\d+_)?)", "", s)
@@ -754,6 +764,13 @@ def _canonical_token(raw: str) -> str:
         s = re.sub(r"(?:\+|plus)$", "", s)
     tok = re.sub(r"[^a-z0-9]", "", s)
     return f"{tok}{plus_suffix}" if tok else ""
+
+
+def _canonical_token(raw: str) -> str:
+    """Normalize VI/EN/Riot DA_* / TFT19_Augment_* identifiers into a canonical matching token."""
+    if not raw:
+        return ""
+    return _canonical_token_cached(raw if isinstance(raw, str) else str(raw))
 
 
 def _stage_bucket(stage: str) -> str:
@@ -928,6 +945,7 @@ class AugmentDirectives:
     xp_cost: int = 4                     # 3 for DA_UpwardMobility
     xp_bonus_per_buy: int = 0            # 2 for DA_LevelUp
     free_roll_each_round: bool = False
+    prismatic_ticket: bool = False       # DA_PrismaticTicket (45% free-roll proc after rolling, NOT guaranteed 1st free roll)
     lower_roll_floor: bool = False
     pandora_items: bool = False
     pandora_box: bool = False            # True for DA_PandorasBox (Supercombobulator / Bất Ngờ Siêu Cấp)
@@ -1096,11 +1114,11 @@ class AugmentDirectives:
             # Roll rules
             if toks & {
                 "tradesector", "tradesector+", "khugiaodich", "khugiaodich+",
-                "prismaticticket", "vekimcuong",
                 "commercecore", "trungtamthuongmai",
             }:
                 d.free_roll_each_round = True
             if toks & {"prismaticticket", "vekimcuong", "goldenticket"}:
+                d.prismatic_ticket = True
                 d.lower_roll_floor = True
 
             # Item & Pandora rules
@@ -1346,6 +1364,13 @@ class AugmentAdvisor:
         self._index_lock = threading.RLock()
         self._norm_index: List[Tuple[str, str, str, str, str, AugmentInfo]] = []
         self._pool_score_cache: Dict[Tuple[Any, ...], List[float]] = {}
+        self._ev_pool_cache: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+        self._match_cache: Dict[Tuple[str, str, str, str], Tuple[Optional[AugmentInfo], float]] = {}
+        self._exact_vi_map: Dict[str, List[AugmentInfo]] = {}
+        self._exact_en_map: Dict[str, List[AugmentInfo]] = {}
+        self._aug_tokens_cache: Dict[int, FrozenSet[str]] = {}
+        self._aug_arch_cache: Dict[int, FrozenSet[str]] = {}
+        self._aug_dl_cache: Dict[int, str] = {}
         self.rebuild_index()
 
     @property
@@ -1355,15 +1380,63 @@ class AugmentAdvisor:
     def rebuild_index(self) -> None:
         with self._index_lock:
             idx: List[Tuple[str, str, str, str, str, AugmentInfo]] = []
-            for a in list(self.db.augments):
+            exact_vi: Dict[str, List[AugmentInfo]] = {}
+            exact_en: Dict[str, List[AugmentInfo]] = {}
+            tok_cache: Dict[int, FrozenSet[str]] = {}
+            arch_cache: Dict[int, FrozenSet[str]] = {}
+            dl_cache: Dict[int, str] = {}
+
+            augs_list = list(self.db.augments)
+            for a in augs_list:
                 vi_n = _normalize_roman_ocr(a.name)
                 en_n = _normalize_roman_ocr(a.en_name)
                 vi_tok = _canonical_token(a.name)
                 en_tok = _canonical_token(a.en_name)
                 api_tok = _canonical_token(a.api_name)
                 idx.append((vi_n, en_n, vi_tok, en_tok, api_tok, a))
+                aid = id(a)
+                tok_cache[aid] = frozenset(t for t in (api_tok, vi_tok, en_tok) if t)
+                dl_cache[aid] = strip_accents(f"{a.name} {a.en_name} {a.desc}").lower()
+
+            catalog = self.catalog
+            cat_pool = (
+                list(getattr(catalog, "selectable", None) or getattr(catalog, "all_augments", None) or [])
+                if catalog is not None
+                else [a for a in augs_list if not self._is_excluded_augment(a)]
+            )
+            for a in cat_pool:
+                n_vi = getattr(a, "norm_vi", "") or (
+                    _aug_normalize_ocr_text(a.name) if callable(_aug_normalize_ocr_text) else _normalize_roman_ocr(a.name)
+                )
+                n_en = getattr(a, "norm_en", "") or (
+                    _aug_normalize_ocr_text(a.en_name) if callable(_aug_normalize_ocr_text) else _normalize_roman_ocr(a.en_name)
+                )
+                if n_vi:
+                    exact_vi.setdefault(n_vi, []).append(a)
+                if n_en:
+                    exact_en.setdefault(n_en, []).append(a)
+
             self._norm_index = idx
+            self._exact_vi_map = exact_vi
+            self._exact_en_map = exact_en
+            self._aug_tokens_cache = tok_cache
+            self._aug_arch_cache = arch_cache
+            self._aug_dl_cache = dl_cache
             self._pool_score_cache.clear()
+            self._ev_pool_cache.clear()
+            self._match_cache.clear()
+
+    def _cached_aug_tokens(self, aug: AugmentInfo) -> FrozenSet[str]:
+        cached = self._aug_tokens_cache.get(id(aug))
+        if cached is not None:
+            return cached
+        return frozenset(self._aug_tokens(aug))
+
+    def _cached_aug_dl(self, aug: AugmentInfo) -> str:
+        cached = self._aug_dl_cache.get(id(aug))
+        if cached is not None:
+            return cached
+        return strip_accents(f"{aug.name} {aug.en_name} {aug.desc}").lower()
 
     def _ensure_index(self) -> None:
         with self._index_lock:
@@ -1507,8 +1580,55 @@ class AugmentAdvisor:
         if lang_norm not in ("en", "vi"):
             lang_norm = ""
 
+        stage_s = (stage or "").strip()
+        tier_low = (tier_hint or "").strip().lower()
+        m_cache_key = (raw_s, stage_s, tier_low, lang_norm)
+
+        with self._index_lock:
+            self._ensure_index()
+            cached_m = self._match_cache.get(m_cache_key)
+            if cached_m is not None:
+                return cached_m
+
+        def _store_match(res_tuple: Tuple[Optional[AugmentInfo], float]) -> Tuple[Optional[AugmentInfo], float]:
+            with self._index_lock:
+                if len(self._match_cache) >= 512 and m_cache_key not in self._match_cache:
+                    self._match_cache.pop(next(iter(self._match_cache)))
+                self._match_cache[m_cache_key] = res_tuple
+            return res_tuple
+
         catalog = self.catalog
         if catalog is not None and callable(getattr(catalog, "match_ocr", None)):
+            # O(1) mathematically exact fast-path when query matches a selectable augment's norm_vi/norm_en
+            # with full stage & tier bonus (rank_sc == global maximum 1.0 + max_bonuses).
+            q_ocr = (
+                _aug_normalize_ocr_text(raw_s, map_six_to_o=False)
+                if callable(_aug_normalize_ocr_text)
+                else _normalize_roman_ocr(raw_s)
+            )
+            if len(q_ocr) >= 3:
+                with self._index_lock:
+                    if lang_norm == "en":
+                        exact_hits = list(self._exact_en_map.get(q_ocr) or ())
+                    elif lang_norm == "vi":
+                        exact_hits = list(self._exact_vi_map.get(q_ocr) or ())
+                    else:
+                        exact_hits = list(self._exact_vi_map.get(q_ocr) or ()) + list(self._exact_en_map.get(q_ocr) or ())
+                if exact_hits:
+                    tier_norm = (
+                        _aug_normalize_tier_name(tier_hint)
+                        if callable(_aug_normalize_tier_name)
+                        else tier_hint.strip().title()
+                    )
+                    for cand_ex in exact_hits:
+                        stage_ok = (not stage_s) or (
+                            callable(getattr(cand_ex, "available_at_stage", None))
+                            and cand_ex.available_at_stage(stage_s)
+                        )
+                        tier_ok = (not tier_norm) or (cand_ex.tier == tier_norm)
+                        if stage_ok and tier_ok:
+                            return _store_match((cand_ex, 1.0))
+
             if lang_norm:
                 # Only delegate to catalog.match_ocr when it supports lang_hint; on TypeError fall through to
                 # our language-strict _norm_index matcher so lang_hint is NEVER silently dropped!
@@ -1517,8 +1637,8 @@ class AugmentAdvisor:
                     if isinstance(res, tuple) and len(res) == 2:
                         cand_a, cand_c = res[0], round(float(res[1] or 0.0), 3)
                         if cand_a is not None and cand_c >= 0.62:
-                            return cand_a, cand_c
-                        return None, 0.0
+                            return _store_match((cand_a, cand_c))
+                        return _store_match((None, 0.0))
                 except TypeError:
                     pass
                 except Exception:
@@ -1529,16 +1649,16 @@ class AugmentAdvisor:
                     if isinstance(res, tuple) and len(res) == 2:
                         cand_a, cand_c = res[0], round(float(res[1] or 0.0), 3)
                         if cand_a is not None and cand_c >= 0.62:
-                            return cand_a, cand_c
-                        return None, 0.0
+                            return _store_match((cand_a, cand_c))
+                        return _store_match((None, 0.0))
                 except TypeError:
                     try:
                         res = catalog.match_ocr(raw_s, stage, tier_hint)
                         if isinstance(res, tuple) and len(res) == 2:
                             cand_a, cand_c = res[0], round(float(res[1] or 0.0), 3)
                             if cand_a is not None and cand_c >= 0.62:
-                                return cand_a, cand_c
-                            return None, 0.0
+                                return _store_match((cand_a, cand_c))
+                            return _store_match((None, 0.0))
                     except Exception:
                         pass
                 except Exception:
@@ -1549,12 +1669,11 @@ class AugmentAdvisor:
             norm_snapshot = list(self._norm_index)
         q = _normalize_roman_ocr(raw_s)
         if not q or len(q) < 3 or not norm_snapshot:
-            return None, 0.0
+            return _store_match((None, 0.0))
 
         q_tok = _canonical_token(raw_s)
         is_api_query = bool(re.match(r"^(?:da_|tft\d*_augment_)", raw_s, re.I))
         st_b = _stage_bucket(stage) if stage else ""
-        tier_low = (tier_hint or "").strip().lower()
         min_req = 0.72 if len(q) <= 5 else 0.62
 
         best_aug: Optional[AugmentInfo] = None
@@ -1608,8 +1727,8 @@ class AugmentAdvisor:
                 best_aug = aug
 
         if best_aug is None or best_sim < 0.62:
-            return None, 0.0
-        return best_aug, round(min(1.0, best_sim), 3)
+            return _store_match((None, 0.0))
+        return _store_match((best_aug, round(min(1.0, best_sim), 3)))
 
     def resolve_picked_augments(self, picked: List[str]) -> List[AugmentInfo]:
         """Resolve & deduplicate picked augments across VI display names and Riot API names."""
@@ -1700,8 +1819,8 @@ class AugmentAdvisor:
 
         arch = self._infer_archetypes(aug)
         categories = self._vi_categories(aug, arch)
-        aug_toks = self._aug_tokens(aug)
-        dl = strip_accents(f"{aug.name} {aug.en_name} {aug.desc}").lower()
+        aug_toks = self._cached_aug_tokens(aug)
+        dl = self._cached_aug_dl(aug)
         is_hero, hero_ck = self._is_hero_aug(aug)
         is_delayed = self._is_delayed_risk(aug)
         is_sustain = self._is_sustain_combat(aug, arch)
@@ -1955,7 +2074,7 @@ class AugmentAdvisor:
                 picked_combat += 1
             if "items" in p_arch:
                 picked_items += 1
-            picked_tokens_all |= self._aug_tokens(pi)
+            picked_tokens_all |= self._cached_aug_tokens(pi)
 
         cand_pure_econ = ("econ" in arch) and ("combat" not in arch)
         cand_combat = "combat" in arch
@@ -2163,14 +2282,18 @@ class AugmentAdvisor:
     ) -> List[float]:
         """Compute empirical replacement score distribution over same-rarity, same-stage candidate augments."""
         self._ensure_index()
+        rar_low = (modal_rarity or "").strip().lower()
         comp_key = (
             (
                 target_comp.cluster_id,
                 target_comp.cluster_key,
                 target_comp.title,
                 target_comp.play_style,
+                tuple(sorted(target_comp.traits or ())),
+                tuple(sorted(target_comp.champs or ())),
                 len(getattr(target_comp, "comp_augments", None) or {}),
                 len(getattr(target_comp, "comp_augment_stats", None) or {}),
+                len(getattr(target_comp, "recommended_augments", None) or ()),
             )
             if target_comp is not None
             else ()
@@ -2184,67 +2307,103 @@ class AugmentAdvisor:
         streak_bucket = 1 if streak_v >= 3 else (-1 if streak_v <= -3 else 0)
         bench_n = len(ctx.bench_units or [])
         bench_bucket = 0 if bench_n == 0 else (2 if bench_n >= 5 else 1)
-        cache_key = (
-            (modal_rarity or "").strip().lower(),
+        directives_sig = (
+            tuple(sorted(str(t) for t in (directives.granted_emblem_traits or ()))),
+            bool(directives.double_trouble),
+            str(directives.hero_augment_champ or ""),
+        )
+        non_cons_bench = sum(
+            1 for it in (ctx.item_bench or [])
+            if normalize_item_key(it.get("key", "")) not in CONSUMABLE_KEYS
+        )
+        total_items = sum(int(v) for v in (ctx.equipped_counts or {}).values()) + non_cons_bench
+        items_bucket = 0 if total_items <= 2 else (2 if total_items >= 10 else 1)
+        has_tg = int((ctx.equipped_counts or {}).get("thiefsgloves", 0)) >= 1
+        comp_champ_set = {normalize_champ_key(c) for c in (target_comp.champs or ())} if target_comp is not None else set()
+        owned_comp_sig = (
+            tuple(sorted({
+                normalize_champ_key(u.get("key", ""))
+                for u in ((ctx.board_units or []) + (ctx.bench_units or []))
+                if isinstance(u, dict) and normalize_champ_key(u.get("key", "")) in comp_champ_set
+            }))
+            if comp_champ_set
+            else ()
+        )
+        ev_key = (
+            rar_low,
             stage_b,
-            tuple(sorted(exclude_apis)),
             comp_key,
             picked_sig,
             hp_bucket,
             gold_bucket,
-            int(ctx.contested_count),
+            int(ctx.contested_count) >= 2,
             streak_bucket,
             bench_bucket,
+            directives_sig,
+            items_bucket,
+            has_tg,
+            owned_comp_sig,
+        )
+        cache_key = (
+            ev_key,
+            tuple(sorted(exclude_apis)),
         )
         with self._index_lock:
             cached = self._pool_score_cache.get(cache_key)
             if cached is not None:
                 return list(cached)
+            ev_cached = self._ev_pool_cache.get(ev_key)
 
-        cands: List[AugmentInfo] = []
-        catalog = getattr(self.db, "augment_catalog", None)
-        if catalog is not None and callable(getattr(catalog, "candidates", None)):
-            try:
-                cands = list(catalog.candidates(stage=stage_b, tier=modal_rarity) or [])
-            except TypeError:
+        if ev_cached is not None:
+            scores_by_uid: Dict[str, float] = ev_cached["scores_by_uid"]
+        else:
+            cands: List[AugmentInfo] = []
+            catalog = getattr(self.db, "augment_catalog", None)
+            if catalog is not None and callable(getattr(catalog, "candidates", None)):
                 try:
-                    cands = list(catalog.candidates(stage_b, modal_rarity) or [])
+                    cands = list(catalog.candidates(stage=stage_b, tier=modal_rarity) or [])
+                except TypeError:
+                    try:
+                        cands = list(catalog.candidates(stage_b, modal_rarity) or [])
+                    except Exception:
+                        cands = []
                 except Exception:
                     cands = []
-            except Exception:
-                cands = []
 
-        if not cands:
-            rar_low = (modal_rarity or "").strip().lower()
-            for a in self.db.augments:
-                if self._is_excluded_augment(a):
-                    continue
-                if rar_low and a.tier and a.tier.lower() != rar_low:
-                    continue
-                a_rounds = getattr(a, "rounds", None) or []
-                if a_rounds and stage_b not in a_rounds:
-                    continue
-                cands.append(a)
+            if not cands:
+                for a in self.db.augments:
+                    if self._is_excluded_augment(a):
+                        continue
+                    if rar_low and a.tier and a.tier.lower() != rar_low:
+                        continue
+                    a_rounds = getattr(a, "rounds", None) or []
+                    if a_rounds and stage_b not in a_rounds:
+                        continue
+                    cands.append(a)
 
-        pool_scores: List[float] = []
-        seen_pool_uids: Set[str] = set()
-        for a in cands:
-            uid_k = str(getattr(a, "uid", "") or a.api_name or _canonical_token(a.name)).lower()
-            if uid_k in exclude_apis or uid_k in seen_pool_uids:
-                continue
-            seen_pool_uids.add(uid_k)
-            sc = self.score_single(
-                a,
-                target_comp,
-                ctx,
-                picked_infos,
-                directives,
-                comp_selector=None,
-                raw_title=a.name,
-                confidence=1.0,
-            )
-            pool_scores.append(float(sc["score"]))
+            scores_by_uid = {}
+            for a in cands:
+                uid_k = str(getattr(a, "uid", "") or a.api_name or _canonical_token(a.name)).lower()
+                if uid_k in scores_by_uid:
+                    continue
+                sc = self.score_single(
+                    a,
+                    target_comp,
+                    ctx,
+                    picked_infos,
+                    directives,
+                    comp_selector=None,
+                    raw_title=a.name,
+                    confidence=1.0,
+                )
+                scores_by_uid[uid_k] = float(sc["score"])
 
+            with self._index_lock:
+                if len(self._ev_pool_cache) >= 64 and ev_key not in self._ev_pool_cache:
+                    self._ev_pool_cache.pop(next(iter(self._ev_pool_cache)))
+                self._ev_pool_cache[ev_key] = {"scores_by_uid": scores_by_uid}
+
+        pool_scores = [sc for uid_k, sc in scores_by_uid.items() if uid_k not in exclude_apis]
         result = (
             pool_scores
             if len(pool_scores) >= 6
@@ -2450,40 +2609,63 @@ class AugmentAdvisor:
         locked_lang = ""
         card_matches: List[Tuple[Optional[AugmentInfo], float]] = []
         if len(raw_cards) >= 2:
+            clean_cards = [str(raw or "").strip() for raw in raw_cards]
+            vi_diacritic_cards = sum(
+                1 for raw_s in clean_cards
+                if any(ch.lower() in _VI_EXCLUSIVE_CHARS for ch in raw_s)
+            )
+            # Mathematically exact bilingual short-circuit: run the likely client language first;
+            # if every card achieves 1.0 confidence and provably wins the language lock, skip the
+            # opposite-language 366-augment fuzzy scan completely (0.00 score difference!).
             en_matches: List[Tuple[Optional[AugmentInfo], float]] = []
             vi_matches: List[Tuple[Optional[AugmentInfo], float]] = []
-            en_agg = 0.0
-            vi_agg = 0.0
-            vi_diacritic_cards = 0
-            for idx, raw in enumerate(raw_cards):
-                raw_s = str(raw or "").strip()
-                if any(ch.lower() in _VI_EXCLUSIVE_CHARS for ch in raw_s):
-                    vi_diacritic_cards += 1
-                t_hint = card_tiers[idx] if (card_tiers and idx < len(card_tiers)) else ""
-                a_en, c_en = self.match_augment(raw_s, stage=eff_ctx.stage, tier_hint=t_hint, lang_hint="en")
-                a_vi, c_vi = self.match_augment(raw_s, stage=eff_ctx.stage, tier_hint=t_hint, lang_hint="vi")
-                en_matches.append((a_en, c_en))
-                vi_matches.append((a_vi, c_vi))
-                en_agg += float(c_en)
-                vi_agg += float(c_vi)
+            short_circuited = False
 
-            en_strong = sum(1 for a_e, c_e in en_matches if a_e is not None and c_e >= 0.75)
-            vi_strong = sum(1 for a_v, c_v in vi_matches if a_v is not None and c_v >= 0.75)
-            en_score_lang = en_agg + 0.15 * en_strong
-            vi_score_lang = vi_agg + 0.15 * vi_strong + 0.25 * vi_diacritic_cards
-
-            if en_agg > 0.0 or vi_agg > 0.0:
-                if en_score_lang > vi_score_lang:
-                    locked_lang = "en"
-                    card_matches = en_matches
-                elif vi_score_lang > en_score_lang:
+            if vi_diacritic_cards >= 1:
+                for idx, raw_s in enumerate(clean_cards):
+                    t_hint = card_tiers[idx] if (card_tiers and idx < len(card_tiers)) else ""
+                    vi_matches.append(self.match_augment(raw_s, stage=eff_ctx.stage, tier_hint=t_hint, lang_hint="vi"))
+                if all(a_v is not None and c_v >= 0.999 for a_v, c_v in vi_matches):
                     locked_lang = "vi"
                     card_matches = vi_matches
+                    short_circuited = True
                 else:
-                    locked_lang = "vi" if vi_diacritic_cards > 0 else "en"
-                    card_matches = vi_matches if locked_lang == "vi" else en_matches
+                    for idx, raw_s in enumerate(clean_cards):
+                        t_hint = card_tiers[idx] if (card_tiers and idx < len(card_tiers)) else ""
+                        en_matches.append(self.match_augment(raw_s, stage=eff_ctx.stage, tier_hint=t_hint, lang_hint="en"))
             else:
-                card_matches = [(None, 0.0) for _ in raw_cards]
+                for idx, raw_s in enumerate(clean_cards):
+                    t_hint = card_tiers[idx] if (card_tiers and idx < len(card_tiers)) else ""
+                    en_matches.append(self.match_augment(raw_s, stage=eff_ctx.stage, tier_hint=t_hint, lang_hint="en"))
+                if all(a_e is not None and c_e >= 0.999 for a_e, c_e in en_matches):
+                    locked_lang = "en"
+                    card_matches = en_matches
+                    short_circuited = True
+                else:
+                    for idx, raw_s in enumerate(clean_cards):
+                        t_hint = card_tiers[idx] if (card_tiers and idx < len(card_tiers)) else ""
+                        vi_matches.append(self.match_augment(raw_s, stage=eff_ctx.stage, tier_hint=t_hint, lang_hint="vi"))
+
+            if not short_circuited:
+                en_agg = sum(float(c_e) for _, c_e in en_matches)
+                vi_agg = sum(float(c_v) for _, c_v in vi_matches)
+                en_strong = sum(1 for a_e, c_e in en_matches if a_e is not None and c_e >= 0.75)
+                vi_strong = sum(1 for a_v, c_v in vi_matches if a_v is not None and c_v >= 0.75)
+                en_score_lang = en_agg + 0.15 * en_strong
+                vi_score_lang = vi_agg + 0.15 * vi_strong + 0.25 * vi_diacritic_cards
+
+                if en_agg > 0.0 or vi_agg > 0.0:
+                    if en_score_lang > vi_score_lang:
+                        locked_lang = "en"
+                        card_matches = en_matches
+                    elif vi_score_lang > en_score_lang:
+                        locked_lang = "vi"
+                        card_matches = vi_matches
+                    else:
+                        locked_lang = "vi" if vi_diacritic_cards > 0 else "en"
+                        card_matches = vi_matches if locked_lang == "vi" else en_matches
+                else:
+                    card_matches = [(None, 0.0) for _ in raw_cards]
         else:
             for idx, raw in enumerate(raw_cards):
                 t_hint = card_tiers[idx] if (card_tiers and idx < len(card_tiers)) else ""
@@ -2755,12 +2937,12 @@ class LevelingPlanner:
         hold_gold_target = int(_sg_attr(step_guide, "hold_gold_target", 0) or 0)
 
         # Stage 2 Unlock Protection (e.g. 431000 / 431005 / 431010 or Seraphine 4-roll unlock):
-        # suppress Stage 2 BUY_XP (2-1..2-6) so natural Lv4 -> Lv5@3-1 -> Lv6@3-2/3-3!
-        if s_num == 2 and r_num <= 6 and (pending_unlock_rolls > 0 or suppress_s2):
+        # suppress ALL Stage 2 BUY_XP (2-1..2-7 incl. Krugs) so natural Lv4 -> Lv5@3-1 -> Lv6@3-2/3-3!
+        if s_num == 2 and (pending_unlock_rolls > 0 or suppress_s2):
             return False, ""
 
-        # Pyke 85g Hold: pause non-emergency BUY_XP at Lv8+ while banking 85g!
-        if hold_gold_target >= 85 and gold < max(85, hold_gold_target) and hp >= 40 and level >= 8:
+        # Pyke 85g Hold: pause non-emergency BUY_XP at Lv8+ whenever buying XP would dip gold below 85g!
+        if hold_gold_target >= 85 and (gold - xp_cost) < max(85, hold_gold_target) and hp >= 40 and level >= 8:
             return False, ""
 
         cur_xp_i = max(0, int(cur_xp or 0))
@@ -2834,6 +3016,37 @@ class LevelingPlanner:
                             return True, f"Đã chốt 3★ ở Lv{target_lvl} -> dư lãi đẩy Cấp {level + 1}!"
                         if level == 9 and s_num >= 5 and hp >= 35:
                             return True, "Đã chốt 3★ & ổn định Lv9 -> dư lãi đẩy Cấp 10!"
+                    # Low-HP stabilized push: when 3★ core is already hit and HP <= 40, push XP immediately
+                    # to unlock the next board slot (e.g. Lv7 -> Lv8 Aurora) instead of hoarding to 54g!
+                    dual_lvls_xp: Set[int] = set()
+                    raw_sg_dual_xp = _sg_attr(step_guide, "dual_roll_levels", None)
+                    if isinstance(raw_sg_dual_xp, (list, tuple, set)):
+                        for lv_x in raw_sg_dual_xp:
+                            try:
+                                dual_lvls_xp.add(int(lv_x))
+                            except (TypeError, ValueError):
+                                pass
+                    elif bp.get("dual_roll_split") and isinstance(bp.get("roll_levels"), (list, tuple, set)):
+                        for lv_x in bp["roll_levels"]:
+                            try:
+                                dual_lvls_xp.add(int(lv_x))
+                            except (TypeError, ValueError):
+                                pass
+                    elif _comp_cluster_key(target_comp, step_guide) == "431010":
+                        dual_lvls_xp.update((6, 7))
+                    is_dual_roll_comp = len(dual_lvls_xp) >= 2
+                    blocked_by_hold = (
+                        hold_gold_target >= 85
+                        and (gold - xp_cost) < max(85, hold_gold_target)
+                        and hp >= 40
+                    )
+                    if (
+                        hp <= 40
+                        and (gold >= 8 or (0 < xp_rem <= xp_gain and gold >= xp_cost))
+                        and (level == 7 or (level == 6 and not is_dual_roll_comp))
+                        and not blocked_by_hold
+                    ):
+                        return True, f"Máu thấp ({hp} HP) & đã chốt 3★ -> đẩy ngay Cấp {level + 1} mở thêm ô tướng!"
                     # Empirical level_timings push once stabilized (e.g. 431010 Lv6->Lv7 at 4-5, 431064 Lv7->Lv8 at 4-6)
                     next_lvl = level + 1
                     emp_stage = level_timings.get(next_lvl)
@@ -2968,9 +3181,10 @@ class RollPlanner:
             min_roll_gold = floor + 2
         preserve_invested = (d.interest_cap > 0 and eco_cap > d.interest_cap and hp > 42)
 
-        # Pyke 85g Hold: pause slow-rolling while banking 85g (unless emergency HP < 40)
+        # Pyke 85g Hold: pause rolling whenever a roll would dip gold below 85g (unless emergency HP < 40)
         hold_gold_target = int(_sg_attr(step_guide, "hold_gold_target", 0) or 0)
-        if hold_gold_target >= 85 and gold < max(85, hold_gold_target) and hp >= 40:
+        roll_cost = 0 if eff_free_roll else 2
+        if hold_gold_target >= 85 and (gold - roll_cost) < max(85, hold_gold_target) and hp >= 40:
             return False, ""
 
         target_lvl = 0
@@ -2978,6 +3192,11 @@ class RollPlanner:
             if f"lvl {tl}" in ps or f"lv{tl}" in ps or f"lv {tl}" in ps:
                 target_lvl = tl
                 break
+
+        # Stabilized slow-roll comp at Lv <= 7: all mandatory 3★s already hit — STOP rolling even at low HP
+        # (<= 32) so gold pushes Lv8 to field the next cap unit (e.g. Aurora 2★) instead of burning infinite rolls!
+        if board_stabilized and target_lvl in (5, 6, 7) and level <= 7:
+            return False, "Đội hình 3★ đã ổn định — giữ vàng đẩy lên cấp"
 
         # Stabilized board below Lv9 -> stop rolling so eco pushes Lv9!
         if board_stabilized and level < 9 and hp > 32:
@@ -3932,6 +4151,101 @@ class ItemCraftPlanner:
             plan = None
 
         bp = _lookup_tier_s_blueprint(target_comp) or {}
+
+        # Remap replaced carries (e.g. 431005 missed-Seraphine Renata Escape: seraphine -> renataglasc)
+        # inside a non-mutating copy of the working plan so replacement carries receive BIS & alt_builds directly!
+        carry_replacements: Dict[str, str] = {}
+        raw_cr = _sg_attr(step_guide, "carry_replacements", None)
+        if isinstance(raw_cr, dict):
+            for old_raw, new_raw in raw_cr.items():
+                old_k = normalize_champ_key(str(old_raw or ""))
+                new_k = normalize_champ_key(str(new_raw or ""))
+                if old_k and new_k and old_k != "unknown" and new_k != "unknown" and old_k != new_k:
+                    carry_replacements[old_k] = new_k
+        if not carry_replacements and step_guide is not None and _comp_cluster_key(target_comp, step_guide) == "431005":
+            sg_mand_r = _sg_attr(step_guide, "mandatory_3stars", None)
+            sg_abt_r = _sg_attr(step_guide, "active_board_targets", None)
+            if isinstance(sg_mand_r, (list, tuple, set)) and isinstance(sg_abt_r, (list, tuple, set)):
+                mand_norm_r = {normalize_champ_key(str(c)) for c in sg_mand_r if c}
+                abt_norm_r = {normalize_champ_key(str(c)) for c in sg_abt_r if c}
+                if "seraphine" not in mand_norm_r and "renataglasc" in abt_norm_r:
+                    carry_replacements["seraphine"] = "renataglasc"
+
+        if plan is not None and carry_replacements:
+            bp_bis_src = bp.get("bis_items") if isinstance(bp, dict) and isinstance(bp.get("bis_items"), dict) else {}
+            bp_alt_src = bp.get("alt_builds") if isinstance(bp, dict) and isinstance(bp.get("alt_builds"), dict) else {}
+            need_remap = any(
+                (old_k in plan.champ_bis)
+                or (old_k in plan.alt_builds)
+                or (old_k in plan.champ_priority)
+                or (old_k in bp_bis_src)
+                for old_k in carry_replacements
+            )
+            if need_remap:
+                new_bis: Dict[str, List[str]] = {}
+                for ck_b, items_b in plan.champ_bis.items():
+                    dst_ck = carry_replacements.get(ck_b, ck_b)
+                    if dst_ck in new_bis:
+                        for it_x in items_b:
+                            if len(new_bis[dst_ck]) < 3 and it_x not in new_bis[dst_ck]:
+                                new_bis[dst_ck].append(it_x)
+                    else:
+                        new_bis[dst_ck] = list(items_b)
+                for old_k, new_k in carry_replacements.items():
+                    if new_k not in new_bis and old_k in bp_bis_src:
+                        fb_its = [self._base_bis_key(str(x)) for x in (bp_bis_src.get(old_k) or []) if self._base_bis_key(str(x))]
+                        if fb_its:
+                            new_bis[new_k] = fb_its
+
+                new_prio: List[str] = []
+                for ck_p in plan.champ_priority:
+                    dst_p = carry_replacements.get(ck_p, ck_p)
+                    if dst_p in new_bis and dst_p not in new_prio:
+                        new_prio.append(dst_p)
+                for new_k in carry_replacements.values():
+                    if new_k in new_bis and new_k not in new_prio:
+                        new_prio.append(new_k)
+
+                new_alt: Dict[str, List[List[str]]] = {}
+                for ck_a, builds_a in plan.alt_builds.items():
+                    dst_a = carry_replacements.get(ck_a, ck_a)
+                    dst_list = new_alt.setdefault(dst_a, [])
+                    for b_a in builds_a:
+                        cb_a = list(b_a)
+                        if cb_a and cb_a not in dst_list:
+                            dst_list.append(cb_a)
+                for old_k, new_k in carry_replacements.items():
+                    if new_k not in new_alt and old_k in bp_alt_src:
+                        dst_list = new_alt.setdefault(new_k, [])
+                        for b_a in (bp_alt_src.get(old_k) or []):
+                            if isinstance(b_a, (list, tuple)):
+                                cb_a = [self._base_bis_key(str(x)) for x in b_a if self._base_bis_key(str(x))]
+                                if cb_a and cb_a not in dst_list:
+                                    dst_list.append(cb_a)
+
+                new_avoid: Dict[str, List[str]] = {
+                    ck_av: list(v_av) for ck_av, v_av in plan.avoid_items.items()
+                }
+                for old_k, new_k in carry_replacements.items():
+                    if old_k in plan.avoid_items:
+                        dst_av = new_avoid.setdefault(new_k, [])
+                        for it_av in plan.avoid_items[old_k]:
+                            if it_av not in dst_av:
+                                dst_av.append(it_av)
+
+                new_ah = [carry_replacements.get(c, c) for c in plan.built_in_anti_heal_champs]
+                plan = CompItemPlan(
+                    comp_id=plan.comp_id,
+                    comp_title=plan.comp_title,
+                    champ_bis=new_bis,
+                    champ_priority=new_prio,
+                    strict_bis_only=plan.strict_bis_only,
+                    pinned=plan.pinned,
+                    avoid_items=new_avoid,
+                    alt_builds=new_alt,
+                    built_in_anti_heal_champs=new_ah,
+                )
+
         cooking_pot_active = bool(
             (directives is not None and getattr(directives, "cooking_pot", False))
             or _sg_attr(step_guide, "cooking_pot", False)
@@ -4143,7 +4457,7 @@ class ItemCraftPlanner:
         if isinstance(raw_ihm, dict):
             for raw_carry, raw_h in raw_ihm.items():
                 cck = normalize_champ_key(str(raw_carry or ""))
-                if not cck or cck == "unknown":
+                if not cck or cck == "unknown" or cck in carry_replacements:
                     continue
                 h_seq = [raw_h] if isinstance(raw_h, str) else (list(raw_h) if isinstance(raw_h, (list, tuple, set)) else [])
                 clean_h: List[str] = []
@@ -5015,8 +5329,8 @@ class ItemCraftPlanner:
                 if not builds_for_ck:
                     continue
                 higher_prio_need_a: Counter[str] = (
-                    _compute_needed_comps_for_champs(champ_priority[:idx_a])
-                    if (idx_a >= 1 and idx_a <= len(champ_priority) and reserve_higher_prio)
+                    _compute_needed_comps_for_champs(champ_priority[:min(idx_a, len(champ_priority))])
+                    if (idx_a >= 1 and reserve_higher_prio)
                     else Counter()
                 )
                 cand_alts: List[str] = []
@@ -7212,7 +7526,7 @@ class DynamicCompSelector:
         for comp in self.db.comps:
             if self._comp_id(comp) == cur_id:
                 continue
-            if comp.avg_num > 4.28 or (comp.count > 0 and comp.count < 12000):
+            if comp.avg_num > 4.45 or (comp.count > 0 and comp.count < 12000):
                 continue
             if "heartsteel" in comp.title.lower():
                 continue

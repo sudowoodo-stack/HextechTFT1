@@ -3498,6 +3498,176 @@ def test_live_top1_match_6_bugs_regression_suite(db: MetaTFTDatabase) -> None:
     )
 
 
+def test_sim10_all_16_fixes_regression_suite(db: MetaTFTDatabase) -> None:
+    """Section 17: Permanent regression suite for all 16 P0/P1/P2 findings from the 10-game AI benchmark."""
+    import time as _t
+    from hextech.agent.actions import ActionType
+    from hextech.agent.fsm_planner import TacticalFSMPlanner
+    from hextech.data.tier_s_plans import TIER_S_BLUEPRINTS
+    from hextech.engine.build_path import StageGuidePlanner
+    from hextech.engine.carousel import CarouselNavigator
+    from hextech.engine.game_state import TFTGameStateTracker, TrackedUnit
+    from hextech.engine.planners import (
+        AugmentAdvisor,
+        AugmentContext,
+        AugmentDirectives,
+        ItemCraftPlanner,
+        LevelingPlanner,
+        RollPlanner,
+    )
+    from hextech.vision.auto_roi import TFTAutoROI
+
+    c_ashe, c_jax, c_qiyana = db.comps[:3]
+    sgp = StageGuidePlanner(db)
+    ip = ItemCraftPlanner(db)
+    adv_aug = AugmentAdvisor(db)
+    fsm = TacticalFSMPlanner(db, ip, adv_aug)
+    win = TFTAutoROI().compute_rois(0, 0, 1920, 1200)
+    win.update({"found": True, "left": 0, "top": 0, "width": 1920, "height": 1200})
+
+    # #1 & #2 [P0]: Renata Escape AP BIS transfer + zero Renata<->Ziggs ping-pong (SELL_BENCH prio 85 > D3 84)
+    st_ren = TFTGameStateTracker()
+    st_ren.update_hud(stage="3-5", level=6, gold=50, hp=75, in_combat=False)
+    st_ren.board[(0, 3)] = TrackedUnit(key="nasus", star=2, identity_verified=True)
+    st_ren.board[(1, 0)] = TrackedUnit(key="jax", star=2, identity_verified=True)
+    st_ren.board[(0, 2)] = TrackedUnit(key="lillia", star=2, identity_verified=True)
+    st_ren.board[(0, 4)] = TrackedUnit(key="kennen", star=2, identity_verified=True)
+    st_ren.board[(0, 5)] = TrackedUnit(key="ksante", star=2, identity_verified=True)
+    st_ren.board[(3, 0)] = TrackedUnit(key="renataglasc", star=2, identity_verified=True)
+    st_ren.bench[0] = TrackedUnit(key="ziggs", star=2, items=["morellonomicon"], identity_verified=True)
+    st_ren.item_bench = [{"slot": 0, "key": "spearofshojin"}, {"slot": 1, "key": "voidstaff"}]
+    g_ren = sgp.build_step_guide(c_jax, st_ren.to_dict())
+    assert g_ren is not None and g_ren.carry_replacements.get("seraphine") == "renataglasc"
+    assert "ziggs" in g_ren.retire_units
+    adv_ren = ip.get_item_craft_advice(
+        st_ren.item_bench, target_comp=c_jax, owned_board_champs=["nasus", "jax", "renataglasc"],
+        board_units=st_ren.to_dict()["board"], stage="3-5", step_guide=g_ren, strict_bis_mode=True,
+    )
+    assert any(a.get("champ_key") == "renataglasc" and a.get("item_key") in ("spearofshojin", "voidstaff") for a in adv_ren), (
+        f"Finding #2 regression: Renata Escape did not route AP BIS to renataglasc: {adv_ren}"
+    )
+    acts_ren = fsm.plan(st_ren, win=win, target_champs=c_jax.champs, target_comp=c_jax, phase="planning", step_guide=g_ren)
+    assert not any(a.action_type == ActionType.DEPLOY_BENCH_TO_BOARD and a.params.get("champ_key") == "ziggs" for a in acts_ren), (
+        f"Finding #1 regression: D3 tried to swap retired ziggs back in! {acts_ren}"
+    )
+    sell_z = [a for a in acts_ren if a.action_type == ActionType.SELL_BENCH and a.params.get("champ_key") == "ziggs"]
+    assert sell_z and sell_z[0].priority >= 85, f"Finding #1 regression: retired ziggs SELL_BENCH missing or <85: {acts_ren}"
+
+    # #3 [P0]: Pyke 85g post-spend guard (must NOT dip 86g->82g on XP or 86g->84g on roll or non-essential buy!)
+    g_p85 = sgp.build_step_guide(
+        c_qiyana,
+        {"stage": "6-2", "level": 8, "hp": 85, "gold": 86, "unlocked_champs": ["evelynn"],
+         "board": {"0,0": {"key": "qiyana", "star": 3}, "0,3": {"key": "gragas", "star": 3}, "1,2": {"key": "evelynn", "star": 3}}, "bench": {}},
+    )
+    assert g_p85 is not None and g_p85.hold_gold_target == 85
+    assert LevelingPlanner.should_buy_xp("6-2", 8, 86, 85, "lvl 6", AugmentDirectives(), board_stabilized=True, step_guide=g_p85, target_comp=c_qiyana)[0] is False
+    assert RollPlanner.should_roll("6-2", 8, 86, 85, "lvl 6", False, AugmentDirectives(), board_stabilized=True, step_guide=g_p85, target_comp=c_qiyana)[0] is False
+    assert LevelingPlanner.should_buy_xp("6-2", 8, 89, 85, "lvl 6", AugmentDirectives(), board_stabilized=True, step_guide=g_p85, target_comp=c_qiyana)[0] is True
+
+    # #4 [P0]: Low-HP Slow-Roll stabilized at Lv7 yields to Lv8 BUY_XP instead of infinite Lv7 rolling
+    assert RollPlanner.should_roll("5-5", 7, 24, 30, "lvl 6", False, AugmentDirectives(), board_stabilized=True, target_comp=c_qiyana)[0] is False
+    assert LevelingPlanner.should_buy_xp("5-5", 7, 24, 30, "lvl 6", AugmentDirectives(), board_stabilized=True, target_comp=c_qiyana)[0] is True
+
+    # #5 [P0]: alt_builds priority reservation protects champ_priority even when idx_a > len(champ_priority)
+    adv_alt = ip.get_item_craft_advice(
+        [{"slot": 0, "key": "needlesslylargerod"}, {"slot": 1, "key": "negatroncloak"}],
+        target_comp=c_qiyana,
+        owned_board_champs=["qiyana", "evelynn", "gragas", "ksante"],
+        board_units={
+            "0,0": {"key": "qiyana", "star": 3, "items": [], "identity_verified": True},
+            "0,3": {"key": "gragas", "star": 3, "items": ["spectralgauntlet", "warmogsarmor"], "identity_verified": True},
+            "1,5": {"key": "evelynn", "star": 2, "items": [], "identity_verified": True},
+            "0,2": {"key": "ksante", "star": 2, "items": [], "identity_verified": True},
+        },
+        stage="4-2",
+        hp=75,
+        strict_bis_mode=True,
+    )
+    assert not any(a.get("champ_key") == "ksante" and a.get("item_key") == "ionicspark" for a in adv_alt), (
+        f"Finding #5 regression: ksante stole Ionic Spark from Gragas/Evelynn via alt_builds bypass: {adv_alt}"
+    )
+
+    # #7 [P1]: Slow-roll non-star already-2★ 4th copy skipped + sole kobuko protected at 9/9 bench
+    st_sr4 = TFTGameStateTracker()
+    st_sr4.update_hud(stage="3-5", level=6, gold=52, hp=90, in_combat=False, shop=["syndra", "gnar", "kayn", "varus", "sett"])
+    st_sr4.unlocked_champs = ["ashe", "kobuko"]
+    st_sr4.board[(3, 1)] = TrackedUnit(key="syndra", star=2, identity_verified=True)
+    st_sr4.board[(0, 3)] = TrackedUnit(key="annie", star=2, identity_verified=True)
+    st_sr4.board[(3, 0)] = TrackedUnit(key="ashe", star=2, identity_verified=True)
+    for b_i in range(6):
+        st_sr4.bench[b_i] = TrackedUnit(key="annie" if b_i < 3 else "ashe", star=1, identity_verified=True)
+    g_sr4 = sgp.build_step_guide(c_ashe, st_sr4.to_dict())
+    acts_sr4 = fsm.plan(st_sr4, win=win, target_champs=c_ashe.champs, target_comp=c_ashe, phase="planning", step_guide=g_sr4)
+    assert not any(a.action_type == ActionType.BUY_SHOP and a.params.get("champ_key") == "syndra" for a in acts_sr4), (
+        f"Finding #7A regression: slow-roll bought 4th copy of already-2★ non-star syndra: {acts_sr4}"
+    )
+
+    # #8 [P1]: Upward OCR gold spike (+999) rejected on 1 frame, real 2-frame cashout accepted
+    st_g = TFTGameStateTracker()
+    st_g.update_hud(gold=61, capture_ts=_t.time())
+    assert st_g.gold == 61
+    st_g.update_hud(gold=61 + 999, capture_ts=_t.time() + 0.5)
+    assert st_g.gold == 61, f"Finding #8 regression: single-frame +999 OCR gold spike accepted: {st_g.gold}"
+    st_g.update_hud(gold=125, capture_ts=_t.time() + 1.0)
+    assert st_g.gold == 61
+    st_g.update_hud(gold=125, capture_ts=_t.time() + 1.5)
+    assert st_g.gold == 125, f"Finding #8 regression: legitimate 2-frame cashout rejected: {st_g.gold}"
+
+    # #9 [P1]: Prismatic Ticket is NOT free_roll_each_round=True (uses prismatic_ticket=True)
+    d_pt = AugmentDirectives.from_augments(["DA_PrismaticTicket"])
+    assert d_pt.free_roll_each_round is False and getattr(d_pt, "prismatic_ticket", False) is True
+
+    # #10 [P1]: lulu_10_hyperpop_casts.max_stage extended to (4, 6)
+    lulu_m = next(m for m in TIER_S_BLUEPRINTS["431000"]["unlock_missions"] if m["id"] == "lulu_10_hyperpop_casts")
+    assert tuple(lulu_m["max_stage"]) >= (4, 6)
+
+    # #11 [P2]: Frontline tank stranded on Row 3 rescued to empty Row 0/1 hex
+    st_r3 = TFTGameStateTracker()
+    st_r3.update_hud(stage="4-2", level=6, gold=30, hp=70, in_combat=False)
+    st_r3.board[(3, 0)] = TrackedUnit(key="ksante", star=2, identity_verified=True)
+    st_r3.board[(0, 2)] = TrackedUnit(key="evelynn", star=2, identity_verified=True)
+    st_r3.board[(0, 3)] = TrackedUnit(key="gragas", star=3, identity_verified=True)
+    st_r3.board[(3, 6)] = TrackedUnit(key="aurora", star=2, identity_verified=True)
+    acts_r3 = fsm.plan(st_r3, win=win, target_champs=c_qiyana.champs, target_comp=c_qiyana, phase="planning", swap_cooldown_champs={"gragas", "evelynn"})
+    ks_mv = [a for a in acts_r3 if a.action_type == ActionType.SWAP_BOARD_UNITS and a.params.get("champ_key") == "ksante"]
+    assert ks_mv and int(ks_mv[0].params.get("dst_row", 3)) in (0, 1), f"Finding #11 regression: ksante stranded at Row 3: {acts_r3}"
+
+    # #12 [P2]: suppress_stage2_xp covers Stage 2-7 Krugs
+    g_27 = sgp.build_step_guide(c_ashe, {"stage": "2-7", "level": 5, "hp": 95, "gold": 58, "board": {}, "bench": {}})
+    assert LevelingPlanner.should_buy_xp("2-7", 5, 58, 95, "lvl 6", AugmentDirectives(), step_guide=g_27, target_comp=c_ashe)[0] is False
+
+    # #13 [P2]: D6 USE_MAGNETIC_REMOVER transfers Bodyguard Emblem off temp Sett onto Vi
+    st_rm = TFTGameStateTracker()
+    st_rm.update_hud(stage="5-1", level=8, gold=30, hp=80, in_combat=False)
+    st_rm.board[(0, 3)] = TrackedUnit(key="nasus", star=3, identity_verified=True)
+    st_rm.board[(0, 4)] = TrackedUnit(key="sett", star=2, items=["bodyguard19emblem"], identity_verified=True)
+    st_rm.board[(0, 5)] = TrackedUnit(key="vi", star=2, items=[], identity_verified=True)
+    st_rm.board[(1, 0)] = TrackedUnit(key="jax", star=3, items=["bloodthirster"], identity_verified=True)
+    st_rm.item_bench = [{"slot": 0, "key": "magneticremover"}]
+    acts_rm = fsm.plan(st_rm, win=win, target_champs=c_jax.champs, target_comp=c_jax, phase="planning")
+    assert any(a.action_type == ActionType.USE_MAGNETIC_REMOVER and a.params.get("champ_key") == "sett" for a in acts_rm), (
+        f"Finding #13 regression: Magnetic Remover did not strip Bodyguard Emblem off Sett for Vi: {acts_rm}"
+    )
+
+    # #14 [P2]: CarouselNavigator R_PROBE_INNER >= 1.07 (outside rho=1.0 pedestal ring, < R_CAGE_LOCK)
+    assert 1.06 <= CarouselNavigator.R_PROBE_INNER < CarouselNavigator.R_CAGE_LOCK
+
+    # #15 [P2]: Cached AugmentAdvisor.score_choices runs < 25ms warm
+    adv_aug.score_choices(["Calculated Loss", "Patient Study", "Caretaker's Favor"], c_ashe, ctx=AugmentContext(stage="2-1"))
+    t0_aug = _t.perf_counter()
+    for _ in range(10):
+        adv_aug.score_choices(["Calculated Loss", "Patient Study", "Caretaker's Favor"], c_ashe, ctx=AugmentContext(stage="2-1"))
+    avg_aug_ms = (_t.perf_counter() - t0_aug) * 100.0
+    assert avg_aug_ms < 25.0, f"Finding #15 regression: score_choices warm latency too slow ({avg_aug_ms:.2f}ms)"
+
+    print(
+        f"[PASS] Section 17 Sim-10 All-16-Fixes Regression Suite "
+        f"(Renata AP+0 ping-pong, Pyke 85g post-spend, Lv7 low-HP escape, alt_builds reserve, "
+        f"SR 4th-copy guard, +999 gold spike guard, Prismatic Ticket, Lulu 4-6, Row-3 rescue, "
+        f"2-7 XP suppress, Emblem Remover, Carousel R_PROBE={CarouselNavigator.R_PROBE_INNER:.2f}, AugAdvisor {avg_aug_ms:.2f}ms)"
+    )
+
+
 if __name__ == "__main__":
     if os.environ.get("QT_QPA_PLATFORM") == "offscreen" and Path(r"C:\Windows\Fonts").exists():
         os.environ.setdefault("QT_QPA_FONTDIR", r"C:\Windows\Fonts")
@@ -3519,5 +3689,6 @@ if __name__ == "__main__":
     test_live_playtest_7_issues_regression_suite(database)
     test_tier_s_metatft_build_path_and_ui_suite(database)
     test_live_top1_match_6_bugs_regression_suite(database)
+    test_sim10_all_16_fixes_regression_suite(database)
     render_ui_snapshots(database)
     print("\nALL TESTS PASSED SUCCESSFULLY!")

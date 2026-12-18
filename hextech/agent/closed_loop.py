@@ -1615,9 +1615,15 @@ class ClosedLoopExecutor:
                         return False, "Không chụp được ảnh Shop sau khi nhấn D (valid_polls=0)"
                     return False, "Shop không đổi sau khi nhấn D & click nút Roll (hết vàng hoặc đang bị khóa)"
             with self.state._lock:
-                roll_cost = 0 if bool(p.get("free_roll")) else 2
+                raw_roll_cost = p.get("roll_cost")
+                try:
+                    parsed_roll_cost = int(raw_roll_cost) if raw_roll_cost is not None else 2
+                except (TypeError, ValueError):
+                    parsed_roll_cost = 2
+                is_free_roll = bool(p.get("free_roll")) or (raw_roll_cost is not None and parsed_roll_cost <= 0)
+                roll_cost = 0 if is_free_roll else max(0, parsed_roll_cost)
                 self.state.update_hud(gold=max(0, self.state.gold - roll_cost), shop=[None] * 5)
-            return True, ("Đã xác minh đổi Shop miễn phí" if bool(p.get("free_roll")) else "Đã xác minh đổi Shop")
+            return True, ("Đã xác minh đổi Shop miễn phí" if is_free_roll else "Đã xác minh đổi Shop")
 
         # Verify BUY_XP via 2 x 90ms XP/Gold/Level digit diff + single calibrated XP button click fallback [H3 / P0-7]
         if at == ActionType.BUY_XP:

@@ -105,11 +105,11 @@ class CarouselRingTracker:
         self._sign_flip_streak: int = 0
         self._last_update_ts: float = 0.0
 
-        # Nominal & online-refined ellipse parameters
+        # Nominal & online-refined ellipse parameters (calibrated to live UE 5.7 Carousel ring)
         self._nom_center: Optional[Tuple[float, float]] = None
         self._nom_radii: Optional[Tuple[float, float]] = None
-        self._center_xy: Tuple[float, float] = (960.0, 522.0)
-        self._ring_radii: Tuple[float, float] = (245.0, 170.0)
+        self._center_xy: Tuple[float, float] = (960.0, 410.0)
+        self._ring_radii: Tuple[float, float] = (225.0, 142.0)
         self._ring_samples: List[Tuple[float, float, float]] = []  # (gx, gy, theta)
         self._last_fit_sample_cnt: int = 0
 
@@ -512,7 +512,7 @@ class CarouselNavigator:
 
     R_CAGE_LOCK = 1.12
     R_CAGE_EDGE = 1.24
-    R_PROBE_INNER = 0.98
+    R_PROBE_INNER = 1.08
     PROBE_CADENCE_S = 0.18
 
     def __init__(self) -> None:
@@ -587,6 +587,15 @@ class CarouselNavigator:
         self._max_ring_count: int = 0
         self._last_locked_seen_ts: float = 0.0
         self._last_tgt_theta: Optional[float] = None
+
+        # Approach-window state for single-frame grab jump latch (Sim1 Finding #7)
+        self._approach_track_id: Optional[int] = None
+        self._approach_dist: float = float("inf")
+        self._approach_ts: float = 0.0
+        self._approach_r_norm: float = 0.0
+        self._approach_moving_toward: bool = False
+        self._prev_locked_track_id: Optional[int] = None
+        self._prev_locked_dist: float = float("inf")
 
     @staticmethod
     def barrier_sample_point(
@@ -694,6 +703,26 @@ class CarouselNavigator:
                 self._last_locked_seen_ts = now
             if lxy is not None and self.nav_state == self.FREE_NAV:
                 dist_tgt = math.hypot(float(tac_xy[0]) - float(lxy[0]), float(tac_xy[1]) - float(lxy[1]))
+                # Track approach toward locked target (<= 135*s) for single-frame grab jump latch
+                if self._prev_locked_track_id == locked_track_id:
+                    is_moving_toward = dist_tgt <= (self._prev_locked_dist + 4.0 * s)
+                else:
+                    is_moving_toward = True
+                if dist_tgt <= 135.0 * s:
+                    can_update_approach = (
+                        self._approach_track_id is None
+                        or locked_track_id == self._approach_track_id
+                        or (now - self._approach_ts) > 2.5
+                        or any(it.get("track_id") == self._approach_track_id for it in (tracked_items or []))
+                    )
+                    if can_update_approach:
+                        self._approach_track_id = locked_track_id
+                        self._approach_dist = dist_tgt
+                        self._approach_ts = now
+                        self._approach_r_norm = r_norm
+                        self._approach_moving_toward = is_moving_toward
+                self._prev_locked_track_id = locked_track_id
+                self._prev_locked_dist = dist_tgt
                 if dist_tgt < 68.0 * s:
                     can_update_grab = (
                         self._close_grab_track_id is None
@@ -762,15 +791,71 @@ class CarouselNavigator:
                     self._prepositioned = True
                 return self._make_result(False, mode_override="caged_wait", override_wp=prepos_wp)
 
-            # State: CAGED_PROBE (0.18s probe cadence just inside the barrier wall; timestamp latched only on actual click dispatch in record_click!)
+            # State: CAGED_PROBE (0.18s probe cadence at R_PROBE_INNER=1.08 outside rho=1.0 ring;
+            # offset probe_ang away from any passing pedestal within +-0.28 rad of the straight-in ray!)
             probe_ang = _wrap_angle(self._spawn_ang + max(-0.26, min(0.26, delta_pred)))
+            ped_angles: List[float] = []
+            for it in (tracked_items or []):
+                if it.get("theta") is not None:
+                    ped_angles.append(float(it["theta"]))
+                elif it.get("xy") is not None:
+                    th_p, _ = _xy_to_polar((float(it["xy"][0]), float(it["xy"][1])), center_xy, ring_radii)
+                    ped_angles.append(th_p)
+            if ped_angles:
+                def _min_ped_clear(ang_c: float) -> float:
+                    return min(abs(_wrap_angle(th_p - ang_c)) for th_p in ped_angles)
+
+                if _min_ped_clear(probe_ang) < 0.28:
+                    nearest_ped = min(ped_angles, key=lambda th_p: abs(_wrap_angle(th_p - probe_ang)))
+                    # Search candidate angles within cage exit arc around spawn_ang; prefer >= 0.30 rad clearance
+                    # (0.02 rad margin for integer pixel rounding) closest to desired probe_ang, tie-breaking
+                    # toward the trailing side of ring rotation omega.
+                    cand_offs = [step_i * 0.04 for step_i in range(-11, 12)]
+                    exact_cands = [
+                        _wrap_angle(nearest_ped + 0.31),
+                        _wrap_angle(nearest_ped - 0.31),
+                    ]
+                    all_cands = [_wrap_angle(self._spawn_ang + off) for off in cand_offs]
+                    for ec in exact_cands:
+                        if abs(_wrap_angle(ec - self._spawn_ang)) <= 0.46:
+                            all_cands.append(ec)
+
+                    clear_cands: List[Tuple[float, float, float]] = []
+                    fallback_28_cands: List[Tuple[float, float, float]] = []
+                    best_fallback_ang = probe_ang
+                    best_fallback_cl = -1.0
+                    for c_ang in all_cands:
+                        cl = _min_ped_clear(c_ang)
+                        if cl > best_fallback_cl:
+                            best_fallback_cl = cl
+                            best_fallback_ang = c_ang
+                        if cl >= 0.28:
+                            dev = abs(_wrap_angle(c_ang - probe_ang))
+                            # Trailing side bonus: stepping behind a moving pedestal widens separation over dt
+                            side_prod = _wrap_angle(c_ang - nearest_ped) * float(omega)
+                            trailing_pen = 0.0 if side_prod < 0.0 else 0.03
+                            entry = (dev + trailing_pen, -cl, c_ang)
+                            if cl >= 0.30:
+                                clear_cands.append(entry)
+                            else:
+                                fallback_28_cands.append(entry)
+
+                    if clear_cands:
+                        clear_cands.sort(key=lambda t: (t[0], t[1]))
+                        probe_ang = clear_cands[0][2]
+                    elif fallback_28_cands:
+                        fallback_28_cands.sort(key=lambda t: (t[0], t[1]))
+                        probe_ang = fallback_28_cands[0][2]
+                    else:
+                        probe_ang = best_fallback_ang
+
             probe_wp = _polar_to_xy(probe_ang, self.R_PROBE_INNER, center_xy, ring_radii)
             if (now - self._last_probe_click_ts) >= self.PROBE_CADENCE_S:
                 return self._make_result(True, mode_override="probe", override_wp=probe_wp)
             return self._make_result(False, mode_override="probe_wait", override_wp=probe_wp)
 
         # ---- State: FREE_NAV ----
-        # 1) PICKED_DONE Latch: grab brought dist < 68*s AND (locked target disappeared OR attached outward r_norm > 1.22 while ring count drops)
+        # 1a) PICKED_DONE Latch: grab brought dist < 68*s AND (locked target disappeared OR attached outward r_norm > 1.22 while ring count drops)
         if self._close_grab_ts > 0.0 and (now - self._close_grab_ts) <= 4.0 and self._close_grab_track_id is not None:
             grabbed_still_present = any(
                 it.get("track_id") == self._close_grab_track_id for it in (tracked_items or [])
@@ -781,6 +866,25 @@ class CarouselNavigator:
             )
             attached_outward = (r_norm > 1.22) and ring_dropped
             if target_disappeared or attached_outward:
+                self.nav_state = self.PICKED_DONE
+                return self._make_result(False, mode_override="done", override_wp=None)
+
+        # 1b) Single-frame grab jump latch (Sim1 Finding #7):
+        # Locked target disappears within 1 frame while Tactician was approaching it (prev_dist <= 135*s)
+        # and suddenly jumps outward (r_norm > 1.18) -> latch PICKED_DONE instead of reverting to CAGED_PROBE.
+        if (
+            self._approach_track_id is not None
+            and self._approach_ts > 0.0
+            and (now - self._approach_ts) <= 2.0
+            and self._approach_dist <= 135.0 * s
+            and self._approach_moving_toward
+            and r_norm > 1.18
+        ):
+            approached_still_present = any(
+                it.get("track_id") == self._approach_track_id for it in (tracked_items or [])
+            )
+            jumped_outward = (r_norm - self._approach_r_norm) >= 0.06 or self._approach_r_norm <= 1.16
+            if (not approached_still_present) and jumped_outward:
                 self.nav_state = self.PICKED_DONE
                 return self._make_result(False, mode_override="done", override_wp=None)
 

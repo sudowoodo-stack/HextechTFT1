@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 import sys
+import time
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -47,8 +48,15 @@ class HeadlessSimController(TFTActionController):
     def is_user_busy(self) -> bool:
         return self.user_busy_sim
 
-    def can_act(self, require_foreground: bool = True, check_idle: bool = False) -> bool:
-        if self.safe_mode or self.user_busy_sim:
+    def can_act(
+        self,
+        require_foreground: bool = True,
+        check_idle: bool = False,
+        allow_dnd: bool = False,
+    ) -> bool:
+        if self.safe_mode or self.abort_requested:
+            return False
+        if self.user_busy_sim and (check_idle or not allow_dnd):
             return False
         if require_foreground and not self.foreground_sim:
             return False
@@ -67,20 +75,51 @@ class HeadlessSimController(TFTActionController):
     def press_buy_xp(self, btn_xy=None): return self._rec("buy_xp")
     def press_buy_xp_or_click(self, xp_btn_xy=None): return self._rec("buy_xp")
     def toggle_shop_lock(self, lock_xy): return self._rec("lock_shop")
-    def sell_at_point(self, xy): return self._rec("sell", xy)
+    def sell_at_point(self, xy, torso_offset_ref=None):
+        _ = torso_offset_ref
+        return self._rec("sell", xy)
     def deploy_bench_to_board(self, b, h): return self._rec("deploy", (b, h))
     def bench_from_board(self, h, b): return self._rec("bench", (h, b))
     def swap_board_units(self, s, d): return self._rec("swap", (s, d))
-    def equip_item_to_unit(self, i, u): return self._rec("equip", (i, u))
-    def craft_item_pair_on_unit(self, sa, sb, centers, u):
-        self.last_craft_consumed_slots = [sa, sb]
-        return self._rec("craft", (sa, sb))
+    def equip_item_to_unit(self, i, u, torso_offset_ref=None):
+        _ = torso_offset_ref
+        return self._rec("equip", (i, u))
+    def craft_item_pair_on_unit(
+        self,
+        sa,
+        sb,
+        centers,
+        u,
+        verify_first_drag_fn=None,
+        torso_offset_ref=None,
+    ):
+        _ = (centers, u, torso_offset_ref)
+        self.last_craft_consumed_slots = []
+        hi, lo = max(sa, sb), min(sa, sb)
+        if not self._rec("craft", (sa, sb)):
+            return False
+        self.last_craft_consumed_slots = [hi]
+        if callable(verify_first_drag_fn):
+            try:
+                if not bool(verify_first_drag_fn()):
+                    self.last_craft_consumed_slots = []
+                    return False
+            except Exception:
+                pass
+        self.last_craft_consumed_slots = [hi, lo]
+        return True
     def open_anvil_slot(self, i, c): return self._rec("anvil")
     def pick_armory_slot(self, xy): return self._rec("armory", xy)
     def pick_augment(self, xy): return self._rec("pick_aug")
     def reroll_augment(self, xy): return self._rec("reroll_aug")
-    def inspect_unit_at(self, xy): return self._rec("inspect")
+    def inspect_unit_at(self, xy, torso_offset_ref=None):
+        _ = torso_offset_ref
+        return self._rec("inspect")
     def close_inspect_panel(self, xy): return self._rec("close_inspect")
+    def park_cursor_safe(self, win: Optional[Dict[str, Any]] = None) -> bool:
+        if self.safe_mode or not self.can_act(allow_dnd=False):
+            return False
+        return self._rec("park_cursor_safe", bool(win))
     def carousel_move_to(self, xy): return self._rec("carousel", xy)
     def pickup_orb(self, xy): return self._rec("orb", xy)
     def scout_next_board(self): return self._rec("scout")
@@ -266,12 +305,18 @@ def simulate_one_match(
 
             state.update_hud(stage=stg, level=level, cur_xp=cur_xp, max_xp=XP_CAPS[level], gold=gold, hp=hp, shop=shop, in_combat=False)
 
-            # Inject a single-frame OCR spike on Stage 2-5 to verify 2-frame spike guard (H3)
+            # Inject single-frame OCR spikes (stage, level, upward +999 gold & downward digit-loss) on Stage 2-5 [H3 / P16-D]
             if stg == "2-5":
                 pre_lvl = state.level
-                state.update_hud(level=10, stage="7-1", capture_ts=100.0 + r_idx)
-                if state.level != pre_lvl or state.stage != "2-5":
+                pre_gold = state.gold
+                ts_spike = time.time() + 1.0
+                state.update_hud(level=10, stage="7-1", gold=pre_gold + 999, capture_ts=ts_spike)
+                if state.level != pre_lvl or state.stage != "2-5" or state.gold != pre_gold:
                     metrics.ocr_spike_rejected = False
+                if pre_gold >= 20:
+                    state.update_hud(gold=4, capture_ts=ts_spike + 0.1)
+                    if state.gold != pre_gold:
+                        metrics.ocr_spike_rejected = False
         else:
             state.update_hud(shop=_roll_shop(rng, db, level))
 
@@ -403,7 +448,7 @@ def simulate_one_match(
                     dir_cur = AugmentDirectives.from_augments(state.augments_picked, dict(state.equipped_counts))
                     if "lvl " in ps_cur and dir_cur.bench_mode != "clear" and state.hp > 24:
                         sr_tgt = 5 if "5" in ps_cur else (6 if "6" in ps_cur else 7)
-                        if level >= sr_tgt and not is_board_stabilized(state.to_dict(), active_comp, db):
+                        if level >= sr_tgt and not is_board_stabilized({**state.to_dict(), "level": level}, active_comp, db):
                             metrics.premature_sr_xp_buys += 1
                     cur_xp += 4
                     while level < 10 and cur_xp >= XP_CAPS[level]:
@@ -576,6 +621,43 @@ def run_20_match_stress_suite(verbose: bool = True) -> Dict[str, Any]:
         for r in results:
             agg.update(r.action_counts)
         print(f"  Action Mix            : {dict(agg.most_common(16))}")
+
+    # Explicit OCR Gold Spike Guard audit (upward +999, 2-frame cashout, fresh jump, downward digit-loss)
+    probe_st = TFTGameStateTracker()
+    probe_st.update_hud(gold=85)
+    assert probe_st.gold == 85, f"Fresh tracker 0->85 must be accepted immediately (got {probe_st.gold})"
+    probe_st.reset()
+    probe_st.update_hud(gold=61)
+    t_probe = time.time()
+    probe_st.update_hud(gold=61 + 999, capture_ts=t_probe + 1.0)
+    assert probe_st.gold == 61, f"Single-frame +999 upward gold spike was NOT rejected (got {probe_st.gold})"
+    probe_st.update_hud(gold=4, capture_ts=t_probe + 2.0)
+    assert probe_st.gold == 61, f"Single-frame downward digit-loss 61->4 was NOT rejected (got {probe_st.gold})"
+    probe_st.update_hud(gold=125, capture_ts=t_probe + 3.0)
+    assert probe_st.gold == 61, f"1st frame of cashout 61->125 must wait for frame 2 (got {probe_st.gold})"
+    probe_st.update_hud(gold=125, capture_ts=t_probe + 4.0)
+    assert probe_st.gold == 125, f"2nd consecutive frame of cashout 61->125 must latch (got {probe_st.gold})"
+
+    # Explicit HeadlessSimController signature & park_cursor_safe DND/safe-mode audit
+    probe_roi = TFTAutoROI()
+    probe_win = probe_roi.compute_rois(0, 0, 1920, 1200)
+    probe_win.update({"found": True, "left": 0, "top": 0, "width": 1920, "height": 1200})
+    probe_ctrl = HeadlessSimController(probe_roi)
+    assert probe_ctrl.can_act(require_foreground=True, check_idle=False, allow_dnd=False) is True
+    assert probe_ctrl.equip_item_to_unit((100, 100), (500, 500), torso_offset_ref=14.0) is True
+    assert probe_ctrl.craft_item_pair_on_unit(
+        1, 3, [(100, 100 + i * 40) for i in range(5)], (500, 500),
+        verify_first_drag_fn=lambda: True, torso_offset_ref=14.0,
+    ) is True
+    assert probe_ctrl.last_craft_consumed_slots == [3, 1]
+    assert probe_ctrl.park_cursor_safe(probe_win) is True
+    assert probe_ctrl.action_log[-1][0] == "park_cursor_safe"
+    probe_ctrl.user_busy_sim = True
+    assert probe_ctrl.park_cursor_safe(probe_win) is False
+    probe_ctrl.user_busy_sim = False
+    probe_ctrl.safe_mode = True
+    assert probe_ctrl.park_cursor_safe(probe_win) is False
+    assert probe_ctrl.intrusions == 0, f"Unexpected intrusions in HeadlessSimController audit: {probe_ctrl.intrusions}"
 
     assert summary["deadlocks"] == 0, f"Deadlocks detected: {summary['deadlocks']}"
     assert summary["combat_leaks"] == 0, f"Combat leaks detected: {summary['combat_leaks']}"

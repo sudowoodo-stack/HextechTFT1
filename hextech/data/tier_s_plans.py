@@ -110,7 +110,7 @@ TIER_S_BLUEPRINTS: Dict[str, Dict[str, Any]] = {
                 "type": "field_bridge_units",
                 "bridge_champs": ["ziggs", "kobuko", "tristana"],
                 "min_count": 2,
-                "max_stage": (3, 2),
+                "max_stage": (4, 6),
                 "desc_vi": "Kẹp 2 Hyperpop (Ziggs + Kobuko/Tristana) đủ 10 lần tung chiêu mở khóa Lulu",
             },
             {

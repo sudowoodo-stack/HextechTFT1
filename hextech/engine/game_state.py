@@ -160,6 +160,9 @@ class TFTGameStateTracker:
         self._pending_stage_down: Optional[Tuple[str, int]] = None
         self._last_stage_ts: float = 0.0
         self._pending_gold_drop: Optional[Tuple[int, int]] = None
+        self._gold_initialized: bool = False
+        self._pending_gold_spike: Optional[int] = None
+        self._pending_gold_spike_streak: int = 0
         self._pending_xp_drop: Optional[Tuple[int, int]] = None
         # Bench unknown creation 4-frame debounce & reclamation timestamps
         self._pending_bench_unknowns: Dict[int, int] = {}
@@ -246,6 +249,9 @@ class TFTGameStateTracker:
             self._pending_stage_down = None
             self._last_stage_ts = 0.0
             self._pending_gold_drop = None
+            self._gold_initialized = False
+            self._pending_gold_spike = None
+            self._pending_gold_spike_streak = 0
             self._pending_xp_drop = None
             self._pending_bench_unknowns.clear()
             self._unknown_bench_created_ts.clear()
@@ -372,22 +378,55 @@ class TFTGameStateTracker:
                 self.hp = hp
             if gold is not None and not self._is_stale("gold", capture_ts):
                 g_int = max(0, int(gold))
-                if capture_ts is None:
-                    self.gold = g_int
+                delta_g = g_int - self.gold
+                if self.gold == 0 or not self._gold_initialized:
+                    is_upward_spike = g_int > 300
+                else:
+                    is_upward_spike = (delta_g > 45) or (g_int > 250 and delta_g > 25)
+
+                if is_upward_spike:
+                    # Symmetric 2-frame confirmation guard for anomalous upward OCR gold spikes (e.g. 61->1060)
+                    # while accepting real cashouts (Golden Egg / Heartsteel) within +/-5g on frame 2.
                     self._pending_gold_drop = None
+                    if (
+                        self._pending_gold_spike is not None
+                        and abs(g_int - self._pending_gold_spike) <= 5
+                    ):
+                        self._pending_gold_spike_streak += 1
+                    else:
+                        self._pending_gold_spike = g_int
+                        self._pending_gold_spike_streak = 1
+                    if self._pending_gold_spike_streak >= 2:
+                        self.gold = g_int
+                        self._gold_initialized = True
+                        self._pending_gold_spike = None
+                        self._pending_gold_spike_streak = 0
+                        self._touch_domain("gold", ts=capture_ts)
+                elif capture_ts is None:
+                    self.gold = g_int
+                    self._gold_initialized = True
+                    self._pending_gold_drop = None
+                    self._pending_gold_spike = None
+                    self._pending_gold_spike_streak = 0
                     self._touch_domain("gold", ts=None)
                 elif self.gold >= 20 and g_int < 10:
                     # Guard passive OCR dropping ones digit (e.g. 71->7, 63->6, 54->6): require >=3 consecutive low readings
+                    self._pending_gold_spike = None
+                    self._pending_gold_spike_streak = 0
                     cnt_g = (self._pending_gold_drop[1] + 1) if self._pending_gold_drop is not None else 1
                     if cnt_g >= 3:
                         self.gold = g_int
+                        self._gold_initialized = True
                         self._pending_gold_drop = None
                         self._touch_domain("gold", ts=capture_ts)
                     else:
                         self._pending_gold_drop = (g_int, cnt_g)
                 else:
                     self.gold = g_int
+                    self._gold_initialized = True
                     self._pending_gold_drop = None
+                    self._pending_gold_spike = None
+                    self._pending_gold_spike_streak = 0
                     self._touch_domain("gold", ts=capture_ts)
             if (level is not None or cur_xp is not None or max_xp is not None) and not self._is_stale("xp", capture_ts):
                 prev_level = self.level

@@ -145,6 +145,7 @@ class ActiveStepGuide:
     hold_gold_target: int = 0
     active_unlock_missions: List[UnlockMission] = field(default_factory=list)
     step_positioning: Dict[Tuple[int, int], str] = field(default_factory=dict)
+    carry_replacements: Dict[str, str] = field(default_factory=dict)
     summary_vi: str = ""
 
     def to_ui_dict(self) -> Dict[str, Any]:
@@ -177,6 +178,7 @@ class ActiveStepGuide:
             "hold_gold_target": int(self.hold_gold_target),
             "active_unlock_missions": [m.to_ui_dict() for m in self.active_unlock_missions],
             "step_positioning": {f"{r},{c}": ck for (r, c), ck in self.step_positioning.items()},
+            "carry_replacements": dict(self.carry_replacements),
             "summary_vi": self.summary_vi,
         }
 
@@ -389,6 +391,7 @@ class StageGuidePlanner:
         dual_roll_levels: List[int],
         copies_total: Dict[str, int],
         missed_seraphine: bool,
+        cur_lvl: int = 6,
     ) -> Tuple[List[str], List[str], int]:
         if bp is not None:
             mandatory = _dedup_keys(bp.get("mandatory_3stars") or [])
@@ -413,7 +416,28 @@ class StageGuidePlanner:
 
             if missed_seraphine:
                 mandatory = [c for c in mandatory if c != "seraphine"]
-                min_cnt = min(min_cnt, len(mandatory)) if mandatory else 0
+                # Game 6 Finding #5: during 431005 Renata Escape at natural Lv7+, if 1-cost lillia lags
+                # (< 6 copies) while another 3★ candidate (kennen / ksante / any 3rd 3★) hits 3★ or leads strongly,
+                # flex mandatory_3stars to ['jax', 'nasus'] + min_3star_count = 3 so any 3rd 3★ stabilizes!
+                lillia_copies = copies_total.get("lillia", 0)
+                kennen_copies = copies_total.get("kennen", 0)
+                ksante_copies = copies_total.get("ksante", 0)
+                other_3star_hit = any(
+                    cnt >= 9 for ck_c, cnt in copies_total.items() if ck_c not in ("jax", "nasus")
+                )
+                alt_leads_strongly = (
+                    other_3star_hit
+                    or max(kennen_copies, ksante_copies) >= 6
+                    or max(kennen_copies, ksante_copies) >= lillia_copies + 2
+                )
+                if cur_lvl >= 7 and lillia_copies < 6 and alt_leads_strongly:
+                    for flex_c in ("lillia", "kennen", "ksante"):
+                        if flex_c not in ("jax", "nasus") and flex_c not in optional:
+                            optional.append(flex_c)
+                    mandatory = [c for c in mandatory if c in ("jax", "nasus")] or ["jax", "nasus"]
+                    min_cnt = 3
+                else:
+                    min_cnt = min(min_cnt, len(mandatory)) if mandatory else 0
             else:
                 min_cnt = max(min_cnt, len(mandatory)) if bp.get("require_superstar_4x3star") else min_cnt
             return mandatory, optional, min_cnt
@@ -1081,15 +1105,18 @@ class StageGuidePlanner:
 
         level_timings = self._resolve_level_timings(comp, bp, play_style)
         mandatory_3stars, optional_3stars, min_3star_count = self._resolve_star_targets(
-            comp, bp, dual_roll_levels, copies_total, missed_seraphine
+            comp, bp, dual_roll_levels, copies_total, missed_seraphine, cur_lvl=cur_lvl
         )
 
         # Evaluate 3★ / stabilization progress
-        hit_mandatory_3stars = sum(1 for ck in mandatory_3stars if max_star_total.get(ck, 0) >= 3)
-        required_3star_cnt = max(1, min_3star_count) if mandatory_3stars else 0
+        total_3stars = sum(1 for st_v in max_star_total.values() if st_v >= 3)
+        all_mandatory_hit = bool(mandatory_3stars) and all(
+            max_star_total.get(ck, 0) >= 3 for ck in mandatory_3stars
+        )
+        required_3star_cnt = max(len(mandatory_3stars), min_3star_count) if mandatory_3stars else 0
         if is_reroll_comp:
-            roll_core_stabilized = (
-                bool(mandatory_3stars) and hit_mandatory_3stars >= required_3star_cnt
+            roll_core_stabilized = bool(
+                all_mandatory_hit and total_3stars >= required_3star_cnt
             )
             if (
                 comp_id == "431000"
@@ -1302,6 +1329,9 @@ class StageGuidePlanner:
                     avoid_items[ck] = avs
             built_in_anti_heal_champs = _dedup_keys(bp.get("built_in_anti_heal_champs") or [])
 
+        # Carry replacements (e.g. 431005 Renata Escape transfers Seraphine's AP BIS directly to Renata Glasc)
+        carry_replacements: Dict[str, str] = {"seraphine": "renataglasc"} if missed_seraphine else {}
+
         # Retire units: opener / bridge / item-holder units no longer needed
         active_set = set(active_board_targets)
         keep_set = active_set | set(unlock_bridge_champs) | set(cap_targets) | set(mandatory_3stars) | set(next_level_adds)
@@ -1318,6 +1348,23 @@ class StageGuidePlanner:
             retire_candidates.append("seraphine")
             if cur_lvl >= 7:
                 retire_candidates.append("syndra")
+            renata_owned = ("renataglasc" in (board_keys | bench_keys)) or ("renata" in (board_keys | bench_keys))
+            retire_seraphine_holders = renata_owned or phase in ("S4_ROLLDOWN", "S5_CAPOUT")
+            ser_holders = item_holder_map.pop("seraphine", [])
+            if retire_seraphine_holders:
+                for h_ck in ("ziggs", "ahri"):
+                    if h_ck not in retire_candidates:
+                        retire_candidates.append(h_ck)
+                for k_hm in list(item_holder_map.keys()):
+                    cleaned_h = [h for h in item_holder_map[k_hm] if h not in ("ziggs", "ahri")]
+                    if cleaned_h:
+                        item_holder_map[k_hm] = cleaned_h
+                    else:
+                        item_holder_map.pop(k_hm, None)
+            elif ser_holders:
+                remapped_h = [h for h in ser_holders if h != "seraphine"]
+                if remapped_h:
+                    item_holder_map["renataglasc"] = remapped_h
         retire_units: List[str] = []
         for rc_ck in _dedup_keys(retire_candidates):
             if rc_ck not in keep_set and rc_ck not in retire_units:
@@ -1412,5 +1459,6 @@ class StageGuidePlanner:
             hold_gold_target=hold_gold_target,
             active_unlock_missions=active_unlock_missions,
             step_positioning=step_positioning,
+            carry_replacements=carry_replacements,
             summary_vi=summary_vi,
         )

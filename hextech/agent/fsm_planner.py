@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 import time
 from collections import Counter
 from dataclasses import is_dataclass, replace as dc_replace
@@ -196,8 +197,32 @@ try:
 except ImportError:
     PositioningEngine = None  # type: ignore[assignment,misc]
 
+try:
+    from ..data.tier_s_plans import get_tier_s_blueprint
+except ImportError:
+    def get_tier_s_blueprint(_comp_or_key: Any) -> Optional[Dict[str, Any]]:
+        return None
+
 _REMOVER_KEYS = ("magneticremover", "goldenitemremover")
 _ORNN_ARTIFACT_KEYS_FSM = {normalize_item_key(a["key"]) for a in ORNN_ARTIFACTS}
+_COMPONENT_ROLE_MAP: Dict[str, str] = {
+    "bfsword": "ad",
+    "recurvebow": "ad",
+    "sparringgloves": "ad",
+    "needlesslylargerod": "ap",
+    "tearofthegoddess": "ap",
+    "chainvest": "tank",
+    "negatroncloak": "tank",
+    "giantsbelt": "tank",
+}
+
+
+def _canon_emblem_key(ik: str) -> str:
+    """Normalize Set-suffixed emblem keys (e.g. bodyguard19emblem -> bodyguardemblem) for blueprint lookup."""
+    nk = normalize_item_key(str(ik or ""))
+    if not nk or "emblem" not in nk:
+        return nk
+    return re.sub(r"\d+(?=emblem$)", "", nk)
 
 
 def _sg_get(sg: Any, key: str, default: Any = None) -> Any:
@@ -727,6 +752,7 @@ class TacticalFSMPlanner:
         bypass_role_guard: bool = False,
         min_star: int = 0,
         allow_unique_unverified: bool = False,
+        exclude_champs: Optional[Set[str]] = None,
     ) -> Optional[Tuple[int, int]]:
         """Find the best verified board unit (rc) eligible to receive an item or 2-component craft."""
         if item_key and is_non_equippable_special_item(item_key):
@@ -807,6 +833,8 @@ class TacticalFSMPlanner:
             # Hard-skip unverified & unknown board units AND target-scoped item cooldown hexes!
             # Only a unique star>=2 MỞ KHÓA unlock target (e.g. kobuko_ziggs2_1_item) may pass allow_unique_unverified.
             if not uk or uk == "unknown":
+                continue
+            if exclude_champs and uk in exclude_champs:
                 continue
             if u.get("identity_verified", True) is False and rc != unique_unlock_rc:
                 continue
@@ -1066,6 +1094,8 @@ class TacticalFSMPlanner:
         sg_holder_map = _sg_item_holder_map(step_guide)
         sg_item_holders: Set[str] = set().union(*sg_holder_map.values()) if sg_holder_map else set()
         sg_pending_rolls = max(0, int(_sg_get(step_guide, "pending_unlock_rolls", 0) or 0))
+        sg_hold_gold = max(0, int(_sg_get(step_guide, "hold_gold_target", 0) or 0))
+        sg_next_adds = _sg_champ_set(step_guide, "next_level_adds")
         sg_step_pos = _sg_extract_step_positioning(step_guide)
         sg_missions_incomplete = _sg_has_incomplete_missions(step_guide)
         sg_is_retire_phase = sg_phase in ("S4_ROLLDOWN", "S5_CAPOUT")
@@ -1084,7 +1114,13 @@ class TacticalFSMPlanner:
         llm_sell_set: Set[str] = {normalize_champ_key(c) for c in (llm.get("sell") or []) if c}
         llm_out_set: Set[str] = {normalize_champ_key(c) for c in (llm.get("out") or []) if c}
         # Only buy late-game cap_targets once entering S5_CAPOUT or Lv8+ (prevents buying Lv8-10 flex units like Braum/Rell/Zeri during Lv6 slow-roll!)
-        active_cap_buy = sg_cap_targets if (sg_phase == "S5_CAPOUT" or level >= 8) else set()
+        # Cause B: Protect owned active_cap_buy_all in SELL_BENCH, while at bench >= 7 only BUY cap_targets in active_board_targets | next_level_adds | target_set!
+        active_cap_buy_all = sg_cap_targets if (sg_phase == "S5_CAPOUT" or level >= 8) else set()
+        active_cap_buy = (
+            active_cap_buy_all
+            if (len(bench) < 7 and not bench_full_hint)
+            else (active_cap_buy_all & (sg_active_board | sg_next_adds | target_set))
+        )
         sg_buy_union = (
             sg_active_board
             | sg_bench_hold
@@ -1445,6 +1481,23 @@ class TacticalFSMPlanner:
             if _pb_k not in pure_bridge_board_keys and _pb_k not in pure_bridge_keep_bench_idx:
                 pure_bridge_keep_bench_idx[_pb_k] = int(_pb_str)
 
+        # Cause B: Track at least 1 protected bench copy per owned active_cap_buy_all unit (when not already fielded on board)
+        active_cap_board_keys: Set[str] = {
+            normalize_champ_key(u.get("key", ""))
+            for u in board.values()
+            if normalize_champ_key(u.get("key", "")) in active_cap_buy_all
+        }
+        active_cap_keep_bench_idx: Dict[str, int] = {}
+        for _ac_str, _ac_u in sorted(
+            bench.items(),
+            key=lambda kv: (-int(kv[1].get("star", 1)), int(kv[0])),
+        ):
+            _ac_k = normalize_champ_key(_ac_u.get("key", ""))
+            if not _ac_k or _ac_k not in active_cap_buy_all:
+                continue
+            if _ac_k not in active_cap_board_keys and _ac_k not in active_cap_keep_bench_idx:
+                active_cap_keep_bench_idx[_ac_k] = int(_ac_str)
+
         def _copies_owned_total(ck_q: str) -> int:
             total_c = 0
             for _u_c in list(board.values()) + list(bench.values()):
@@ -1625,6 +1678,7 @@ class TacticalFSMPlanner:
                 or buk in llm_in_set
                 or buk in sg_protected_bench
                 or (buk in pure_bridge_set and int(_bs) == pure_bridge_keep_bench_idx.get(buk, -1))
+                or (buk in active_cap_buy_all and int(_bs) == active_cap_keep_bench_idx.get(buk, -1))
             ):
                 continue
             uc = self._champ_cost(buk)
@@ -1699,6 +1753,23 @@ class TacticalFSMPlanner:
         should_lock_shop = False
         lock_candidate: Optional[Tuple[int, str, int]] = None
         pure_bridge_planned: Set[str] = set()
+        has_held_mandatory_buy = bool(
+            step_guide is not None
+            and sg_mandatory_3stars
+            and any(
+                (self._copy_count(state_dict, _mck_h)[0] + self._copy_count(state_dict, _mck_h)[1] * 3) >= 1
+                for _mck_h in sg_mandatory_3stars
+            )
+        )
+        primary_near_3_keys: Set[str] = set()
+        if is_slow_roll and star_targets:
+            _mand_pool_buy = sg_mandatory_3stars if sg_mandatory_3stars else star_targets
+            for _mck_n in _mand_pool_buy:
+                if self._has_three_star(state_dict, _mck_n):
+                    continue
+                _mc1_n, _mc2_n = self._copy_count(state_dict, _mck_n)
+                if (_mc1_n + _mc2_n * 3) >= 7:
+                    primary_near_3_keys.add(_mck_n)
 
         for slot_idx, raw_ck in enumerate(shop[:5]):
             ck = normalize_champ_key(raw_ck or "")
@@ -1726,28 +1797,82 @@ class TacticalFSMPlanner:
                 not is_pure_bridge
                 and (
                     ck in (target_set | llm_buy_set | sg_top_buy_set | (sg_bench_hold - pure_bridge_set))
-                    or (sg_phase == "S5_CAPOUT" and ck in sg_cap_targets)
+                    or (sg_phase == "S5_CAPOUT" and ck in active_cap_buy)
                 )
             )
             is_star_carry = ck in star_targets
 
-            # Fast 8/9 4th+ copy guard: avoid clogging bench buying extra copies of already-2★ units (unless Double Trouble or Lv9 4-5g 3★ chase!)
+            # Finding #3b: Respect Pyke 85g hold_gold_target in BUY_SHOP so combat finishes >= 85g!
             if (
-                not is_slow_roll
-                and not (directives.double_trouble and is_core and c2 < 2)
-                and used_board_slots >= max_board
+                gold_known
+                and sg_hold_gold >= 85
+                and gold >= 70
+                and hp >= 40
+                and not need_units_for_empty_board
+            ):
+                is_pyke_critical = (
+                    completes_merge
+                    or ck in ("pyke", "aurora")
+                    or (cost >= 5 and is_core)
+                )
+                if not is_pyke_critical:
+                    if gold >= sg_hold_gold and (gold - cost) < sg_hold_gold:
+                        continue
+                    if gold >= 75 and not is_star_carry:
+                        continue
+                    if not is_core and not is_star_carry:
+                        continue
+
+            # Finding #7A: Already-2★ 4th+ copy guard (Slow-Roll AND Fast 8/9!) — NEVER buy 4th+ copy of non-star
+            # already-2★ units (unless Double Trouble 2nd copy, hero-augment carry, or rich 4-5g carry chase!)
+            if (
+                not (directives.double_trouble and is_core and c2 < 2)
                 and c2 >= 1
                 and not is_star_carry
+                and ck != hero_ck_dir
             ):
                 allow_chase_3star_high = (
                     cost >= 4
+                    and is_core
                     and (
-                        c2 >= 2
-                        or (level >= 9 and gold >= eco_cap + cost and len(bench) < 6)
+                        (c2 >= 2 and (len(bench) <= 6 or completes_merge))
+                        or (len(bench) <= 4 and gold >= 60)
                     )
                 )
                 if not allow_chase_3star_high:
                     continue
+
+            # Finding #7C1: Optional 3★ hysteresis — do NOT buy a lagging optional_3stars (<=2 copies) at bench >= 7
+            # if it would immediately qualify for sg_dynamic_release_keys at bench >= 8 (unless completing a merge now!)
+            if step_guide is not None and (len(bench) >= 7 or bench_full_hint) and copies <= 2 and not completes_merge_now:
+                would_dyn_release = bool(
+                    (ck in (sg_optional_3stars - sg_mandatory_3stars) and has_held_mandatory_buy)
+                    or (
+                        ck == "kennen"
+                        and "lillia" in sg_mandatory_3stars
+                        and "kennen" not in sg_mandatory_3stars
+                        and _copies_owned_total("lillia") >= 1
+                    )
+                    or (
+                        ck == "lillia"
+                        and "kennen" in sg_mandatory_3stars
+                        and "lillia" not in sg_mandatory_3stars
+                        and _copies_owned_total("kennen") >= 1
+                    )
+                )
+                if would_dyn_release:
+                    continue
+
+            # Finding #7C2: Do NOT buy a secondary star_target / non-merging unit into slot 9/9 when a primary
+            # mandatory_3stars is sitting at 7/9 or 8/9 copies needing the last bench slot to hit 3★!
+            if (
+                primary_near_3_keys
+                and (len(bench) >= 8 or (len(bench) + len(bought_slots_planned)) >= 8)
+                and not completes_merge_now
+                and ck not in primary_near_3_keys
+                and ck not in sg_unlock_bridge
+            ):
+                continue
 
             # Slow-Roll 3★ eco discipline: at/below roll level, keep eco_cap interest by skipping non-star 4-5g copies that break interest
             if (
@@ -1891,6 +2016,9 @@ class TacticalFSMPlanner:
                     continue
                 if _is_shop_slot_cooled(slot_idx, ck):
                     continue
+                # Finding #7C3: Skip retired opener/holder units in Track 3B when bench >= 5!
+                if step_guide is not None and ck in sg_retire_units and len(bench) >= 5:
+                    continue
                 # Under No Scout No Pivot, only upgrade non-target units already locked on board!
                 if directives.lock_board_units and ck not in board_keys_3b:
                     continue
@@ -1899,7 +2027,15 @@ class TacticalFSMPlanner:
                     continue
                 c1, _c2 = self._copy_count(state_dict, ck)
                 completes_2_now = (c1 >= 2)
-                completes_2_multi = (c1 == 1 and shop_counts[ck] >= 2 and gold >= cost * 2 and bool(free_bench_slots) and not bench_full_hint)
+                reserve_slot9_3b = bool(primary_near_3_keys and (len(bench) >= 8 or (len(bench) + len(bought_slots_planned)) >= 8))
+                completes_2_multi = (
+                    not reserve_slot9_3b
+                    and c1 == 1
+                    and shop_counts[ck] >= 2
+                    and gold >= cost * 2
+                    and bool(free_bench_slots)
+                    and not bench_full_hint
+                )
                 if completes_2_now or completes_2_multi:
                     if not _clear_mind_can_buy(ck, completes_2_now, True):
                         continue
@@ -1920,6 +2056,7 @@ class TacticalFSMPlanner:
                     and not bench_full_hint
                     and directives.bench_mode != "clear"
                     and not (is_slow_roll and (len(bench) >= 5 or level >= slow_roll_lvl - 1))
+                    and not reserve_slot9_3b
                 ):
                     if (
                         (stage_num, round_num) > (2, 3)
@@ -2001,6 +2138,7 @@ class TacticalFSMPlanner:
             and (len(bench) + len(bought_slots_planned)) < 9
             and not bench_full_hint
             and gold >= 1
+            and not (gold_known and sg_hold_gold >= 85 and gold >= 70 and hp >= 40 and (gold >= 75 or gold - 1 < sg_hold_gold))
         ):
             slots_needed_clut = 9 - (len(bench) + len(bought_slots_planned))
             clut_cands: List[Tuple[Tuple[int, int, int], int, str, int]] = []
@@ -2438,6 +2576,9 @@ class TacticalFSMPlanner:
                         bk = normalize_champ_key(bench_u.get("key", ""))
                         if not bk or bk == "unknown" or bench_u.get("identity_verified", True) is False:
                             continue
+                        # Finding #1: NEVER swap a retired unit (`bk in sg_retire_units`) back onto a full board!
+                        if step_guide is not None and bk in sg_retire_units and (len(board) >= max_board or used_board_slots >= max_board):
+                            continue
                         b_star = max(1, int(bench_u.get("star", 1)))
                         b_slots = self._unit_team_slots(bench_u, directives)
                         b_items = bench_u.get("items") or []
@@ -2459,6 +2600,9 @@ class TacticalFSMPlanner:
                             u_star = max(1, int(board_u.get("star", 1)))
                             u_items = board_u.get("items") or []
                             if not uk or uk == "unknown" or board_u.get("identity_verified", True) is False or u_star >= 3:
+                                continue
+                            # Finding #1: NEVER let a retired bench unit replace an active_board_targets / target_set unit!
+                            if step_guide is not None and bk in sg_retire_units and uk in (sg_active_board | target_set):
                                 continue
                             u_slots = self._unit_team_slots(board_u, directives)
                             if used_board_slots - u_slots + b_slots > max_board:
@@ -2678,6 +2822,58 @@ class TacticalFSMPlanner:
                 phys_slot = int(it.get("slot", i_idx))
                 ik = normalize_item_key(it.get("key", ""))
                 if ik in _REMOVER_KEYS and not emitted_remover:
+                    # Finding #13: Safely load Tier S blueprint emblem_holders / item_holders / bis_items for D6 transfers
+                    bp_emblem_holders_d6: Dict[str, List[str]] = {}
+                    bp_item_holders_d6: Dict[str, Set[str]] = {k: set(v) for k, v in sg_holder_map.items()}
+                    bp_bis_items_d6: Dict[str, List[str]] = {}
+                    try:
+                        _bp_d6 = get_tier_s_blueprint(target_comp) if target_comp is not None else None
+                        if isinstance(_bp_d6, dict):
+                            if isinstance(_bp_d6.get("emblem_holders"), dict):
+                                for _ek_r, _eh_r in _bp_d6["emblem_holders"].items():
+                                    _ek_n = normalize_item_key(str(_ek_r or ""))
+                                    _eh_list = [
+                                        normalize_champ_key(str(h))
+                                        for h in (_eh_r or [])
+                                        if normalize_champ_key(str(h)) and normalize_champ_key(str(h)) != "unknown"
+                                    ]
+                                    if _ek_n and _eh_list:
+                                        bp_emblem_holders_d6[_ek_n] = _eh_list
+                                        bp_emblem_holders_d6.setdefault(_canon_emblem_key(_ek_n), _eh_list)
+                            if isinstance(_bp_d6.get("item_holders"), dict):
+                                for _ic_r, _ih_r in _bp_d6["item_holders"].items():
+                                    _ic_n = normalize_champ_key(str(_ic_r or ""))
+                                    _ih_set = {
+                                        normalize_champ_key(str(h))
+                                        for h in (_ih_r or [])
+                                        if normalize_champ_key(str(h)) and normalize_champ_key(str(h)) != "unknown"
+                                    }
+                                    if _ic_n and _ih_set:
+                                        bp_item_holders_d6.setdefault(_ic_n, set()).update(_ih_set)
+                            if isinstance(_bp_d6.get("bis_items"), dict):
+                                for _bc_r, _bi_r in _bp_d6["bis_items"].items():
+                                    _bc_n = normalize_champ_key(str(_bc_r or ""))
+                                    _bi_list = [
+                                        normalize_item_key(str(x))
+                                        for x in (_bi_r or [])
+                                        if normalize_item_key(str(x))
+                                    ]
+                                    if _bc_n and _bi_list:
+                                        bp_bis_items_d6[_bc_n] = _bi_list
+                    except Exception:
+                        pass
+                    incompat_fn_d6 = getattr(self.db, "champ_has_incompatible_trait", None)
+                    remover_total_cnt_d6 = sum(
+                        max(1, int(x.get("count", 1) or 1))
+                        for x in item_bench
+                        if normalize_item_key(x.get("key", "")) in _REMOVER_KEYS
+                    )
+                    can_spend_remover_case2 = (
+                        stage_num >= 3
+                        or ik == "goldenitemremover"
+                        or remover_total_cnt_d6 >= 2
+                    )
+
                     # Collect on-board target units with free item slots + item count + star/cost + exact BIS & role
                     board_targets_open: List[Tuple[str, str, Set[str], int, int, int]] = []
                     for bu in board.values():
@@ -2733,6 +2929,66 @@ class TacticalFSMPlanner:
                                     remover_reason = f"Gỡ {m_cnt_rem} đồ BIS từ tướng giữ đồ nghỉ hưu {self._champ_name(uk)} (Bench) sang Carry chính!"
                                     remover_priority = 85
                                     break
+
+                    # Finding #13 Case 1: Emblem transfer from non-preferred holder (e.g. CookingPot Bodyguard Emblem on temp sett 2★ -> vi/drmundo/zeri)
+                    if remover_target is None and bp_emblem_holders_d6:
+                        for _ezone, _emap in (("board", board), ("bench", bench)):
+                            if remover_target is not None:
+                                break
+                            for _eloc_s, u in _emap.items():
+                                _eloc: Any = tuple(map(int, _eloc_s.split(","))) if _ezone == "board" else int(_eloc_s)
+                                uk = normalize_champ_key(u.get("key", ""))
+                                if (_ezone, _eloc) in rem_cd or (uk and ("champ", uk) in rem_cd):
+                                    continue
+                                if _ezone == "board" and u.get("identity_verified", True) is False:
+                                    continue
+                                if not uk or uk == "unknown":
+                                    continue
+                                held_raw = u.get("items") or []
+                                n_ret_e = ActionInvariantValidator._effective_returned_item_count(held_raw)
+                                if not held_raw or n_ret_e < 1 or len(item_bench) + n_ret_e > 10:
+                                    continue
+                                held_norm = [normalize_item_key(x) for x in held_raw if normalize_item_key(x)]
+                                if any(x in ("thiefsgloves", "thiefsglovesradiant") or x in tactician_item_keys for x in held_norm):
+                                    continue
+                                matched_emb_transfer = False
+                                for h_ik in held_norm:
+                                    if "emblem" not in h_ik:
+                                        continue
+                                    h_canon = _canon_emblem_key(h_ik)
+                                    pref_holders = bp_emblem_holders_d6.get(h_ik) or bp_emblem_holders_d6.get(h_canon) or []
+                                    if not pref_holders or uk in pref_holders:
+                                        continue
+                                    # Verify a preferred holder IS currently on board with < 3 items & legally able to equip it
+                                    pref_recip_ck = ""
+                                    for p_ck in pref_holders:
+                                        for bu in board.values():
+                                            if bu.get("identity_verified", True) is False:
+                                                continue
+                                            if normalize_champ_key(bu.get("key", "")) != p_ck:
+                                                continue
+                                            p_items = [normalize_item_key(x) for x in (bu.get("items") or []) if normalize_item_key(x)]
+                                            if len(p_items) >= 3:
+                                                continue
+                                            if any(x in ("thiefsgloves", "thiefsglovesradiant") for x in p_items):
+                                                continue
+                                            if any(x == h_ik or _canon_emblem_key(x) == h_canon for x in p_items):
+                                                continue
+                                            if callable(incompat_fn_d6) and incompat_fn_d6(p_ck, h_ik):
+                                                continue
+                                            pref_recip_ck = p_ck
+                                            break
+                                        if pref_recip_ck:
+                                            break
+                                    if pref_recip_ck:
+                                        remover_target = (_ezone, _eloc, u)
+                                        remover_priority = 83
+                                        remover_reason = f"Chuyển Ấn {ITEM_VI_NAMES.get(h_ik, h_ik)} từ {self._champ_name(uk)} sang {self._champ_name(pref_recip_ck)}!"
+                                        matched_emb_transfer = True
+                                        break
+                                if matched_emb_transfer:
+                                    break
+
                     if remover_target is None and board_targets_open:
                         def _bench_holder_items_wanted_by_target(held_raw: List[Any]) -> bool:
                             held_norm = [normalize_item_key(x) for x in held_raw if normalize_item_key(x)]
@@ -2916,6 +3172,151 @@ class TacticalFSMPlanner:
                                     if matched_for_carry >= 2:
                                         remover_target = ("board", (r0, c0), u)
                                         remover_reason = f"Chuyển {matched_for_carry} món BIS từ {self._champ_name(uk)} sang Carry {self._champ_name(t_bk)}"
+                                        break
+                                if remover_target is not None:
+                                    break
+
+                    # Finding #13 Case 2: Stray unlock loose component & BIS item transfer on board
+                    # (e.g. off-role AD bfsword on tank taric once ashe is unlocked & on board, or spearofshojin on ziggs once lulu is on board;
+                    # NOT gated on cost >= 4 and allowing loose BIS component strip when keeping >= 1 spare if stacked or in Stage 3+!)
+                    if remover_target is None and can_spend_remover_case2 and board:
+                        carry_rem_bis_d6: Dict[str, Tuple[Set[str], Set[str], int, int]] = {}
+                        for bu in board.values():
+                            if bu.get("identity_verified", True) is False:
+                                continue
+                            bk = normalize_champ_key(bu.get("key", ""))
+                            if not bk or bk == "unknown" or bk not in (target_set | sg_active_board | star_targets):
+                                continue
+                            b_items_n = [normalize_item_key(x) for x in (bu.get("items") or []) if normalize_item_key(x)]
+                            if len(b_items_n) >= 3 or any(x in ("thiefsgloves", "thiefsglovesradiant") for x in b_items_n):
+                                continue
+                            raw_bis_list = (
+                                list((target_comp.items or {}).get(bk) or [])
+                                if (target_comp is not None and (target_comp.items or {}).get(bk))
+                                else list(bp_bis_items_d6.get(bk) or [])
+                            )
+                            if not raw_bis_list and bk in comp_and_plan_bis:
+                                raw_bis_list = list(comp_and_plan_bis[bk])
+                            if not raw_bis_list:
+                                continue
+                            bis_need_cnt: Counter[str] = Counter(
+                                ItemCraftPlanner._base_bis_key(normalize_item_key(x))
+                                for x in raw_bis_list
+                                if normalize_item_key(x)
+                            )
+                            for eq_x in b_items_n:
+                                eq_b = ItemCraftPlanner._base_bis_key(eq_x)
+                                if bis_need_cnt.get(eq_b, 0) > 0:
+                                    bis_need_cnt[eq_b] -= 1
+                            rem_done_c = {k_b for k_b, cnt_b in bis_need_cnt.items() if cnt_b > 0}
+                            if not rem_done_c:
+                                continue
+                            rem_comp_c: Set[str] = set()
+                            for k_b in rem_done_c:
+                                rec_b = ITEM_TO_RECIPE.get(k_b)
+                                if rec_b:
+                                    rem_comp_c.update(rec_b)
+                            b_st_c = max(1, int(bu.get("star", 1)))
+                            b_co_c = self._champ_cost(bk)
+                            if bk in carry_rem_bis_d6:
+                                prev_d, prev_c, prev_st, prev_co = carry_rem_bis_d6[bk]
+                                carry_rem_bis_d6[bk] = (prev_d | rem_done_c, prev_c | rem_comp_c, max(prev_st, b_st_c), max(prev_co, b_co_c))
+                            else:
+                                carry_rem_bis_d6[bk] = (rem_done_c, rem_comp_c, b_st_c, b_co_c)
+
+                        if carry_rem_bis_d6:
+                            for rc_str, u in board.items():
+                                r0, c0 = map(int, rc_str.split(","))
+                                uk = normalize_champ_key(u.get("key", ""))
+                                if ("board", (r0, c0)) in rem_cd or (uk and ("champ", uk) in rem_cd):
+                                    continue
+                                if u.get("identity_verified", True) is False:
+                                    continue
+                                if not uk or uk == "unknown":
+                                    continue
+                                held_raw = u.get("items") or []
+                                n_ret_u = ActionInvariantValidator._effective_returned_item_count(held_raw)
+                                if not held_raw or n_ret_u < 1 or len(item_bench) + n_ret_u > 10:
+                                    continue
+                                held_norm = [normalize_item_key(x) for x in held_raw if normalize_item_key(x)]
+                                if not held_norm:
+                                    continue
+                                if any(x in ("thiefsgloves", "thiefsglovesradiant") or x in tactician_item_keys for x in held_norm):
+                                    continue
+                                ch_u = self.db.champions.get(uk)
+                                u_role = ch_u.role if ch_u else ""
+                                if self._is_frontline_unit(uk, held_norm) and u_role == "ap":
+                                    u_role = "bruiser"
+                                u_own_bis: Set[str] = set(comp_and_plan_bis.get(uk, set()))
+                                if not u_own_bis and uk in bp_bis_items_d6:
+                                    u_own_bis = {
+                                        ItemCraftPlanner._base_bis_key(x)
+                                        for x in bp_bis_items_d6[uk]
+                                        if x
+                                    }
+                                u_own_bis_comps: Set[str] = set()
+                                for ub_k in u_own_bis:
+                                    rec_u = ITEM_TO_RECIPE.get(ub_k)
+                                    if rec_u:
+                                        u_own_bis_comps.update(rec_u)
+                                own_bis_held = sum(
+                                    1
+                                    for x in held_norm
+                                    if x not in BASE_COMPONENTS_VI
+                                    and (x in u_own_bis or ItemCraftPlanner._base_bis_key(x) in u_own_bis)
+                                )
+                                for c_ck, (c_rem_done, c_rem_comps, c_star, c_cost) in carry_rem_bis_d6.items():
+                                    if c_ck == uk:
+                                        continue
+                                    is_explicit_holder_c = uk in bp_item_holders_d6.get(c_ck, set())
+                                    # (2a) Completed BIS item on holder / non-BIS unit -> owned board carry (any cost!)
+                                    hit_completed_c = next(
+                                        (
+                                            h_ik
+                                            for h_ik in held_norm
+                                            if h_ik not in BASE_COMPONENTS_VI
+                                            and "emblem" not in h_ik
+                                            and (h_ik in c_rem_done or ItemCraftPlanner._base_bis_key(h_ik) in c_rem_done)
+                                            and h_ik not in u_own_bis
+                                            and ItemCraftPlanner._base_bis_key(h_ik) not in u_own_bis
+                                            and (
+                                                is_explicit_holder_c
+                                                or (
+                                                    not u_own_bis
+                                                    and own_bis_held == 0
+                                                    and (
+                                                        c_star >= 2
+                                                        or c_ck in (sg_mandatory_3stars | star_targets)
+                                                        or c_cost >= 3
+                                                        or uk not in target_set
+                                                    )
+                                                )
+                                            )
+                                        ),
+                                        None,
+                                    )
+                                    if hit_completed_c is not None:
+                                        remover_target = ("board", (r0, c0), u)
+                                        remover_priority = 81
+                                        remover_reason = f"Chuyển {ITEM_VI_NAMES.get(hit_completed_c, hit_completed_c)} (BIS) từ {self._champ_name(uk)} sang {self._champ_name(c_ck)}!"
+                                        break
+                                    # (2b) Off-role stray loose component (e.g. AD bfsword on tank taric while ashe is unlocked & on board!)
+                                    hit_loose_c = next(
+                                        (
+                                            h_ik
+                                            for h_ik in held_norm
+                                            if h_ik in BASE_COMPONENTS_VI
+                                            and h_ik in c_rem_comps
+                                            and h_ik not in u_own_bis_comps
+                                            and u_role
+                                            and _is_strictly_wrong_role(_COMPONENT_ROLE_MAP.get(h_ik, ""), u_role)
+                                        ),
+                                        None,
+                                    )
+                                    if hit_loose_c is not None:
+                                        remover_target = ("board", (r0, c0), u)
+                                        remover_priority = 81
+                                        remover_reason = f"Gỡ mảnh lệch vai trò {BASE_COMPONENTS_VI.get(hit_loose_c, hit_loose_c)} trên {self._champ_name(uk)} sang Carry {self._champ_name(c_ck)}!"
                                         break
                                 if remover_target is not None:
                                     break
@@ -3192,16 +3593,24 @@ class TacticalFSMPlanner:
                 eff_adv_ck = adv_ck_norm
                 is_temp_hold = adv_tag in ("GIỮ ĐỒ", "TẠM GIỮ")
                 is_explicit_step_holder = False
-                if is_temp_hold and step_guide is not None and sg_is_early_holder_phase:
-                    if adv_ck_norm and adv_ck_norm in sg_item_holders:
+                if is_temp_hold and step_guide is not None and sg_is_early_holder_phase and not sg_is_retire_phase:
+                    if adv_ck_norm and adv_ck_norm in sg_item_holders and adv_ck_norm not in sg_retire_units:
                         is_explicit_step_holder = True
                     elif adv_ck_norm and adv_ck_norm in sg_holder_map:
                         board_ck_now = {normalize_champ_key(u.get("key", "")) for u in board.values()}
                         if adv_ck_norm not in board_ck_now:
-                            mapped_h = next((h for h in sg_holder_map[adv_ck_norm] if h in board_ck_now), "")
+                            mapped_h = next(
+                                (h for h in sg_holder_map[adv_ck_norm] if h in board_ck_now and h not in sg_retire_units),
+                                "",
+                            )
                             if mapped_h:
                                 eff_adv_ck = mapped_h
                                 is_explicit_step_holder = True
+                # Finding #1: NEVER equip "GIỮ ĐỒ" / "TẠM GIỮ" onto a unit already in sg_retire_units!
+                if is_temp_hold and eff_adv_ck and eff_adv_ck in sg_retire_units:
+                    eff_adv_ck = ""
+                    is_explicit_step_holder = False
+                temp_hold_exclude = (sg_retire_units if (is_temp_hold and sg_retire_units) else None)
 
                 if is_unlock_item:
                     # Set 19 Unlock mission item (Ashe 2-item Beach Pop / Kobuko Ziggs 2★ 1-item):
@@ -3280,10 +3689,13 @@ class TacticalFSMPlanner:
                         bypass_role_guard=bypass_role_adv,
                         min_star=adv_min_star,
                         allow_unique_unverified=allow_unique_unlock_unv,
+                        exclude_champs=temp_hold_exclude,
                     )
                     if target_rc is None:
                         continue
                     target_u = board.get(f"{target_rc[0]},{target_rc[1]}") or {}
+                    if is_temp_hold and normalize_champ_key(target_u.get("key", "")) in sg_retire_units:
+                        continue
                     if adv_min_star > 0 and int(target_u.get("star", 1)) < adv_min_star:
                         continue
                     u_key = target_u.get("key", eff_adv_ck or adv.get("champ_key", ""))
@@ -3379,6 +3791,7 @@ class TacticalFSMPlanner:
                         bypass_role_guard=bypass_role_adv,
                         min_star=adv_min_star,
                         allow_unique_unverified=allow_unique_unlock_unv,
+                        exclude_champs=temp_hold_exclude,
                     )
                     if target_rc is None and is_loose_unlock:
                         target_rc = self._find_best_unit_for_item(
@@ -3398,10 +3811,13 @@ class TacticalFSMPlanner:
                             bypass_role_guard=bypass_role_adv,
                             min_star=adv_min_star,
                             allow_unique_unverified=allow_unique_unlock_unv,
+                            exclude_champs=temp_hold_exclude,
                         )
                     if target_rc is None:
                         continue
                     target_u_eq = board.get(f"{target_rc[0]},{target_rc[1]}") or {}
+                    if is_temp_hold and normalize_champ_key(target_u_eq.get("key", "")) in sg_retire_units:
+                        continue
                     if adv_min_star > 0 and int(target_u_eq.get("star", 1)) < adv_min_star:
                         continue
                     s_idx = next(
@@ -3504,6 +3920,7 @@ class TacticalFSMPlanner:
                     except Exception:
                         pos_plan = None
                         swap_spec = None
+                    emitted_d8_swap = False
                     if swap_spec is not None:
                         src_rc = (int(swap_spec["src_rc"][0]), int(swap_spec["src_rc"][1]))
                         dst_rc = (int(swap_spec["dst_rc"][0]), int(swap_spec["dst_rc"][1]))
@@ -3597,6 +4014,84 @@ class TacticalFSMPlanner:
                                     reason=swap_rsn,
                                 )
                             )
+                            emitted_d8_swap = True
+
+                    # Finding #11: Empty-hex row-violation rescue fallback!
+                    # If plan_next_swap proposed a violation swap whose dst_u was rejected (row-incompatible /
+                    # unverified / on cooldown) OR returned None because a teammate at the desired hex is on
+                    # swap cooldown, rescue any verified non-cooled-down row-illegal unit to the nearest empty legal hex!
+                    if not emitted_d8_swap:
+                        rescue_cands: List[Tuple[Tuple[int, int, int, int], Tuple[int, int], Tuple[int, int], str]] = []
+                        for rc_r_str, u_r in board.items():
+                            if u_r.get("identity_verified", True) is False:
+                                continue
+                            uk_r = normalize_champ_key(u_r.get("key", ""))
+                            if not uk_r or uk_r == "unknown" or uk_r in cd_champs:
+                                continue
+                            cur_rc_r = tuple(map(int, rc_r_str.split(",")))
+                            if is_its_me_baby and cur_rc_r == (3, 6):
+                                continue
+                            u_items_r = u_r.get("items") or []
+                            u_front_r = self._is_frontline_unit(uk_r, u_items_r)
+                            is_illegal_row = (
+                                (not self._is_row_compatible(uk_r, cur_rc_r[0], u_items_r))
+                                or (u_front_r and cur_rc_r[0] >= 3)
+                                or ((not u_front_r) and cur_rc_r[0] <= 0)
+                            )
+                            if not is_illegal_row:
+                                continue
+                            legal_rows_r = (0, 1) if u_front_r else (3, 2)
+                            empty_legal_r = [
+                                (r_e, c_e)
+                                for r_e in legal_rows_r
+                                for c_e in range(7)
+                                if (r_e, c_e) not in occupied_rc
+                                and self._is_row_compatible(uk_r, r_e, u_items_r)
+                                and (cur_rc_r, (r_e, c_e)) not in cd_pairs
+                                and ((r_e, c_e), cur_rc_r) not in cd_pairs
+                            ]
+                            if not empty_legal_r:
+                                continue
+                            pref_row_r = 0 if u_front_r else 3
+                            was_rej_viol = (
+                                swap_spec is not None
+                                and bool(swap_spec.get("is_violation", False))
+                                and (int(swap_spec["src_rc"][0]), int(swap_spec["src_rc"][1])) == cur_rc_r
+                            )
+                            ref_col_r = int(swap_spec["dst_rc"][1]) if was_rej_viol else cur_rc_r[1]
+                            empty_legal_r.sort(
+                                key=lambda rc_e: (
+                                    0 if rc_e[0] == pref_row_r else 1,
+                                    abs(rc_e[1] - ref_col_r),
+                                    abs(rc_e[1] - cur_rc_r[1]),
+                                    abs(rc_e[0] - cur_rc_r[0]),
+                                )
+                            )
+                            rescue_cands.append((
+                                (1 if was_rej_viol else 0, len(u_items_r), int(u_r.get("star", 1)), self._champ_cost(uk_r)),
+                                cur_rc_r,
+                                empty_legal_r[0],
+                                uk_r,
+                            ))
+                        if rescue_cands:
+                            rescue_cands.sort(key=lambda x: x[0], reverse=True)
+                            _, r_src, r_dst, r_key = rescue_cands[0]
+                            raw_actions.append(
+                                AgentAction(
+                                    action_type=ActionType.SWAP_BOARD_UNITS,
+                                    params={
+                                        "src_row": r_src[0],
+                                        "src_col": r_src[1],
+                                        "dst_row": r_dst[0],
+                                        "dst_col": r_dst[1],
+                                        "champ_key": r_key,
+                                    },
+                                    priority=75,
+                                    label=f"Xếp {self._champ_name(r_key)} ({r_src[0]},{r_src[1]}) → ({r_dst[0]},{r_dst[1]})",
+                                    reason="Sửa tướng sai hàng sang ô trống hợp lệ gần nhất",
+                                )
+                            )
+                            emitted_d8_swap = True
                 else:
                     swap_cands: List[Tuple[Tuple[int, int, int, int, int, int], Tuple[int, int], Tuple[int, int], str, bool]] = []
                     for rc_str, u in board.items():
@@ -3731,8 +4226,9 @@ class TacticalFSMPlanner:
         # ===================================================================
         emitted_sell_bench = False
         has_remover = has_remover_any
+        active_carry_board_set = (target_set | sg_active_board) - sg_retire_units
         carry_needs_items = any(
-            normalize_champ_key(u.get("key", "")) in target_set and len(u.get("items") or []) < 3
+            normalize_champ_key(u.get("key", "")) in active_carry_board_set and len(u.get("items") or []) < 3
             for u in board.values()
         )
 
@@ -3743,7 +4239,7 @@ class TacticalFSMPlanner:
             has_tg = any(x in ("thiefsgloves", "thiefsglovesradiant") for x in norm_list)
             for bu in board.values():
                 bk = normalize_champ_key(bu.get("key", ""))
-                if not bk or bk not in target_set:
+                if not bk or bk not in active_carry_board_set:
                     continue
                 b_items = [normalize_item_key(str(x)) for x in (bu.get("items") or []) if normalize_item_key(str(x))]
                 if any(x in ("thiefsgloves", "thiefsglovesradiant") for x in b_items):
@@ -3783,6 +4279,7 @@ class TacticalFSMPlanner:
                 )
                 if is_retired_holder_sell or is_generic_holder_sell:
                     b_idx = int(b_str)
+                    is_retired_prio = bool(is_retired_holder_sell or (uk in sg_retire_units and uk not in star_targets and uk not in sg_active_board))
                     raw_actions.append(
                         AgentAction(
                             action_type=ActionType.SELL_BENCH,
@@ -3793,11 +4290,11 @@ class TacticalFSMPlanner:
                                 "star": u_star,
                                 "allow_item_holder": True,
                             },
-                            priority=80 if is_retired_holder_sell else 78,
+                            priority=85 if is_retired_prio else 78,
                             label=f"Bán {self._champ_name(uk)} thu hồi {len(u_items)} đồ (Bench #{b_idx + 1})",
                             reason=(
-                                f"Chuyển {retire_cnt_b} đồ BIS từ tướng giữ đồ nghỉ hưu {self._champ_name(uk)} sang Carry chính!"
-                                if is_retired_holder_sell
+                                f"Chuyển {retire_cnt_b or len(u_items)} đồ BIS từ tướng giữ đồ nghỉ hưu {self._champ_name(uk)} sang Carry chính!"
+                                if is_retired_prio
                                 else f"Không có Nam Châm — bán tướng giữ đồ {u_star}★ trên Bench để chuyển đồ cho Carry!"
                             ),
                         )
@@ -3941,6 +4438,14 @@ class TacticalFSMPlanner:
             )
         # Allow overriding 1★ non-star target protection at 9/9 (or bench_full_hint >= 7) for Slow Roll too (2★ & star_targets stay protected!)
         can_override_target_protection = (len(bench) >= 9) or (bench_full_hint and len(bench) >= 7)
+        has_near_3star_deadlock = bool(
+            len(bench) >= 9
+            and any(
+                (not self._has_three_star(state_dict, _sck_dl))
+                and (self._copy_count(state_dict, _sck_dl)[0] + self._copy_count(state_dict, _sck_dl)[1] * 3) >= 7
+                for _sck_dl in (sg_mandatory_3stars | star_targets)
+            )
+        )
         allow_sell_phase = (active_phase == "planning") or (len(bench) >= 9) or (directives.bench_mode == "clear")
         if not emitted_sell_bench and need_sell_bench and allow_sell_phase and bench:
             sell_cands: List[Tuple[Tuple[int, int, int, int, int, int, int], int, Dict[str, Any], bool, bool]] = []
@@ -3960,17 +4465,36 @@ class TacticalFSMPlanner:
                 # Protect step_guide.bench_hold_targets & core unlock bridges while their mission is incomplete!
                 if directives.bench_mode != "clear" and uk in sg_protected_bench and uk not in llm_sell_set:
                     continue
-                # Bug 1A: For pure_bridge_set champs, protect AT MOST 1 copy total (0 on bench if fielded on board; allow selling surplus copies or 9/9 deadlock!)
+                # Bug 1A + Finding #7C4: Protect sole pure_bridge_set copy (e.g. kobuko for lulu_10_hyperpop_casts)
+                # EVEN AT len(bench) == 9 while its unlock mission is incomplete; surplus 2nd+ copies remain sellable!
                 is_pure_bridge_surplus = False
                 if uk in pure_bridge_set:
                     is_kept_single_copy = (b_idx_int == pure_bridge_keep_bench_idx.get(uk, -1))
-                    if directives.bench_mode != "clear" and uk not in llm_sell_set and is_kept_single_copy and len(bench) < 9:
+                    if (
+                        directives.bench_mode != "clear"
+                        and uk not in llm_sell_set
+                        and is_kept_single_copy
+                        and sg_missions_incomplete
+                    ):
                         continue
                     if not is_kept_single_copy:
                         is_pure_bridge_surplus = True
+                # Finding #7B: Protect at least 1 copy of owned active_cap_buy_all units in S5_CAPOUT / Lv8+
+                # (unless 9/9 deadlock for a 7/9 or 8/9 3★ merge!) so BUY_SHOP & SELL_BENCH never churn leona/braum/graves!
+                is_kept_cap_copy = (
+                    uk in active_cap_buy_all
+                    and b_idx_int == active_cap_keep_bench_idx.get(uk, -1)
+                )
+                if (
+                    directives.bench_mode != "clear"
+                    and uk not in llm_sell_set
+                    and is_kept_cap_copy
+                    and not has_near_3star_deadlock
+                ):
+                    continue
                 is_star_carry = uk in star_targets
                 is_dyn_release = bool(uk in sg_dynamic_release_keys and star == 1 and uk not in sg_mandatory_3stars)
-                is_target = 1 if (uk in target_set or is_star_carry) else 0
+                is_target = 1 if (uk in target_set or uk in active_cap_buy_all or is_star_carry) else 0
                 # Never sell 2★ target carries, mandatory 3★s, or protected Slow-Roll 3★ star_targets (except lagging <=2-copy optional 3★ release at >=8/9)!
                 if is_target and (star >= 2 or (is_star_carry and not is_dyn_release)):
                     continue
@@ -4055,6 +4579,7 @@ class TacticalFSMPlanner:
                             or (u.get("items") or [])
                             or uk == primary_star
                             or uk not in star_targets
+                            or (uk in sg_unlock_bridge and _copies_owned_total(uk) <= 1 and sg_missions_incomplete)
                         ):
                             continue
                         sec_cands.append((
@@ -4111,6 +4636,7 @@ class TacticalFSMPlanner:
                     or uk in llm_in_set
                     or uk in sg_protected_bench
                     or (uk in pure_bridge_set and b_idx_int == pure_bridge_keep_bench_idx.get(uk, -1))
+                    or (uk in active_cap_buy_all and b_idx_int == active_cap_keep_bench_idx.get(uk, -1))
                     or uk in sg_active_board
                     or (stage_num <= 3 and uk in early_interest_set)
                     or (is_slow_roll and uk in early_interest_set)
@@ -4263,6 +4789,9 @@ class TacticalFSMPlanner:
                             llm_partial_waste = True
                     if not llm_breaks_eco and not llm_partial_waste:
                         do_xp, xp_reason = True, "AI đề xuất lên cấp"
+                # Finding #3b: Respect Pyke 85g hold_gold_target — do NOT spend XP gold that drops below sg_hold_gold!
+                if do_xp and sg_hold_gold >= 85 and hp >= 40 and level >= 8 and (gold - xp_cost_eff) < sg_hold_gold:
+                    do_xp, xp_reason = False, ""
                 if do_xp:
                     raw_actions.append(
                         AgentAction(
@@ -4349,6 +4878,15 @@ class TacticalFSMPlanner:
                     and (eco_cap == 0 or hp <= 35 or not breaks_interest(gold, 2, eco_cap))
                 ):
                     do_roll, roll_reason = True, "AI đề xuất roll tìm bài"
+                # Finding #3b: Respect Pyke 85g hold_gold_target — do NOT spend roll gold that drops below sg_hold_gold!
+                if (
+                    do_roll
+                    and not seraphine_unlock_roll_active
+                    and sg_hold_gold >= 85
+                    and hp >= 40
+                    and (gold - 2) < sg_hold_gold
+                ):
+                    do_roll, roll_reason = False, ""
                 if do_roll:
                     roll_prio = 82 if seraphine_unlock_roll_active else 48
                     raw_actions.append(
