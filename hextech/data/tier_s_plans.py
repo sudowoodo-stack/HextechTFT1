@@ -101,7 +101,7 @@ TIER_S_BLUEPRINTS: Dict[str, Dict[str, Any]] = {
                 "unit": "ziggs",
                 "min_star": 2,
                 "min_items": 1,
-                "max_stage": (3, 1),
+                "max_stage": (4, 6),
                 "desc_vi": "Đeo 1 đồ lên Ziggs 2★ để mở khóa Kobuko (bật 2 Hyperpop)",
             },
             {

@@ -466,10 +466,23 @@ class ActionInvariantValidator:
                 zone_eq = str(p.get("zone", "board"))
                 u = ActionInvariantValidator._lookup_unit(board, bench, zone_eq, p.get("loc"))
                 if zone_eq == "board" and bool(board):
+                    u_ck_eq = normalize_champ_key(str((u or {}).get("key") or ""))
+                    allow_unv_unlock_eq = (
+                        bool(p.get("unlock_mission"))
+                        and u is not None
+                        and u_ck_eq not in ("", "unknown")
+                        and u_ck_eq == normalize_champ_key(str(p.get("champ_key") or u_ck_eq))
+                        and int(u.get("star", 1) or 1) >= 2
+                        and sum(
+                            1
+                            for bu in board.values()
+                            if isinstance(bu, dict) and normalize_champ_key(str(bu.get("key") or "")) == u_ck_eq
+                        ) == 1
+                    )
                     if (
                         u is None
                         or str(u.get("key") or "").strip().lower() in ("", "unknown")
-                        or u.get("identity_verified", True) is False
+                        or (u.get("identity_verified", True) is False and not allow_unv_unlock_eq)
                     ):
                         return False, f"Ô sân ({p.get('loc')}) trống hoặc chưa xác minh danh tính — cấm lắp đồ!"
                 if u:
@@ -512,10 +525,23 @@ class ActionInvariantValidator:
             zone_cr = str(p.get("zone", "board"))
             u = ActionInvariantValidator._lookup_unit(board, bench, zone_cr, p.get("loc"))
             if zone_cr == "board" and bool(board):
+                u_ck_cr = normalize_champ_key(str((u or {}).get("key") or ""))
+                allow_unv_unlock_cr = (
+                    bool(p.get("unlock_mission"))
+                    and u is not None
+                    and u_ck_cr not in ("", "unknown")
+                    and u_ck_cr == normalize_champ_key(str(p.get("champ_key") or u_ck_cr))
+                    and int(u.get("star", 1) or 1) >= 2
+                    and sum(
+                        1
+                        for bu in board.values()
+                        if isinstance(bu, dict) and normalize_champ_key(str(bu.get("key") or "")) == u_ck_cr
+                    ) == 1
+                )
                 if (
                     u is None
                     or str(u.get("key") or "").strip().lower() in ("", "unknown")
-                    or u.get("identity_verified", True) is False
+                    or (u.get("identity_verified", True) is False and not allow_unv_unlock_cr)
                 ):
                     return False, f"Ô sân ({p.get('loc')}) trống hoặc chưa xác minh danh tính — cấm ghép đồ!"
             if u:

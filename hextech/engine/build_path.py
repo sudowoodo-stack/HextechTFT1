@@ -781,6 +781,7 @@ class StageGuidePlanner:
 
             urgent = False
             progress_text = ""
+            mission_bridges: List[str] = list(inferred_bridges)
             in_min_window = (min_stage is None or stage_tuple >= min_stage or cur_lvl >= max(min_level, 7))
             past_max_window = (max_stage is not None and stage_tuple > max_stage)
 
@@ -810,6 +811,8 @@ class StageGuidePlanner:
                     for bc in inferred_bridges:
                         if bc not in bridge_champs_active:
                             bridge_champs_active.append(bc)
+                else:
+                    mission_bridges = []
 
             elif m_type == "equip_unit_star_items":
                 req_st = max(1, min_star)
@@ -824,26 +827,66 @@ class StageGuidePlanner:
             elif m_type == "field_bridge_units":
                 req_cnt = max(1, int(m_raw.get("min_count") or 2))
                 pool_set = set(inferred_bridges or raw_trait_champs)
+                owned_in_group = (board_keys | bench_keys) & pool_set
                 fielded = len(board_keys & pool_set)
+                deficit = max(0, req_cnt - len(owned_in_group))
                 progress_text = f"Đang kẹp {fielded}/{req_cnt} tướng cầu nối"
                 urgent = (not past_max_window) and (fielded < req_cnt)
                 if not past_max_window or stage_tuple <= (3, 5):
-                    for bc in inferred_bridges:
-                        if bc not in comp_core_set and bc not in bridge_champs_active:
+                    owned_bridges = [
+                        bc
+                        for bc in inferred_bridges
+                        if bc not in comp_core_set and bc in owned_in_group
+                    ]
+                    if deficit > 0:
+                        missing_bridges = [
+                            bc
+                            for bc in inferred_bridges
+                            if bc not in comp_core_set and bc not in owned_in_group
+                        ]
+                        missing_bridges.sort(key=lambda bc: (self._champ_cost(bc), inferred_bridges.index(bc)))
+                        mission_bridges = owned_bridges + missing_bridges
+                    else:
+                        # Keep owned bridge(s) active so FSM fields & protects 1 copy (no Buy->Sell loop) without buying extra bridges
+                        mission_bridges = owned_bridges
+                    for bc in mission_bridges:
+                        if bc not in bridge_champs_active:
                             bridge_champs_active.append(bc)
+                else:
+                    mission_bridges = []
 
             elif m_type == "field_trait_count":
                 req_u = max(2, int(m_raw.get("min_unique") or m_raw.get("min_count") or 5))
                 pool_set = set(raw_trait_champs or inferred_bridges)
+                owned_pool = (board_keys | bench_keys) & pool_set
                 cur_u = len(board_keys & pool_set)
+                deficit = max(0, req_u - len(owned_pool))
                 progress_text = f"{cur_u}/{req_u} tướng kích mốc"
                 if in_min_window and not past_max_window:
                     urgent = cur_u < req_u
-                    for bc in inferred_bridges:
-                        if bc not in comp_core_set and bc not in bridge_champs_active:
+                    owned_bridges = [
+                        bc
+                        for bc in inferred_bridges
+                        if bc not in comp_core_set and bc in owned_pool
+                    ]
+                    if deficit > 0:
+                        missing_bridges = [
+                            bc
+                            for bc in inferred_bridges
+                            if bc not in comp_core_set and bc not in owned_pool
+                        ]
+                        missing_bridges.sort(key=lambda bc: (self._champ_cost(bc), inferred_bridges.index(bc)))
+                        mission_bridges = owned_bridges + missing_bridges
+                    else:
+                        # Keep owned non-core trait bridge(s) active so FSM fields & protects 1 copy (no Buy->Sell loop, keeps surplus cleanup alive)
+                        mission_bridges = owned_bridges
+                    for bc in mission_bridges:
+                        if bc not in bridge_champs_active:
                             bridge_champs_active.append(bc)
-                elif not in_min_window:
-                    progress_text = f"Chờ {_fmt_stage_tuple(min_stage)} ({cur_u}/{req_u})"
+                else:
+                    mission_bridges = []
+                    if not in_min_window:
+                        progress_text = f"Chờ {_fmt_stage_tuple(min_stage)} ({cur_u}/{req_u})"
 
             elif m_type == "hold_gold":
                 req_g = max(1, min_gold or 85)
@@ -872,7 +915,7 @@ class StageGuidePlanner:
                     desc_vi=desc_vi,
                     completed=False,
                     progress_text=progress_text,
-                    bridge_champs=inferred_bridges,
+                    bridge_champs=mission_bridges,
                     target_trait_champs=raw_trait_champs,
                     target_unit=target_unit,
                     min_star=min_star,
@@ -1048,6 +1091,17 @@ class StageGuidePlanner:
             roll_core_stabilized = (
                 bool(mandatory_3stars) and hit_mandatory_3stars >= required_3star_cnt
             )
+            if (
+                comp_id == "431000"
+                and not roll_core_stabilized
+                and max_star_total.get("ashe", 0) >= 3
+                and max_star_total.get("annie", 0) >= 3
+                and (
+                    stage_tuple >= (5, 1)
+                    or (stage_tuple >= (4, 5) and "lulu" not in unlocked_or_owned)
+                )
+            ):
+                roll_core_stabilized = True
             if is_dual_roll and bp is not None and bp.get("lvl6_3stars"):
                 lvl6_stars = _dedup_keys(bp["lvl6_3stars"])
                 tier1_3stars_done = bool(lvl6_stars) and all(max_star_total.get(c, 0) >= 3 for c in lvl6_stars)

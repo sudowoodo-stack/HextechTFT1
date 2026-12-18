@@ -9,7 +9,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
-from ..data.game_constants import EXP_PER_LEVEL, normalize_item_key
+from ..data.game_constants import EXP_PER_LEVEL, normalize_champ_key, normalize_item_key
 
 try:
     from ..data.game_constants import MAX_XP_TO_LEVEL
@@ -35,6 +35,21 @@ _CAMERA_AWAY_ALLOWED_ACTIONS = (
     ActionType.REROLL_AUGMENT,
     ActionType.PICK_ARMORY,
 )
+
+# Actions that leave the cursor hovering on a unit/item/shop card (dismiss UE 5.7 tooltips via safe park before verify)
+_PARK_AFTER_DISPATCH_ACTIONS = frozenset({
+    ActionType.DEPLOY_BENCH_TO_BOARD,
+    ActionType.BENCH_FROM_BOARD,
+    ActionType.SWAP_BOARD_UNITS,
+    ActionType.EQUIP_ITEM,
+    ActionType.CRAFT_BIS_PAIR,
+    ActionType.USE_REFORGER,
+    ActionType.USE_MAGNETIC_REMOVER,
+    ActionType.USE_DUPLICATOR,
+    ActionType.BUY_SHOP,
+    ActionType.SELL_BENCH,
+    ActionType.SELL_BOARD,
+})
 
 try:
     from ..vision.scanners import AugmentModalScanner
@@ -103,6 +118,9 @@ class ClosedLoopExecutor:
         self._item_loc_fails: Dict[Tuple[str, Any], int] = {}
         self._item_loc_cooldowns: Dict[Tuple[str, Any], float] = {}
         self._item_loc_stage_key: str = ""
+        self._shop_slot_fail_counts: Dict[Tuple[int, str], int] = {}
+        self._shop_slot_cooldowns: Dict[Tuple[int, str], float] = {}
+        self._shop_cd_stage: str = ""
         self.history: List[ActionResult] = []
         self._fail_counts: Dict[str, int] = {}
         self._cooldowns: Dict[str, float] = {}
@@ -203,6 +221,9 @@ class ClosedLoopExecutor:
         self._item_loc_fails.clear()
         self._item_loc_cooldowns.clear()
         self._item_loc_stage_key = ""
+        self._shop_slot_fail_counts.clear()
+        self._shop_slot_cooldowns.clear()
+        self._shop_cd_stage = ""
         self._fail_counts.clear()
         self._cooldowns.clear()
         self.history.clear()
@@ -318,6 +339,100 @@ class ClosedLoopExecutor:
             return
         self._item_loc_fails.pop(loc_key, None)
         self._item_loc_cooldowns.pop(loc_key, None)
+
+    @staticmethod
+    def _normalize_shop_cd_key(slot: Any, champ_key: Any) -> Optional[Tuple[int, str]]:
+        try:
+            s_idx = int(slot)
+        except (TypeError, ValueError):
+            return None
+        if not (0 <= s_idx <= 4):
+            return None
+        ck = normalize_champ_key(str(champ_key or ""))
+        return (s_idx, ck)
+
+    def _sync_shop_cooldown_stage(self) -> None:
+        st_cur = str(getattr(self.state, "stage", "") or "").strip()
+        if st_cur and st_cur != self._shop_cd_stage:
+            if self._shop_cd_stage:
+                self._shop_slot_fail_counts.clear()
+                self._shop_slot_cooldowns.clear()
+            self._shop_cd_stage = st_cur
+
+    def get_shop_cooldown_slots(self, now: Optional[float] = None) -> Set[Tuple[int, str]]:
+        """Return active non-expired (slot, champ_key) shop cooldown entries (pruning expired & clearing on stage change)."""
+        self._sync_shop_cooldown_stage()
+        t = time.time() if now is None else now
+        expired = [k for k, exp in self._shop_slot_cooldowns.items() if t >= exp]
+        for k in expired:
+            del self._shop_slot_cooldowns[k]
+        return set(self._shop_slot_cooldowns.keys())
+
+    def _record_shop_slot_failure(
+        self,
+        shop_key: Optional[Tuple[int, str]],
+        now: Optional[float] = None,
+    ) -> float:
+        """Escalating per-(slot, champ_key) cooldown on failed BUY_SHOP verify: 1st fail -> 3.0s, 2nd+ -> 15.0s."""
+        if shop_key is None:
+            return 0.0
+        self._sync_shop_cooldown_stage()
+        t = time.time() if now is None else now
+        cnt = self._shop_slot_fail_counts.get(shop_key, 0) + 1
+        self._shop_slot_fail_counts[shop_key] = cnt
+        cd_s = 3.0 if cnt == 1 else 15.0
+        self._shop_slot_cooldowns[shop_key] = t + cd_s
+        return cd_s
+
+    def _clear_shop_slot_cooldown(self, slot_idx: int) -> None:
+        """Clear fail counts & cooldowns for a specific shop slot after a verified purchase."""
+        for store in (self._shop_slot_fail_counts, self._shop_slot_cooldowns):
+            for k in [k for k in store if k[0] == slot_idx]:
+                del store[k]
+
+    def _clear_all_shop_slot_cooldowns(self) -> None:
+        """Clear all per-slot shop fail counts & cooldowns (e.g. after verified ROLL_SHOP)."""
+        self._shop_slot_fail_counts.clear()
+        self._shop_slot_cooldowns.clear()
+
+    @staticmethod
+    def _validate_with_unlock_guard(
+        action: AgentAction,
+        phase: str,
+        state_dict: Dict[str, Any],
+        max_board: int,
+    ) -> Tuple[bool, str]:
+        ok_inv, inv_reason = ActionInvariantValidator.validate(action, phase, state_dict, max_board)
+        if (
+            not ok_inv
+            and action.action_type in (ActionType.EQUIP_ITEM, ActionType.CRAFT_BIS_PAIR)
+            and bool(action.params.get("unlock_mission"))
+            and str(action.params.get("zone", "board")) == "board"
+        ):
+            loc = action.params.get("loc")
+            board_d = state_dict.get("board") or {}
+            if isinstance(loc, (list, tuple)) and len(loc) == 2 and isinstance(board_d, dict):
+                try:
+                    rc_key = f"{int(loc[0])},{int(loc[1])}"
+                except (TypeError, ValueError):
+                    rc_key = ""
+                u_t = board_d.get(rc_key)
+                if isinstance(u_t, dict) and u_t.get("identity_verified", True) is False:
+                    uk_t = normalize_champ_key(str(u_t.get("key") or ""))
+                    st_t = int(u_t.get("star", 1))
+                    if uk_t and uk_t != "unknown" and st_t >= 2:
+                        same_star_cnt = sum(
+                            1
+                            for bu in board_d.values()
+                            if normalize_champ_key(str(bu.get("key") or "")) == uk_t
+                            and int(bu.get("star", 1)) >= 2
+                        )
+                        if same_star_cnt == 1:
+                            patched_board = dict(board_d)
+                            patched_board[rc_key] = {**u_t, "identity_verified": True}
+                            patched_state = {**state_dict, "board": patched_board}
+                            return ActionInvariantValidator.validate(action, phase, patched_state, max_board)
+        return ok_inv, inv_reason
 
     def sync_augment_round(self, stage: str, picked_count: int, modal_open: bool = False) -> set[int]:
         """Reset per-round rerolled augment slots whenever stage bucket (2-1/3-2/4-2) or picked_count changes."""
@@ -439,7 +554,32 @@ class ClosedLoopExecutor:
             action.dst_xy = (int(action.params["xy"][0]), int(action.params["xy"][1]))
         sig = action.signature
 
-        # 1) Anti-Loop Watchdog & Target-Scoped Item Cooldown gate
+        # 1) Anti-Loop Watchdog, Per-(slot, champ_key) Shop Cooldown & Target-Scoped Item Cooldown gate
+        shop_cd_key: Optional[Tuple[int, str]] = None
+        if action.action_type == ActionType.BUY_SHOP:
+            self._sync_shop_cooldown_stage()
+            raw_s_cd = action.params.get("slot", -1)
+            raw_ck_cd = action.params.get("champ_key")
+            if not raw_ck_cd:
+                try:
+                    si_tmp = int(raw_s_cd)
+                    with self.state._lock:
+                        sh_tmp = list(self.state.shop or [])
+                    if 0 <= si_tmp < len(sh_tmp) and sh_tmp[si_tmp]:
+                        raw_ck_cd = sh_tmp[si_tmp]
+                except (TypeError, ValueError):
+                    pass
+            shop_cd_key = self._normalize_shop_cd_key(raw_s_cd, raw_ck_cd)
+            if shop_cd_key is not None and shop_cd_key in self.get_shop_cooldown_slots():
+                return self._record_history(
+                    ActionResult(
+                        action=action,
+                        status="cooldown",
+                        verified=False,
+                        detail=f"Tạm khóa mua ô shop #{shop_cd_key[0] + 1} ({shop_cd_key[1] or '?'}) sau khi mua trượt",
+                        latency_ms=int((time.perf_counter() - t0) * 1000),
+                    )
+                )
         item_loc_key: Optional[Tuple[str, Any]] = None
         if action.action_type in (ActionType.EQUIP_ITEM, ActionType.CRAFT_BIS_PAIR):
             self._sync_item_cooldown_stage()
@@ -499,7 +639,7 @@ class ClosedLoopExecutor:
                 except Exception:
                     bonus_team = 0
             eff_max_board = max(1, int(state_dict.get("level") or 1) + bonus_team)
-        ok_inv, inv_reason = ActionInvariantValidator.validate(action, phase, state_dict, eff_max_board)
+        ok_inv, inv_reason = self._validate_with_unlock_guard(action, phase, state_dict, eff_max_board)
         if not ok_inv:
             is_temp_combat_block = phase == "combat" and (
                 action.action_type in PLANNING_ONLY_ACTIONS
@@ -995,6 +1135,8 @@ class ClosedLoopExecutor:
                         latency_ms=int((time.perf_counter() - t0) * 1000),
                     )
                 )
+            if action.action_type == ActionType.BUY_SHOP:
+                self._record_shop_slot_failure(shop_cd_key)
             loc_cd_trig = self._record_item_loc_failure(item_loc_key)
             triggered = self.record_failure(sig) or loc_cd_trig
             fail_detail = (
@@ -1011,6 +1153,17 @@ class ClosedLoopExecutor:
                     latency_ms=int((time.perf_counter() - t0) * 1000),
                 )
             )
+
+        # 6b) Humanized safe cursor parking right after dispatch (before verify) to dismiss UE 5.7 unit/item/shop hover tooltips
+        if (
+            not self.shadow_only
+            and action.action_type in _PARK_AFTER_DISPATCH_ACTIONS
+            and hasattr(self.controller, "park_cursor_safe")
+        ):
+            try:
+                self.controller.park_cursor_safe(win)
+            except Exception:
+                pass
 
         # 7) Post-action vision verification & state reconciliation
         verified, verify_detail = self._verify_and_update_state(
@@ -1056,7 +1209,13 @@ class ClosedLoopExecutor:
         if verified:
             self.record_success(sig)
             self._record_item_loc_success(item_loc_key)
+            if action.action_type == ActionType.ROLL_SHOP:
+                self._clear_all_shop_slot_cooldowns()
+            elif action.action_type == ActionType.BUY_SHOP and shop_cd_key is not None:
+                self._clear_shop_slot_cooldown(shop_cd_key[0])
         else:
+            if action.action_type == ActionType.BUY_SHOP:
+                self._record_shop_slot_failure(shop_cd_key)
             loc_cd_trig = self._record_item_loc_failure(item_loc_key)
             triggered = self.record_failure(sig) or loc_cd_trig
 
@@ -1327,7 +1486,7 @@ class ClosedLoopExecutor:
                 if valid_grabs == 0:
                     return False, "Không chụp được ảnh ô shop sau khi click (valid_grabs=0)"
                 if not bought_ok:
-                    # P0-3: Tighten bench_full_detected (6s TTL): require gold >= cost AND (len >= 8 or 2 consecutive misses at len >= 7)
+                    # P0-3 / Bug 1B: Trigger bench_full_detected (6s TTL) when gold >= cost AND (len >= 8 or 2 consecutive misses at len >= 5)
                     cost_chk = int(p.get("cost") or 0)
                     with self.state._lock:
                         cur_gold = int(self.state.gold)
@@ -1335,7 +1494,7 @@ class ClosedLoopExecutor:
                     if cur_gold >= cost_chk and cur_bench_len >= 8:
                         self._bench_full_miss_streak += 1
                         self.bench_full_detected = True
-                    elif cur_gold >= cost_chk and cur_bench_len >= 7:
+                    elif cur_gold >= cost_chk and cur_bench_len >= 5:
                         self._bench_full_miss_streak += 1
                         if self._bench_full_miss_streak >= 2:
                             self.bench_full_detected = True

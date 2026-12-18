@@ -330,6 +330,8 @@ class TFTAutoROI:
         shop_lock_pt = (shop_lock_rect[0] + shop_lock_rect[2] // 2, shop_lock_rect[1] + shop_lock_rect[3] // 2)
         arena_center_pt = (int(round(cx)), int(round(top + 560.0 * board_scale)))
         inspect_close_pt = (int(round(left + 28.0 * hud_scale)), int(round(top + 28.0 * hud_scale)))
+        # Neutral top-left-center arena margin: right of item/trait sidebar, left of stage bar, zero hover tooltips
+        safe_park_pt = (left + int(round(320.0 * hud_scale)), top + int(round(58.0 * hud_scale)))
 
         # Stage header top-center (live-verified: '2-2'/'3-2' spans dx_ref=-205..-133, timer digits '17'/'5'/'28' span +165..+224 excl. '^')
         stage_rect = top_hud_rect(-205, 4, 76, 38)
@@ -340,7 +342,7 @@ class TFTAutoROI:
         board_scan_rect = arena_rect(-620, 150, 1240, 525)
         bench_scan_rect = arena_rect(-620, 652, 1240, 183)
         combat_scan_rect = arena_rect(-620, 68, 1240, 622)
-        orb_scan_rect = arena_rect(-580, 95, 1160, 650)
+        orb_scan_rect = arena_rect(-580, 95, 1160, 608)
         carousel_arena_rect = arena_rect(-620, 110, 1240, 810)
 
         board_hexes = self.compute_board_hexes(left, top, width, height)
@@ -368,6 +370,7 @@ class TFTAutoROI:
             "shop_lock_pt": shop_lock_pt,
             "arena_center_pt": arena_center_pt,
             "inspect_close_pt": inspect_close_pt,
+            "safe_park_pt": safe_park_pt,
             "stage_rect": stage_rect,
             "timer_rect": timer_rect,
             "board_scan_rect": board_scan_rect,
@@ -465,16 +468,16 @@ class TFTAutoROI:
                 max(1, int(round(152.0 * s))),
             ]
             title_search_rect = [
-                int(round(card_cx - 134.0 * s)),
-                int(round(card_y + 233.0 * s)),
-                max(1, int(round(268.0 * s))),
-                max(1, int(round(96.0 * s))),
+                int(round(card_cx - 128.0 * s)),
+                int(round(card_y + 242.0 * s)),
+                max(1, int(round(256.0 * s))),
+                max(1, int(round(84.0 * s))),
             ]
             title_rect = [
-                int(round(card_cx - 130.0 * s)),
-                int(round(card_y + 245.0 * s)),
-                max(1, int(round(260.0 * s))),
-                max(1, int(round(62.0 * s))),
+                int(round(card_cx - 126.0 * s)),
+                int(round(card_y + 258.0 * s)),
+                max(1, int(round(252.0 * s))),
+                max(1, int(round(56.0 * s))),
             ]
             reroll_rect = [
                 int(round(card_cx - 56.0 * s)),

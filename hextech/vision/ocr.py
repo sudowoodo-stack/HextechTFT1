@@ -753,7 +753,12 @@ class TFTOcrEngine:
                 if tok:
                     all_tokens.append(tok)
 
-        return re.sub(r"\s+", " ", " ".join(all_tokens)).strip()
+        out = re.sub(r"\s+", " ", " ".join(all_tokens)).strip()
+        if "十" in out:
+            out = out.replace("十", "+")
+            out = re.sub(r"\s*\+\s*\+", "++", out)
+            out = re.sub(r"(?<=[A-Za-z0-9])\s+\+(?=\s|$)", "+", out)
+        return out
 
     def detect_and_read_augment_cards(
         self,

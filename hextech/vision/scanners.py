@@ -417,11 +417,10 @@ class BoardVisionScanner:
         min_h = max(2, int(2.5 * scale))
         max_h = max(4, int(round(7.5 * scale)))
 
+        max_merged_h = max(max_h + 2, int(round(28.0 * scale)))
         for cnt in contours:
             x, y, w, h = cv2.boundingRect(cnt)
-            if not (min_w <= w <= max_w and min_h <= h <= max_h):
-                continue
-            if w / max(1, h) < 4.2:
+            if w < min_w or h < min_h:
                 continue
             if tac_bars and any(
                 x < (tcx + tw // 2 + tac_pad)
@@ -431,13 +430,57 @@ class BoardVisionScanner:
                 for tcx, tcy, tw, th in tac_bars
             ):
                 continue
-            top_y = max(0, y - 2)
-            bot_y = min(ih - 1, y + h + 1)
-            top_dark = float(v_chan[top_y, x : x + w].mean()) < 105.0
-            bot_dark = float(v_chan[bot_y, x : x + w].mean()) < 105.0
+            bx, by, bw, bh = x, y, w, h
+            if h > max_h:
+                # Recover thin champion HP bar when a green champion accessory (e.g. surfboard) touches its side
+                if h > max_merged_h or w > int(round(145.0 * scale)):
+                    continue
+                sub_m = mask[y : y + h, x : x + w] > 0
+                r_cnts = sub_m.sum(axis=1)
+                band_rows = np.where(r_cnts >= min_w)[0]
+                if band_rows.size < min_h or band_rows.size > max_h:
+                    continue
+                if int(band_rows[-1] - band_rows[0] + 1) > max_h:
+                    continue
+                ry0, ry1 = int(band_rows[0]), int(band_rows[-1])
+                bh = ry1 - ry0 + 1
+                col_ok = sub_m[ry0 : ry1 + 1, :].mean(axis=0) >= 0.60
+                # Pick longest contiguous horizontal bar core (trims side accessory tail)
+                best_run: Tuple[int, int] = (0, -1)
+                in_c, cs = False, 0
+                for ci, ok_c in enumerate(col_ok.tolist()):
+                    if ok_c:
+                        if not in_c:
+                            cs = ci
+                            in_c = True
+                    elif in_c:
+                        if (ci - 1 - cs) > (best_run[1] - best_run[0]):
+                            best_run = (cs, ci - 1)
+                        in_c = False
+                if in_c and (len(col_ok) - 1 - cs) > (best_run[1] - best_run[0]):
+                    best_run = (cs, len(col_ok) - 1)
+                bw = best_run[1] - best_run[0] + 1
+                if not (min_w <= bw <= max_w):
+                    # If still slightly wider due to touching green tail on right, try tight core within max_w
+                    if bw > max_w and bw <= int(round(115.0 * scale)):
+                        # Clamp to nominal 70*scale bar width anchored on left edge of HP bar
+                        bw = min(max_w, int(round(65.0 * scale)))
+                    else:
+                        continue
+                bx = x + best_run[0]
+                by = y + ry0
+            elif w > max_w:
+                continue
+
+            if bw / max(1, bh) < 4.2:
+                continue
+            top_y = max(0, by - 2)
+            bot_y = min(ih - 1, by + bh + 1)
+            top_dark = float(v_chan[top_y, bx : bx + bw].mean()) < 105.0
+            bot_dark = float(v_chan[bot_y, bx : bx + bw].mean()) < 105.0
             if not (top_dark or bot_dark):
                 continue
-            bars.append((origin_x + x + w // 2, origin_y + y + h // 2, w, h))
+            bars.append((origin_x + bx + bw // 2, origin_y + by + bh // 2, bw, bh))
         return bars
 
     @staticmethod
@@ -963,7 +1006,7 @@ class BoardVisionScanner:
     ) -> List[int]:
         """Map detected ally green HP bars to bench slot indices (0..8) via global 1-to-1 matching + vertical filter."""
         max_dx = 62.0 * scale
-        max_dy = 82.0 * scale
+        max_dy = 48.0 * scale
         y_foot_offset = 74.0 * scale
         pairs: List[Tuple[float, int, int]] = []
         for b_idx, (bx, by, _bw, _bh) in enumerate(bars):
@@ -1164,8 +1207,13 @@ class BoardVisionScanner:
         if arena_top is not None:
             top_win = int(arena_top)
         elif is_full_arena:
-            # Infer top of TFT client window from standard orb_scan_rect (y_ref=95) or board_scan_rect (y_ref=150)
-            y_ref_guess = 95.0 if ih >= int(600 * sc) else 150.0
+            # Infer top of TFT client window from full window (y_ref=0), orb_scan_rect (y_ref=95), or board_scan_rect (y_ref=150)
+            if ih >= int(900 * sc):
+                y_ref_guess = 0.0
+            elif ih >= int(600 * sc):
+                y_ref_guess = 95.0
+            else:
+                y_ref_guess = 150.0
             top_win = int(round(origin_y - y_ref_guess * sc))
         else:
             top_win = origin_y
@@ -1181,18 +1229,18 @@ class BoardVisionScanner:
         k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k5_sz, k5_sz))
         k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k3_sz, k3_sz))
         orb_specs = [
-            # (tier, hsv_lo, hsv_hi, min_area_1080, min_dim_1080, max_dx_1080, morph_kernel)
-            ("prismatic", np.array([134, 105, 185], np.uint8), np.array([172, 255, 255], np.uint8), 420.0, 32.0, 540.0, k5),
-            ("blue",      np.array([86, 130, 160], np.uint8),  np.array([118, 255, 255], np.uint8), 420.0, 28.0, 540.0, k5),
-            ("gold",      np.array([17, 165, 190], np.uint8),  np.array([34, 255, 255], np.uint8),  165.0, 13.0, 452.0, k3),
-            ("silver",    np.array([0, 0, 210], np.uint8),     np.array([180, 48, 255], np.uint8),  420.0, 32.0, 540.0, k5),
+            # (tier, hsv_lo, hsv_hi, min_area_1080, max_area_1080, min_dim_1080, max_dx_1080, morph_kernel)
+            ("prismatic", np.array([134, 105, 185], np.uint8), np.array([172, 255, 255], np.uint8), 420.0, 4800.0, 32.0, 540.0, k5),
+            ("blue",      np.array([88, 100, 135], np.uint8),  np.array([130, 255, 255], np.uint8), 420.0, 4800.0, 28.0, 540.0, k5),
+            ("gold",      np.array([17, 165, 190], np.uint8),  np.array([34, 255, 255], np.uint8),  165.0, 4800.0, 13.0, 452.0, k3),
+            ("silver",    np.array([0, 0, 195], np.uint8),     np.array([180, 58, 255], np.uint8),  260.0, 4800.0, 26.0, 540.0, k5),
         ]
         raw: List[Tuple[float, int, int, str]] = []
-        max_area = 8800.0 * (sc ** 2)
         max_dim = 116.0 * sc
 
-        for color_name, lo, hi, min_a_base, min_dim_base, max_dx_base, mk in orb_specs:
+        for color_name, lo, hi, min_a_base, max_a_base, min_dim_base, max_dx_base, mk in orb_specs:
             min_area = min_a_base * (sc ** 2)
+            max_area = max_a_base * (sc ** 2)
             min_dim = min_dim_base * sc
             raw_mask = cv2.inRange(hsv, lo, hi)
             mask = cv2.morphologyEx(raw_mask, cv2.MORPH_CLOSE, mk)
@@ -1212,8 +1260,8 @@ class BoardVisionScanner:
                 if is_full_arena:
                     dx_norm = (sx - cx_arena) / sc
                     yr_norm = (sy - top_win) / sc
-                    # Reject off-arena sides and bench strip (yr_norm > 718 excludes bench champ weapons while keeping Row 3 & Wolves)
-                    if abs(dx_norm) > max_dx_base or yr_norm > 718.0:
+                    # Reject off-arena sides and bench sprite strip (yr_norm > 696 excludes bench hair/tooltips while keeping Row 3 & Wolves)
+                    if abs(dx_norm) > max_dx_base or yr_norm > 696.0:
                         continue
                     # Exclude 4 non-playable stone corner pillars/pedestals & left encounter/augment totem pillar base
                     if (
@@ -1238,7 +1286,11 @@ class BoardVisionScanner:
                         continue
 
                 aspect = w / max(1.0, float(h))
-                if not (0.62 <= aspect <= 1.60):
+                if not (0.70 <= aspect <= 1.42):
+                    continue
+                perim = max(1.0, cv2.arcLength(c, True))
+                circ = (4.0 * math.pi * area) / (perim * perim)
+                if color_name in ("blue", "prismatic") and circ < 0.62:
                     continue
                 hull = cv2.convexHull(c)
                 hull_area = max(1.0, cv2.contourArea(hull))
@@ -1302,17 +1354,19 @@ class BoardVisionScanner:
                     ):
                         continue
                 else:
+                    # Solid-interior anti-hollow-ring guards: rejects hollow portal rings (disk_lum==0) & hollow blue champs
+                    # while reliably accepting solid UE 5.7 blue '?' orbs (disk_lum~0.67..0.72, v_in~213..216, raw_fill~0.82)
                     if (
                         solidity < 0.52
                         or raw_fill < 0.45
                         or lum_fill < 0.62
-                        or disk_lum < 0.55
-                        or v_in_mean < 175.0
+                        or disk_lum < 0.45
+                        or v_in_mean < 150.0
                     ):
                         continue
 
-                # Smart quality-gated unit exclusion: rejects star badges, blue champion outlines & weapons below bars,
-                # while still passing genuine dense glowing orbs & crisp round gold coins overlapping a unit!
+                # Smart quality-gated unit exclusion: rejects star badges, blue champion outlines & bench sprites,
+                # while still passing genuine dense glowing orbs & crisp round gold coins overlapping a board unit!
                 if exclude_bars:
                     blocked = False
                     for bar in exclude_bars:
@@ -1321,13 +1375,17 @@ class BoardVisionScanner:
                         if bdx <= 24.0 * sc and -26.0 * sc <= bdy <= 0.0 and area < 1500.0 * (sc ** 2):
                             blocked = True
                             break
+                        is_bench_bar = is_full_arena and ((bar[1] - top_win) / sc >= 675.0)
+                        if is_bench_bar and bdx <= 52.0 * sc and 0.0 < bdy <= 92.0 * sc:
+                            blocked = True
+                            break
                         if bdx <= 46.0 * sc and 0.0 < bdy <= 92.0 * sc:
                             if color_name in ("blue", "prismatic"):
                                 if not (
-                                    raw_fill >= 0.68
-                                    and disk_lum >= 0.75
-                                    and v_in_mean >= 200.0
-                                    and solidity >= 0.70
+                                    raw_fill >= 0.70
+                                    and disk_lum >= 0.58
+                                    and v_in_mean >= 195.0
+                                    and solidity >= 0.78
                                 ):
                                     blocked = True
                                     break
@@ -2775,16 +2833,16 @@ class AugmentModalScanner:
                     max(1, int(round(152.0 * s))),
                 ],
                 "title_search_rect": [
-                    int(round(card_cx - 134.0 * s)),
-                    int(round(card_y + 233.0 * s)),
-                    max(1, int(round(268.0 * s))),
-                    max(1, int(round(96.0 * s))),
+                    int(round(card_cx - 128.0 * s)),
+                    int(round(card_y + 242.0 * s)),
+                    max(1, int(round(256.0 * s))),
+                    max(1, int(round(84.0 * s))),
                 ],
                 "title_rect": [
-                    int(round(card_cx - 130.0 * s)),
-                    int(round(card_y + 245.0 * s)),
-                    max(1, int(round(260.0 * s))),
-                    max(1, int(round(62.0 * s))),
+                    int(round(card_cx - 126.0 * s)),
+                    int(round(card_y + 258.0 * s)),
+                    max(1, int(round(252.0 * s))),
+                    max(1, int(round(56.0 * s))),
                 ],
                 "reroll_rect": [
                     int(round(card_cx - 56.0 * s)),
@@ -2821,16 +2879,16 @@ class AugmentModalScanner:
                 max(1, int(round(152.0 * s_card))),
             ],
             "title_search_rect": [
-                int(round(card_cx - 134.0 * s_card)),
-                int(round(abs_y + 233.0 * s_card)),
-                max(1, int(round(268.0 * s_card))),
-                max(1, int(round(96.0 * s_card))),
+                int(round(card_cx - 128.0 * s_card)),
+                int(round(abs_y + 242.0 * s_card)),
+                max(1, int(round(256.0 * s_card))),
+                max(1, int(round(84.0 * s_card))),
             ],
             "title_rect": [
-                int(round(card_cx - 130.0 * s_card)),
-                int(round(abs_y + 245.0 * s_card)),
-                max(1, int(round(260.0 * s_card))),
-                max(1, int(round(62.0 * s_card))),
+                int(round(card_cx - 126.0 * s_card)),
+                int(round(abs_y + 258.0 * s_card)),
+                max(1, int(round(252.0 * s_card))),
+                max(1, int(round(56.0 * s_card))),
             ],
             "reroll_rect": [
                 int(round(card_cx - 56.0 * s)),
@@ -3347,7 +3405,7 @@ class AugmentModalScanner:
         card_bgr: np.ndarray,
         hud_scale: float = 1.0,
     ) -> Optional[Tuple[int, int, int, int]]:
-        """Dynamically locate the 1- or 2-line white title ROI inside card_bgr (y=33%..58%), returning (x, y, w, h)."""
+        """Dynamically locate the 1- or 2-line white title ROI inside card_bgr (y=46.5%..61%), returning (x, y, w, h)."""
         if card_bgr is None or card_bgr.size == 0:
             return None
         ch, cw = card_bgr.shape[:2]
@@ -3355,16 +3413,35 @@ class AugmentModalScanner:
             return None
         s = max(0.4, float(hud_scale or 1.0))
 
-        sy0 = int(round(ch * 0.43))
-        sy1 = int(round(ch * 0.65))
-        sx0 = int(round(cw * 0.09))
-        sx1 = int(round(cw * 0.91))
+        # Start cleanly below Set 19 icon/speaker bottom sparkle (0.431..0.455*ch) and stop above description text
+        sy0 = int(round(ch * 0.465))
+        sy1 = int(round(ch * 0.61))
+        sx0 = int(round(cw * 0.14))
+        sx1 = int(round(cw * 0.86))
         if sy1 - sy0 < 12 or sx1 - sx0 < 20:
             return None
 
         band = card_bgr[sy0:sy1, sx0:sx1]
+        band_h, band_w = band.shape[:2]
         hsv = cv2.cvtColor(band, cv2.COLOR_BGR2HSV)
         mask = ((hsv[:, :, 2] >= 145) & (hsv[:, :, 1] <= 105)).astype(np.uint8)
+
+        # Strip continuous vertical side-border glow pipes in outer 15% edges (prevents Prismatic rim bleed!)
+        edge_cols = max(4, int(round(band_w * 0.15)))
+        col_cov = mask.mean(axis=0)
+        left_safe = 0
+        right_safe = band_w
+        for ci in range(edge_cols):
+            if col_cov[ci] >= 0.42:
+                c_end = min(band_w, ci + 3)
+                mask[:, max(0, ci - 1) : c_end] = 0
+                left_safe = max(left_safe, c_end)
+        for ci in range(max(edge_cols, band_w - edge_cols), band_w):
+            if col_cov[ci] >= 0.42:
+                c_start = max(0, ci - 2)
+                mask[:, c_start : min(band_w, ci + 2)] = 0
+                right_safe = min(right_safe, c_start)
+
         row_counts = mask.sum(axis=1)
         min_row_px = max(2, int(round(3.0 * s)))
 
@@ -3381,7 +3458,7 @@ class AugmentModalScanner:
                     raw_runs.append((run_start, y - 1))
                     in_run = False
         if in_run:
-            raw_runs.append((run_start, band.shape[0] - 1))
+            raw_runs.append((run_start, band_h - 1))
         if not raw_runs:
             return None
 
@@ -3428,11 +3505,20 @@ class AugmentModalScanner:
 
         min_line_h = max(5, int(6 * s))
         min_line_px = max(10, int(14 * s))
-        lines = [
-            (y0, y1)
-            for y0, y1 in merged
-            if (y1 - y0 + 1) >= min_line_h and int(mask[y0 : y1 + 1, :].sum()) >= min_line_px
-        ]
+        top_edge_y = max(4, int(round(6.0 * s)))
+        lines: List[Tuple[int, int]] = []
+        for y0, y1 in merged:
+            run_h = y1 - y0 + 1
+            if run_h < min_line_h or int(mask[y0 : y1 + 1, :].sum()) < min_line_px:
+                continue
+            run_cols = np.where(mask[y0 : y1 + 1, :].sum(axis=0) > 0)[0]
+            run_w = int(run_cols[-1] - run_cols[0] + 1) if run_cols.size > 0 else 0
+            # Reject any thin border/sparkle run at top edge or wide thin horizontal divider bar
+            if y0 <= top_edge_y and float(run_h) < 10.0 * s:
+                continue
+            if run_w > 0.85 * float(band_w) and float(run_h) < 12.0 * s:
+                continue
+            lines.append((y0, y1))
         if not lines:
             return None
 
@@ -3453,8 +3539,8 @@ class AugmentModalScanner:
         pad_bot = max(4, int(round(6.0 * s)))
         pad_x = max(8, int(round(12.0 * s)))
 
-        x = max(sx0, sx0 + rx0 - pad_x)
-        x2 = min(sx1, sx0 + rx1 + 1 + pad_x)
+        x = max(sx0 + left_safe, sx0 + rx0 - pad_x)
+        x2 = min(sx0 + right_safe, sx0 + rx1 + 1 + pad_x)
         y = max(0, sy0 + top_y - pad_top)
         y2 = min(ch, sy0 + bot_y + 1 + pad_bot)
         if len(lines) > len(kept):
@@ -3563,6 +3649,8 @@ class AugmentModalScanner:
                 "click_pt": (int(card["click_pt"][0]), int(card["click_pt"][1])),
                 "reroll_pt": (int(card["reroll_pt"][0]), int(card["reroll_pt"][1])),
                 "_title_bgr": title_bgr,
+                "_nom_title_rect": list(card["title_rect"]),
+                "_orig_title_rect": list(nominal_cards[i]["title_rect"]) if i < len(nominal_cards) and nominal_cards[i].get("title_rect") else list(card["title_rect"]),
             })
 
         # CRITICAL ANTI-FALSE-POSITIVE GATE when log_modal_open=False
@@ -3572,16 +3660,42 @@ class AugmentModalScanner:
             if any(c["_title_bgr"] is None or c["_title_bgr"].size == 0 for c in staged):
                 return None
 
+        def _count_valid_alnum(txt: str) -> int:
+            return len(re.findall(r"[A-Za-z0-9\u00C0-\u1EF9]", txt or ""))
+
+        def _read_title_crop(crop_bgr: Optional[np.ndarray]) -> str:
+            if ocr is None or crop_bgr is None or crop_bgr.size == 0:
+                return ""
+            if hasattr(ocr, "read_augment_title"):
+                return str(ocr.read_augment_title(crop_bgr, hud_scale=hud_scale) or "")
+            if hasattr(ocr, "read_text_line_word_split"):
+                return str(ocr.read_text_line_word_split(crop_bgr) or "")
+            return ""
+
         out_cards: List[Dict[str, Any]] = []
         non_empty_ocr = 0
         for item in staged:
             tbgr = item.pop("_title_bgr")
-            raw_title = ""
-            if ocr is not None and tbgr is not None and tbgr.size > 0:
-                if hasattr(ocr, "read_augment_title"):
-                    raw_title = ocr.read_augment_title(tbgr, hud_scale=hud_scale)
-                elif hasattr(ocr, "read_text_line_word_split"):
-                    raw_title = ocr.read_text_line_word_split(tbgr)
+            nom_tr = item.pop("_nom_title_rect")
+            orig_tr = item.pop("_orig_title_rect")
+            raw_title = _read_title_crop(tbgr)
+            best_alnum = _count_valid_alnum(raw_title)
+
+            # Fallback retry on nominal title_rect when localized band OCR returned < 3 alnum chars
+            if ocr is not None and best_alnum < 3:
+                for cand_tr in (nom_tr, orig_tr):
+                    if not cand_tr or cand_tr == item["title_rect"]:
+                        continue
+                    cand_bgr = _crop_abs(cand_tr)
+                    cand_txt = _read_title_crop(cand_bgr)
+                    cand_alnum = _count_valid_alnum(cand_txt)
+                    if cand_alnum > best_alnum:
+                        raw_title = cand_txt
+                        best_alnum = cand_alnum
+                        item["title_rect"] = list(cand_tr)
+                        if best_alnum >= 3:
+                            break
+
             if len(raw_title.strip()) >= 2:
                 non_empty_ocr += 1
             item["raw_title"] = raw_title

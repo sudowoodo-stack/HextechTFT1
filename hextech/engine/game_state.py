@@ -161,7 +161,7 @@ class TFTGameStateTracker:
         self._last_stage_ts: float = 0.0
         self._pending_gold_drop: Optional[Tuple[int, int]] = None
         self._pending_xp_drop: Optional[Tuple[int, int]] = None
-        # Bench unknown creation 2-frame debounce & recent-slot reclamation timestamps
+        # Bench unknown creation 4-frame debounce & reclamation timestamps
         self._pending_bench_unknowns: Dict[int, int] = {}
         self._unknown_bench_created_ts: Dict[int, float] = {}
         # Stale TFTEoGStats.json item/star overwrite guards (timestamped per board hex)
@@ -170,8 +170,24 @@ class TFTGameStateTracker:
         self._unit_star_mutated_ts: Dict[Tuple[int, int], float] = {}
         self._last_local_board_mutation_ts: float = 0.0
         self.visible_board_bar_count: int = 0
-        # Last verified board hex per champion key (preserves board identity across brief HP-bar flicker)
+        # Last verified board hex per champion key with ~45s retention window across HP-bar flicker/combat
         self._last_known_hex_by_key: Dict[str, Tuple[int, int]] = {}
+        self._last_known_hex_ts_by_key: Dict[str, float] = {}
+        self._last_known_star_by_key: Dict[str, int] = {}
+
+    def _set_last_known_hex(self, ck: str, rc: Tuple[int, int], star: int = 1, ts: Optional[float] = None) -> None:
+        if ck and ck != "unknown":
+            self._last_known_hex_by_key[ck] = rc
+            self._last_known_hex_ts_by_key[ck] = time.time() if ts is None else float(ts)
+            self._last_known_star_by_key[ck] = max(1, int(star or 1))
+
+    def _clear_last_known_hex(self, ck: str, only_if_rc: Optional[Tuple[int, int]] = None) -> None:
+        if not ck:
+            return
+        if only_if_rc is None or self._last_known_hex_by_key.get(ck) == only_if_rc:
+            self._last_known_hex_by_key.pop(ck, None)
+            self._last_known_hex_ts_by_key.pop(ck, None)
+            self._last_known_star_by_key.pop(ck, None)
 
     @property
     def _item_mutated_units(self) -> set[Tuple[int, int]]:
@@ -239,6 +255,8 @@ class TFTGameStateTracker:
             self._last_local_board_mutation_ts = 0.0
             self.visible_board_bar_count = 0
             self._last_known_hex_by_key.clear()
+            self._last_known_hex_ts_by_key.clear()
+            self._last_known_star_by_key.clear()
 
     def invalidate_board_identities(self, reason: str = "") -> None:
         """Mark all board units unverified and clear last-known hex anchors so fresh EoG re-solves cleanly."""
@@ -247,6 +265,8 @@ class TFTGameStateTracker:
             for u in self.board.values():
                 u.identity_verified = False
             self._last_known_hex_by_key.clear()
+            self._last_known_hex_ts_by_key.clear()
+            self._last_known_star_by_key.clear()
 
     def update_hud(
         self,
@@ -528,14 +548,16 @@ class TFTGameStateTracker:
                         del self.board[loc_id]
                         self._unit_star_mutated_ts.pop(loc_id, None)
                         self._unit_item_mutated_ts.pop(loc_id, None)
-                        if u_cons.key and self._last_known_hex_by_key.get(u_cons.key) == loc_id:
-                            self._last_known_hex_by_key.pop(u_cons.key, None)
+                        if u_cons.key:
+                            self._clear_last_known_hex(u_cons.key, only_if_rc=loc_id)
                     else:
                         merged_items.extend(self.bench[loc_id].items)
                         del self.bench[loc_id]
                         self._unknown_bench_created_ts.pop(loc_id, None)
                         self._pending_bench_unknowns.pop(loc_id, None)
                 keeper.items = merged_items[:3]
+                if keeper.identity_verified:
+                    self._set_last_known_hex(ck, keep_rc, keeper.star, ts=now_ts)
                 self._unit_star_mutated_ts[keep_rc] = now_ts
                 self._unit_item_mutated_ts[keep_rc] = now_ts
                 self._recount_equipped()
@@ -588,8 +610,8 @@ class TFTGameStateTracker:
             self._unit_item_mutated_ts.pop(key, None)
             self._unit_star_mutated_ts.pop(key, None)
             if u is not None:
-                if u.key and self._last_known_hex_by_key.get(u.key) == key:
-                    self._last_known_hex_by_key.pop(u.key, None)
+                if u.key:
+                    self._clear_last_known_hex(u.key, only_if_rc=key)
                 self._recount_equipped()
             self._touch_domain("board")
             return u
@@ -689,18 +711,18 @@ class TFTGameStateTracker:
                 src_star_ts = self._unit_star_mutated_ts.pop(src, None)
                 dst_star_ts = self._unit_star_mutated_ts.pop(dst, None)
                 if u_src is not None:
-                    if u_src.key and self._last_known_hex_by_key.get(u_src.key) == src:
-                        self._last_known_hex_by_key.pop(u_src.key, None)
+                    if u_src.key:
+                        self._clear_last_known_hex(u_src.key, only_if_rc=src)
                     self.board[dst] = u_src
                     if u_src.key and u_src.key != "unknown" and u_src.identity_verified is True:
-                        self._last_known_hex_by_key[u_src.key] = dst
+                        self._set_last_known_hex(u_src.key, dst, u_src.star)
                     changed = True
                 if u_dst is not None:
-                    if u_dst.key and self._last_known_hex_by_key.get(u_dst.key) == dst:
-                        self._last_known_hex_by_key.pop(u_dst.key, None)
+                    if u_dst.key:
+                        self._clear_last_known_hex(u_dst.key, only_if_rc=dst)
                     self.board[src] = u_dst
                     if u_dst.key and u_dst.key != "unknown" and u_dst.identity_verified is True:
-                        self._last_known_hex_by_key[u_dst.key] = src
+                        self._set_last_known_hex(u_dst.key, src, u_dst.star)
                     changed = True
                 if src_item_ts is not None:
                     self._unit_item_mutated_ts[dst] = src_item_ts
@@ -755,8 +777,8 @@ class TFTGameStateTracker:
                     del self.board[rc]
                     self._unit_star_mutated_ts.pop(rc, None)
                     self._unit_item_mutated_ts.pop(rc, None)
-                    if u_rem_m.key and self._last_known_hex_by_key.get(u_rem_m.key) == rc:
-                        self._last_known_hex_by_key.pop(u_rem_m.key, None)
+                    if u_rem_m.key:
+                        self._clear_last_known_hex(u_rem_m.key, only_if_rc=rc)
                     merged_board = True
                     removed += 1
 
@@ -771,6 +793,8 @@ class TFTGameStateTracker:
                     u = self.bench[keeper_loc[1]]
                 u.star = star + 1
                 u.items = all_items[:3]
+                if keeper_loc[0] == "board" and u.identity_verified:
+                    self._set_last_known_hex(ck, keeper_loc[1], u.star)
                 merged_any = True
                 board_locs = [rc for rc, unit in self.board.items() if unit.key == ck and unit.star == star]
                 bench_locs = sorted(
@@ -791,7 +815,6 @@ class TFTGameStateTracker:
         if not ck:
             return None
         with self._lock:
-            now = time.time()
             first_empty = next((i for i in range(9) if i not in self.bench), None)
             max_search = first_empty if first_empty is not None else 9
             reclaim_slot = next(
@@ -799,7 +822,6 @@ class TFTGameStateTracker:
                     i for i in range(max_search)
                     if i in self.bench
                     and self.bench[i].key == "unknown"
-                    and (now - self._unknown_bench_created_ts.get(i, 0.0)) <= 3.5
                 ),
                 None,
             )
@@ -840,8 +862,8 @@ class TFTGameStateTracker:
         with self._lock:
             rc_key = (int(row), int(col))
             prev_u = self.board.get(rc_key)
-            if prev_u is not None and prev_u.key and self._last_known_hex_by_key.get(prev_u.key) == rc_key:
-                self._last_known_hex_by_key.pop(prev_u.key, None)
+            if prev_u is not None and prev_u.key:
+                self._clear_last_known_hex(prev_u.key, only_if_rc=rc_key)
             norm_items = [normalize_item_key(x) for x in (items or []) if normalize_item_key(x)]
             verified = bool(ck and ck != "unknown")
             self.board[rc_key] = TrackedUnit(
@@ -853,7 +875,7 @@ class TFTGameStateTracker:
             self._unit_item_mutated_ts.pop(rc_key, None)
             self._unit_star_mutated_ts.pop(rc_key, None)
             if verified:
-                self._last_known_hex_by_key[ck] = rc_key
+                self._set_last_known_hex(ck, rc_key, star)
             self._recount_equipped()
             self._touch_domain("board")
 
@@ -903,17 +925,17 @@ class TFTGameStateTracker:
             u_dst = dst_map.pop(dst[1], None)
             # Clean up old board hex anchors before recording new verified destinations
             if u_src is not None and src[0] == "board" and src_rc_key is not None:
-                if u_src.key and self._last_known_hex_by_key.get(u_src.key) == src_rc_key:
-                    self._last_known_hex_by_key.pop(u_src.key, None)
+                if u_src.key:
+                    self._clear_last_known_hex(u_src.key, only_if_rc=src_rc_key)
             if u_dst is not None and dst[0] == "board" and dst_rc_key is not None:
-                if u_dst.key and self._last_known_hex_by_key.get(u_dst.key) == dst_rc_key:
-                    self._last_known_hex_by_key.pop(u_dst.key, None)
+                if u_dst.key:
+                    self._clear_last_known_hex(u_dst.key, only_if_rc=dst_rc_key)
 
             # NEVER launder identity_verified=False into True on board<->board swaps or bench->board deploys!
             if u_src is not None:
                 if dst[0] == "board" and dst_rc_key is not None:
                     if u_src.key and u_src.key != "unknown" and u_src.identity_verified is True:
-                        self._last_known_hex_by_key[u_src.key] = dst_rc_key
+                        self._set_last_known_hex(u_src.key, dst_rc_key, u_src.star, ts=now_ts)
                     if src[0] == "board":
                         if src_item_ts > 0.0:
                             self._unit_item_mutated_ts[dst_rc_key] = src_item_ts
@@ -928,7 +950,7 @@ class TFTGameStateTracker:
             if u_dst is not None:
                 if src[0] == "board" and src_rc_key is not None:
                     if u_dst.key and u_dst.key != "unknown" and u_dst.identity_verified is True:
-                        self._last_known_hex_by_key[u_dst.key] = src_rc_key
+                        self._set_last_known_hex(u_dst.key, src_rc_key, u_dst.star, ts=now_ts)
                     if dst[0] == "board":
                         if dst_item_ts > 0.0:
                             self._unit_item_mutated_ts[src_rc_key] = dst_item_ts
@@ -1027,11 +1049,11 @@ class TFTGameStateTracker:
                     if unit.missing_ticks >= req_ticks:
                         to_remove.append(rc)
             for rc in to_remove:
-                u_rem = self.board.pop(rc, None)
+                self.board.pop(rc, None)
                 self._unit_item_mutated_ts.pop(rc, None)
                 self._unit_star_mutated_ts.pop(rc, None)
-                if u_rem is not None and u_rem.key and self._last_known_hex_by_key.get(u_rem.key) == rc:
-                    self._last_known_hex_by_key.pop(u_rem.key, None)
+                # Keep _last_known_hex_by_key across brief 3-frame HP-bar flicker (~45s retention window)
+                # so post-combat / star-up animations re-verify cleanly on the very next frame!
             if to_remove:
                 self._recount_equipped()
 
@@ -1067,18 +1089,20 @@ class TFTGameStateTracker:
                         del self._pending_bench_unknowns[k_p]
 
                 # Guard combat-exit transition where UE 5.7 temporarily hides bench HP bars (occ_bench=[])
+                # for known units, while immediately pruning ghost 'unknown' bench slots absent from vis_bench!
                 req_bench_ticks = 4 if (not vis_bench and len(self.bench) >= 1) else 2
                 missing_known: List[Tuple[int, TrackedUnit]] = []
                 to_drop: List[int] = []
                 for idx in list(self.bench.keys()):
+                    u_cur = self.bench[idx]
                     if idx in vis_bench:
-                        self.bench[idx].missing_ticks = 0
+                        u_cur.missing_ticks = 0
                     else:
-                        self.bench[idx].missing_ticks += 1
-                        if self.bench[idx].missing_ticks >= req_bench_ticks:
-                            u_m = self.bench[idx]
-                            if u_m.key and u_m.key != "unknown":
-                                missing_known.append((idx, u_m))
+                        u_cur.missing_ticks += 1
+                        req_for_u = 1 if u_cur.key == "unknown" else req_bench_ticks
+                        if u_cur.missing_ticks >= req_for_u:
+                            if u_cur.key and u_cur.key != "unknown":
+                                missing_known.append((idx, u_cur))
                             to_drop.append(idx)
                 for idx in to_drop:
                     del self.bench[idx]
@@ -1105,18 +1129,40 @@ class TFTGameStateTracker:
                 if remapped_any:
                     self._recount_equipped()
 
-                # Require 2 consecutive frames before creating a new 'unknown' bench unit on passive ticks
+                # Prune stale orphan 'unknown' bench units (>10.0s old) whenever tracked bench exceeds visible bars
+                pruned_unknown_slots: set[int] = set()
+                if len(self.bench) > len(vis_bench):
+                    now_bench = time.time()
+                    excess_b = len(self.bench) - len(vis_bench)
+                    stale_unknowns = sorted(
+                        (
+                            (self._unknown_bench_created_ts.get(idx, 0.0), idx)
+                            for idx, u_b in self.bench.items()
+                            if u_b.key == "unknown"
+                            and (now_bench - self._unknown_bench_created_ts.get(idx, 0.0)) > 10.0
+                        ),
+                        key=lambda t: t[0],
+                    )
+                    for _ts_u, idx_u in stale_unknowns[:excess_b]:
+                        del self.bench[idx_u]
+                        self._unknown_bench_created_ts.pop(idx_u, None)
+                        self._pending_bench_unknowns.pop(idx_u, None)
+                        pruned_unknown_slots.add(idx_u)
+                    if pruned_unknown_slots:
+                        self._recount_equipped()
+
+                # Require 4 consecutive frames before creating a new 'unknown' bench unit on passive ticks
                 # (keep single-tick creation when capture_ts is None for unit tests, unless a tracked unit is shifting)
                 has_missing_tracked = any(u.missing_ticks > 0 for u in self.bench.values())
                 for idx in occupied_bench_slots:
-                    if idx not in self.bench:
+                    if idx not in self.bench and idx not in pruned_unknown_slots:
                         if capture_ts is None and not has_missing_tracked:
                             self.bench[idx] = TrackedUnit(key="unknown", star=1, items=[], identity_verified=False)
                             self._unknown_bench_created_ts[idx] = time.time()
                             self._pending_bench_unknowns.pop(idx, None)
                         else:
                             cnt_u = self._pending_bench_unknowns.get(idx, 0) + 1
-                            if cnt_u >= 2:
+                            if cnt_u >= 4:
                                 self.bench[idx] = TrackedUnit(key="unknown", star=1, items=[], identity_verified=False)
                                 self._unknown_bench_created_ts[idx] = time.time()
                                 self._pending_bench_unknowns.pop(idx, None)
@@ -1136,10 +1182,17 @@ class TFTGameStateTracker:
                     if eog_mtime is None:
                         self._unit_item_mutated_ts.clear()
 
+                # Prune stale _last_known_hex_by_key anchors older than 45s (retains recent anchors across combat/flicker)
+                now_anchor_ts = time.time()
+                for k_anc in list(self._last_known_hex_by_key.keys()):
+                    anc_ts = self._last_known_hex_ts_by_key.get(k_anc, 0.0)
+                    if anc_ts > 0.0 and (now_anchor_ts - anc_ts) > 45.0:
+                        self._clear_last_known_hex(k_anc)
+
                 # Record last known hex for existing verified board units before vision reconciliation
                 for rc, u in self.board.items():
                     if u.key and u.key != "unknown" and u.identity_verified:
-                        self._last_known_hex_by_key[u.key] = rc
+                        self._set_last_known_hex(u.key, rc, u.star, ts=now_anchor_ts)
 
                 # Skip dropping tracked units when raw green bars + EoG confirm full board despite hex bar collision
                 skip_board_drop = bool(
@@ -1160,7 +1213,7 @@ class TFTGameStateTracker:
 
                 for rc, u in self.board.items():
                     if u.key and u.key != "unknown" and u.identity_verified:
-                        self._last_known_hex_by_key[u.key] = rc
+                        self._set_last_known_hex(u.key, rc, u.star, ts=now_anchor_ts)
 
                 if occupied_hexes:
                     seen_occ: set[Tuple[int, int]] = set()
@@ -1185,6 +1238,8 @@ class TFTGameStateTracker:
                         })
                     for ek_list in eog_by_key.values():
                         ek_list.sort(key=lambda d: (d["star"], len(d["items"])), reverse=True)
+                    eog_total_by_key: Dict[str, int] = {ek: len(lst) for ek, lst in eog_by_key.items()}
+                    eog_total_count: int = sum(eog_total_by_key.values())
 
                     eog_ts = (
                         float(eog_mtime)
@@ -1201,12 +1256,16 @@ class TFTGameStateTracker:
                     has_fresh_eog = bool(eog_units) and (eog_ts > self._last_local_board_mutation_ts + 0.5) and (
                         eog_advanced or eog_mtime is not None
                     )
+                    assigned_by_key: Dict[str, int] = {}
+                    verified_matched_hexes: set[Tuple[int, int]] = set()
                     for uk, rcs in tracked_by_key.items():
                         rcs.sort(key=lambda r_c: (self.board[r_c].star, len(self.board[r_c].items)), reverse=True)
                         eog_list = eog_by_key.get(uk)
                         for rc in rcs:
                             if eog_list:
                                 matched_eu = eog_list.pop(0)
+                                assigned_by_key[uk] = assigned_by_key.get(uk, 0) + 1
+                                verified_matched_hexes.add(rc)
                                 eu_star = int(matched_eu["star"])
                                 star_mut_ts = self._unit_star_mutated_ts.get(rc, 0.0)
                                 if eu_star >= self.board[rc].star or eog_ts > star_mut_ts:
@@ -1221,11 +1280,11 @@ class TFTGameStateTracker:
                                     self.board[rc].items = list(matched_eu["items"])
                                     if eog_mtime is not None and eog_ts > item_mut_ts:
                                         self._unit_item_mutated_ts.pop(rc, None)
+                                self._set_last_known_hex(uk, rc, self.board[rc].star, ts=now_anchor_ts)
                             elif has_fresh_eog:
-                                # Fresh EoG has ZERO remaining copies of uk -> demote so its hex re-solves cleanly!
+                                # Fresh EoG has ZERO remaining copies of uk -> demote so its hex re-solves cleanly
+                                # (retain _last_known_hex_by_key for ~45s so temporary single-tick EoG mismatch recovers!)
                                 self.board[rc].identity_verified = False
-                                if self._last_known_hex_by_key.get(uk) == rc:
-                                    self._last_known_hex_by_key.pop(uk, None)
 
                     rem_eog: List[Dict[str, Any]] = []
                     for ek_list in eog_by_key.values():
@@ -1250,7 +1309,7 @@ class TFTGameStateTracker:
                         is_f = _is_front(ek, eu.get("items"))
                         is_row_match = (row <= 1 and is_f) or (row >= 2 and not is_f)
                         is_hard_illegal = (row == 0 and not is_f) or (row == 3 and is_f)
-                        # Row-role STRICTLY DOMINATES visual item count (115-150 swing vs capped 44 item swing)
+                        # Row-role STRICTLY DOMINATES visual item + star count (115-150 swing vs capped 84 swing)
                         if is_row_match:
                             score += 60.0
                         elif is_hard_illegal:
@@ -1260,6 +1319,15 @@ class TFTGameStateTracker:
 
                         if is_row_match and self._last_known_hex_by_key.get(ek) == rc:
                             score += 35.0
+
+                        # Star-level match bonus for previously tracked units (disambiguates 2★/3★ Ziggs/Annie/Taric vs 1★!)
+                        prev_u_sc = self.board.get(rc)
+                        if prev_u_sc is not None and prev_u_sc.key and prev_u_sc.key != "unknown":
+                            eu_st = int(eu["star"])
+                            if prev_u_sc.star == eu_st and prev_u_sc.star >= 2:
+                                score += 22.0
+                            elif prev_u_sc.star >= 2 and eu_st == 1:
+                                score -= 18.0
 
                         if hex_item_counts is not None and rc in hex_item_counts:
                             vis_cnt = int(hex_item_counts[rc])
@@ -1286,6 +1354,24 @@ class TFTGameStateTracker:
                     ]
                     need_hexes_initial: List[Tuple[int, int]] = list(unverified_hexes) + list(unmapped_hexes)
                     rem_eog_initial: List[Dict[str, Any]] = list(rem_eog)
+                    unmapped_hex_set: set[Tuple[int, int]] = set(unmapped_hexes)
+
+                    # Precompute singleton (band, star) & key multiplicities for safe post-combat disambiguation
+                    eog_rem_key_counts: Dict[str, int] = {}
+                    eog_rem_band_star_counts: Dict[Tuple[str, int], int] = {}
+                    for eu_c in rem_eog_initial:
+                        ek_c = eu_c["key"]
+                        eog_rem_key_counts[ek_c] = eog_rem_key_counts.get(ek_c, 0) + 1
+                        b_c = "front" if _is_front(ek_c, eu_c.get("items")) else "back"
+                        st_c = int(eu_c["star"])
+                        eog_rem_band_star_counts[(b_c, st_c)] = eog_rem_band_star_counts.get((b_c, st_c), 0) + 1
+
+                    need_band_star_counts: Dict[Tuple[str, int], int] = {}
+                    for rc_c in need_hexes_initial:
+                        pu_c = self.board.get(rc_c)
+                        if pu_c is not None and pu_c.key and pu_c.key != "unknown":
+                            b_rc = "front" if rc_c[0] <= 1 else "back"
+                            need_band_star_counts[(b_rc, pu_c.star)] = need_band_star_counts.get((b_rc, pu_c.star), 0) + 1
 
                     score_matrix: Dict[Tuple[Tuple[int, int], int], float] = {}
                     for rc in need_hexes_initial:
@@ -1300,6 +1386,7 @@ class TFTGameStateTracker:
                     )
 
                     matched_hexes: set[Tuple[int, int]] = set()
+                    assigned_in_hungarian_keys: set[str] = set()
                     is_one_to_one = (len(need_hexes_initial) == 1 and len(rem_eog_initial) == 1)
 
                     for hi, best_j in matched_pairs:
@@ -1327,6 +1414,25 @@ class TFTGameStateTracker:
                             or (beats_second_eu and not other_rc_scores and best_sc >= 20.0)
                             or (beats_second_rc and not other_eu_scores and best_sc >= 20.0)
                         )
+                        prev_u = self.board.get(best_rc)
+                        band_eu = "front" if is_f_eu else "back"
+                        eu_star_int = int(eu["star"])
+                        is_singleton_band_star = bool(
+                            eu_star_int >= 2
+                            and eog_rem_band_star_counts.get((band_eu, eu_star_int), 0) == 1
+                            and prev_u is not None
+                            and prev_u.key
+                            and prev_u.key != "unknown"
+                            and prev_u.star == eu_star_int
+                            and need_band_star_counts.get((band_eu, eu_star_int), 0) == 1
+                        )
+                        is_singleton_key_precombat = bool(
+                            eog_rem_key_counts.get(eu["key"], 0) == 1
+                            and prev_u is not None
+                            and prev_u.key == eu["key"]
+                            and prev_u.star == eu_star_int
+                            and self._last_known_hex_by_key.get(eu["key"]) == best_rc
+                        )
                         # Hard Verification Gate: a cross-row mismatch MUST NEVER receive identity_verified=True!
                         verified = bool(
                             is_row_match
@@ -1334,9 +1440,10 @@ class TFTGameStateTracker:
                                 (is_one_to_one and best_sc >= 20.0)
                                 or (self._last_known_hex_by_key.get(eu["key"]) == best_rc and best_sc >= 20.0)
                                 or (has_distinct_margin and best_sc >= 20.0)
+                                or (is_singleton_band_star and best_sc >= 20.0)
+                                or (is_singleton_key_precombat and best_sc >= 20.0)
                             )
                         )
-                        prev_u = self.board.get(best_rc)
                         item_mut_ts = self._unit_item_mutated_ts.get(best_rc, 0.0)
                         keep_local_items = (
                             prev_u is not None
@@ -1350,25 +1457,78 @@ class TFTGameStateTracker:
                         new_items = list(prev_u.items) if keep_local_items else list(eu["items"])
                         self.board[best_rc] = TrackedUnit(
                             key=eu["key"],
-                            star=eu["star"],
+                            star=eu_star_int,
                             items=new_items,
                             identity_verified=verified,
                         )
+                        assigned_by_key[eu["key"]] = assigned_by_key.get(eu["key"], 0) + 1
+                        assigned_in_hungarian_keys.add(eu["key"])
                         if verified:
-                            self._last_known_hex_by_key[eu["key"]] = best_rc
-                        elif self._last_known_hex_by_key.get(eu["key"]) == best_rc:
-                            self._last_known_hex_by_key.pop(eu["key"], None)
+                            # Clear any stale anchor of a DIFFERENT champion previously pointing to this verified hex
+                            for other_k in [
+                                k_o for k_o, rc_o in self._last_known_hex_by_key.items()
+                                if rc_o == best_rc and k_o != eu["key"]
+                            ]:
+                                self._clear_last_known_hex(other_k, only_if_rc=best_rc)
+                            self._set_last_known_hex(eu["key"], best_rc, eu_star_int, ts=now_anchor_ts)
 
+                    unmatched_unknown_hexes: List[Tuple[int, int]] = []
                     for rc in need_hexes_initial:
                         if rc in matched_hexes:
                             continue
                         if rc not in self.board:
                             self.board[rc] = TrackedUnit(key="unknown", star=1, items=[], identity_verified=False)
+                            unmatched_unknown_hexes.append(rc)
                         else:
                             old_k = self.board[rc].key
-                            self.board[rc].identity_verified = False
-                            if old_k and self._last_known_hex_by_key.get(old_k) == rc:
-                                self._last_known_hex_by_key.pop(old_k, None)
+                            exceeds_eog = bool(
+                                old_k
+                                and old_k != "unknown"
+                                and eog_total_count > 0
+                                and (has_fresh_eog or old_k in assigned_in_hungarian_keys)
+                                and assigned_by_key.get(old_k, 0) >= eog_total_by_key.get(old_k, 0)
+                            )
+                            if exceeds_eog:
+                                # Stop duplicate clones (e.g. cloned Zac / Ashe 3★ / Syndra 3★ + items on old hexes!)
+                                self.board[rc] = TrackedUnit(key="unknown", star=1, items=[], identity_verified=False)
+                                self._unit_item_mutated_ts.pop(rc, None)
+                                self._unit_star_mutated_ts.pop(rc, None)
+                                unmatched_unknown_hexes.append(rc)
+                            else:
+                                self.board[rc].identity_verified = False
+                                if old_k == "unknown":
+                                    unmatched_unknown_hexes.append(rc)
+
+                    # Prune excess unmatched 'unknown' summon blobs (Tibbers, Zac blobs, Yorick ghouls) under fresh EoG
+                    board_cap = max(eog_total_count, self.level)
+                    if has_fresh_eog and len(self.board) > board_cap:
+                        excess_board = len(self.board) - board_cap
+                        prune_cands = [
+                            rc for rc in unmatched_unknown_hexes
+                            if rc in self.board and self.board[rc].key == "unknown"
+                        ]
+                        if len(prune_cands) < excess_board:
+                            seen_p = set(prune_cands)
+                            for rc_u, u_u in self.board.items():
+                                if (
+                                    rc_u not in seen_p
+                                    and rc_u not in matched_hexes
+                                    and rc_u not in verified_matched_hexes
+                                    and u_u.key == "unknown"
+                                ):
+                                    prune_cands.append(rc_u)
+                                    seen_p.add(rc_u)
+                        prune_cands.sort(
+                            key=lambda rc_p: (
+                                0 if rc_p in unmapped_hex_set else 1,
+                                0 if rc_p[0] <= 1 else 1,
+                                -self.board[rc_p].missing_ticks,
+                            )
+                        )
+                        for rc_p in prune_cands[:excess_board]:
+                            self.board.pop(rc_p, None)
+                            self._unit_item_mutated_ts.pop(rc_p, None)
+                            self._unit_star_mutated_ts.pop(rc_p, None)
                 self._recount_equipped()
                 self._touch_domain("board", ts=capture_ts, local=False)
 

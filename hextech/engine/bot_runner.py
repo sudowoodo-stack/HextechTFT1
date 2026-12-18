@@ -300,6 +300,7 @@ class BotRunner(QObject):
         self._orb_vfx_suppress_until: float = 0.0
         self._orb_fail_counts: Dict[Tuple[int, int], int] = {}
         self._orb_pending_confirm: bool = False
+        self._orb_fast_yield_ts: deque = deque()
         self._orb_click_counts: Dict[Tuple[int, int], int] = {}
         self._orb_suppress_until: Dict[Tuple[int, int], float] = {}
         self._orb_blacklist: List[Tuple[int, int]] = []
@@ -441,6 +442,7 @@ class BotRunner(QObject):
             self._orb_vfx_suppress_until = 0.0
             self._orb_fail_counts.clear()
             self._orb_pending_confirm = False
+            self._orb_fast_yield_ts.clear()
             self._orb_click_counts.clear()
             self._orb_suppress_until.clear()
             self._orb_blacklist.clear()
@@ -1359,6 +1361,8 @@ class BotRunner(QObject):
             self.emit_log("🛡️ Đã BẬT Safe Co-Pilot Mode: khóa cứng 100% chuột/phím tự động (Shadow HUD chỉ vẽ mũi tên gợi ý).")
         else:
             getattr(self.controller, "clear_abort", lambda: None)()
+            if self.cfg.auto_orb_pickup:
+                self.orb_pickup_enabled = True
             self.emit_log("⚠️ Đã TẮT Safe Co-Pilot Mode: mở khóa các phím Auto & Computer-Use Agent. Lưu ý rủi ro điều khoản Riot.")
         self.cfg.save()
         self.register_hotkeys()
@@ -1429,10 +1433,40 @@ class BotRunner(QObject):
         rx, ry, rw, rh = int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3])
         return rw > 0 and rh > 0 and (rx <= mx <= rx + rw) and (ry <= my <= ry + rh)
 
+    @staticmethod
+    def _post_combat_orb_suppress_s(stage: str) -> float:
+        """Shorter post-combat orb VFX suppression: 0.35s after Stage 1 PvE & X-7 creep rounds, 0.75s after PvP."""
+        st_pair = parse_stage(str(stage or ""))
+        if st_pair is not None:
+            s_num, r_num = st_pair
+            if (s_num == 1 and r_num in (2, 3, 4)) or (s_num >= 2 and r_num == 7):
+                return 0.35
+        st_clean = str(stage or "").strip()
+        if st_clean in ("1-2", "1-3", "1-4") or st_clean.endswith("-7"):
+            return 0.35
+        return 0.75
+
+    @staticmethod
+    def _format_aug_name_with_raw(matched_name: str, raw_title: str) -> str:
+        """Format matched augment name alongside raw OCR title when they differ (for transparent debugging)."""
+        m = " ".join(str(matched_name or "").strip().split())
+        r = " ".join(str(raw_title or "").strip().split())
+        if not m:
+            return r
+        if not r:
+            return m
+        if m.lower() == r.lower():
+            return m
+        return f"{m} (OCR: '{r}')"
+
     def _is_pve_planning_idle_monsters(self) -> bool:
         """Return True on Stage 1-x or X-7 when TFT.log confirms planning (PvE creeps idle on board with red HP bars)."""
-        st = str(self.state.stage or "")
-        return self.event_stream.phase == "planning" and (st.startswith("1-") or st.endswith("-7"))
+        st = str(self.state.stage or "").strip()
+        log_planning = (
+            self.event_stream.phase == "planning"
+            or (self.live_pool.phase == "planning" and self.event_stream.phase != "combat")
+        )
+        return log_planning and (st.startswith("1-") or st.endswith("-7"))
 
     # ---- Global Hotkeys (Foreground-Scoped in DND Mode & Non-Blocking Hook Dispatch) ----
     def _guarded_hotkey(
@@ -1603,6 +1637,7 @@ class BotRunner(QObject):
                     self._ensure_autoplay_targets()
                     self.agent_autoplay_enabled = True
                     self.agent_executor.shadow_only = False
+                    self.orb_pickup_enabled = True
                     log_msg = (
                         f"▶️ Đã BẬT Autoplay Computer-Use (26 thao tác • {len(self.target_champs)} tướng mục tiêu). "
                         "Click vào cửa sổ TFT để Agent bắt đầu!"
@@ -1748,19 +1783,21 @@ class BotRunner(QObject):
             self.emit_log("⏹️ Đã TẮT Shadow Agent HUD.")
         self._emit_status()
 
-    def toggle_agent_autoplay(self) -> None:
+    def toggle_agent_autoplay(self, enabled: Optional[bool] = None) -> None:
         if self.safe_mode:
             self.agent_autoplay_enabled = False
+            self.orb_pickup_enabled = False
             self.agent_executor.shadow_only = True
             self.emit_log("🛡️ Safe Co-Pilot đang BẬT — Agent chỉ chạy chế độ Shadow Dry-Run (0 click). Tắt Safe Mode nếu muốn chạy Auto Agent.")
             self._emit_status()
             return
-        self.agent_autoplay_enabled = not self.agent_autoplay_enabled
+        self.agent_autoplay_enabled = (not self.agent_autoplay_enabled) if enabled is None else bool(enabled)
         self.cfg.agent_autoplay_enabled = False  # Never auto-arm live clicks on cold restart!
         self.agent_executor.shadow_only = not self.agent_autoplay_enabled
         if self.agent_autoplay_enabled:
             getattr(self.controller, "clear_abort", lambda: None)()
             self.auto_running = True
+            self.orb_pickup_enabled = True
             self._ensure_autoplay_targets()
             self.emit_log("🤖 Đã BẬT Computer-Use Auto Agent (26 thao tác, xác minh sau hành động & Anti-Loop 5s).")
         else:
@@ -1998,7 +2035,7 @@ class BotRunner(QObject):
             self._last_seen_human_drag_ts = es_drag_ts
             return
         bot_drag_end = float(getattr(self.controller, "last_bot_drag_end_ts", 0.0) or 0.0)
-        if abs(es_drag_ts - bot_drag_end) <= 1.2:
+        if abs(es_drag_ts - bot_drag_end) <= 2.6:
             self._last_seen_human_drag_ts = es_drag_ts
             return
         self._last_seen_human_drag_ts = es_drag_ts
@@ -2092,8 +2129,9 @@ class BotRunner(QObject):
                     elif ph == "planning":
                         if prev_ph == "combat":
                             self._last_combat_exit_ts = now
+                            orb_supp_s = self._post_combat_orb_suppress_s(self.state.stage)
                             with self._orb_lock:
-                                self._orb_vfx_suppress_until = max(self._orb_vfx_suppress_until, now + 2.0)
+                                self._orb_vfx_suppress_until = max(self._orb_vfx_suppress_until, now + orb_supp_s)
                                 self._orb_prev_frame = []
                                 self._latest_orbs_xy = []
                                 self._orb_pending_confirm = False
@@ -2160,7 +2198,7 @@ class BotRunner(QObject):
                     ck = str(d.get("champ_key") or "")
                     star = int(d.get("star") or 2)
                     with self._orb_lock:
-                        self._orb_vfx_suppress_until = max(self._orb_vfx_suppress_until, now + 2.2)
+                        self._orb_vfx_suppress_until = max(self._orb_vfx_suppress_until, now + 1.2)
                         self._orb_prev_frame = []
                         self._latest_orbs_xy = []
                         self._orb_pending_confirm = False
@@ -2239,7 +2277,10 @@ class BotRunner(QObject):
                         p_conf = float(picked_card.get("confidence", 0.0) or 0.0)
                         if (p_name or p_api) and p_conf >= 0.55:
                             self.state.add_augment(p_name or p_api, canonical_key=p_api)
-                            self.emit_log(f"⚡ [Tự nhận diện Lõi đã chọn] {p_name or p_api}")
+                            p_raw = str(picked_card.get("raw_title") or "").strip()
+                            self.emit_log(
+                                f"⚡ [Tự nhận diện Lõi đã chọn] {self._format_aug_name_with_raw(p_name or p_api, p_raw)}"
+                            )
                     self._clear_augment_state(force_emit=True)
             self._check_human_manual_drag_invalidation()
 
@@ -2518,6 +2559,13 @@ class BotRunner(QObject):
             r_rect = sc_card.get("reroll_rect") or wc_card.get("reroll_rect")
             r_pt = sc_card.get("reroll_pt") or wc_card.get("reroll_pt") or (0, 0)
             enriched = dict(ch)
+            raw_t_c = str(
+                ch.get("raw_title")
+                or sc_card.get("raw_title")
+                or (titles[idx_c] if 0 <= idx_c < len(titles) else "")
+                or ""
+            ).strip()
+            enriched["raw_title"] = raw_t_c
             enriched["card_rect"] = [int(v) for v in c_rect]
             enriched["title_rect"] = [int(v) for v in t_rect]
             if isinstance(r_rect, (list, tuple)) and len(r_rect) >= 4:
@@ -2531,6 +2579,7 @@ class BotRunner(QObject):
             "gold": int(aug_res.get("gold", self.state.gold)),
             "picked_augments": list(aug_res.get("picked_augments") or []),
             "comp_title": str(aug_res.get("comp_title") or ""),
+            "modal_lang": str(aug_res.get("modal_lang") or ""),
             "best_idx": int(aug_res.get("best_idx", 0)),
             "reroll_indices": [int(i) for i in (aug_res.get("reroll_indices") or [])],
             "recommended_action": str(aug_res.get("recommended_action") or "pick"),
@@ -2590,7 +2639,8 @@ class BotRunner(QObject):
         if emit_payload is not None:
             self.augment_hud_signal.emit(emit_payload)
             c_summary = " | ".join(
-                f"{int(ch['index']) + 1}) [{ch['tier']} {int(round(ch['score']))}đ] {ch['name']}"
+                f"{int(ch['index']) + 1}) [{ch['tier']} {int(round(ch['score']))}đ] "
+                f"{self._format_aug_name_with_raw(str(ch.get('name') or ''), str(ch.get('raw_title') or ''))}"
                 for ch in enriched_choices
             )
             if emit_payload["recommended_action"] == "reroll" and emit_payload["reroll_indices"]:
@@ -2598,7 +2648,11 @@ class BotRunner(QObject):
                 rec_str = f"↻ ĐỔI Ô #{r_idx + 1} (dự phòng #{emit_payload['best_idx'] + 1})"
             else:
                 best_ch = next((c for c in enriched_choices if c["index"] == emit_payload["best_idx"]), enriched_choices[0])
-                rec_str = f"★ CHỌN #{emit_payload['best_idx'] + 1} ({best_ch['name']})"
+                best_disp = self._format_aug_name_with_raw(
+                    str(best_ch.get("name") or ""),
+                    str(best_ch.get("raw_title") or ""),
+                )
+                rec_str = f"★ CHỌN #{emit_payload['best_idx'] + 1} ({best_disp})"
             self.emit_log(f"✨ Cố vấn 3 Lõi ({emit_payload['stage']}): {c_summary} → {rec_str}")
         return True
 
@@ -3195,6 +3249,7 @@ class BotRunner(QObject):
                 self._orb_blacklist.clear()
                 self._orb_prev_frame = []
                 self._orb_pending_confirm = False
+                self._orb_fast_yield_ts.clear()
                 self._last_orb_target_xy = None
                 if was_nonempty:
                     self._round_timer_s = None
@@ -3278,7 +3333,7 @@ class BotRunner(QObject):
             is_car_ret = bool(_ret_attr() if callable(_ret_attr) else _ret_attr)
             enc_zoom_active = now < float(getattr(self.event_stream, "encounter_zoom_until", 0.0) or 0.0)
             star_up_ts_es = float(getattr(self.event_stream, "last_star_up_ts", 0.0) or 0.0)
-            star_up_vfx_active = star_up_ts_es > 0.0 and now < (star_up_ts_es + 2.2)
+            star_up_vfx_active = star_up_ts_es > 0.0 and now < (star_up_ts_es + 1.2)
             st_orb = str(self.state.stage or "").strip()
             pvp_portal_window = bool(
                 self._round_timer_s is not None
@@ -3491,6 +3546,15 @@ class BotRunner(QObject):
             step_guide_snap = self._refresh_step_guide(comp_snap=comp_snap, targets_snap=targets_snap)
         item_cd_locs_fn = getattr(self.agent_executor, "get_item_cooldown_locs", None)
         item_cd_locs = item_cd_locs_fn() if callable(item_cd_locs_fn) else set()
+        shop_cd_slots: Any = set()
+        if hasattr(self.agent_executor, "get_shop_cooldown_slots"):
+            shop_cd_fn = getattr(self.agent_executor, "get_shop_cooldown_slots", None)
+            if callable(shop_cd_fn):
+                try:
+                    raw_shop_cd = shop_cd_fn()
+                    shop_cd_slots = raw_shop_cd if raw_shop_cd is not None else set()
+                except TypeError:
+                    shop_cd_slots = set()
         aug_cards = list(aug_scan.get("cards") or [])[:3] or None
         aug_tiers: Optional[List[str]] = None
         aug_reroll_avail: Optional[List[bool]] = None
@@ -3538,6 +3602,7 @@ class BotRunner(QObject):
             comp_item_plan=item_plan_snap,
             step_guide=step_guide_snap,
             item_cooldown_locs=item_cd_locs,
+            shop_cooldown_slots=shop_cd_slots,
             swap_cooldown_champs=swap_cd_champs,
             swap_cooldowns=swap_cd_pairs,
             round_swaps_done=self._round_swaps_done,
@@ -3926,7 +3991,7 @@ class BotRunner(QObject):
                                 shop_hud_visible = ShopTemplateScanner.is_shop_hud_visible(xp_b, rl_b)
 
                             # Fresh live Shop + Sell-Banner + Shop-Lock scan before planning (only when Shop HUD visible!)
-                            sell_banner_active = not shop_hud_visible
+                            sell_banner_active = False
                             if shop_hud_visible:
                                 cap_ts_shop_a = time.time()
                                 shop_bgr = grab_region_bgr(shop_rect, reject_black=True)
@@ -3993,9 +4058,56 @@ class BotRunner(QObject):
                             )
                             with self._orb_lock:
                                 orb_pending_a = bool(self._orb_pending_confirm and not orbs_now_a)
-                            if orb_pending_a:
-                                # Re-scan in 0.20s so real orbs confirm on Frame 2 (~200ms) while 1-frame VFX flashes drop!
-                                last_agent_step_ts = min(last_agent_step_ts, time.time() - step_interval + 0.20)
+                            if orb_pending_a and phase == "planning":
+                                with self._modal_lock:
+                                    modal_blocks_orb_a = bool(
+                                        self._latest_aug_titles
+                                        or self._latest_armory_items
+                                        or time.time() < self._anvil_opened_until
+                                    )
+                                aug_open_orb_a = bool(getattr(self.event_stream, "augment_modal_open", False))
+                                can_fast_yield = False
+                                if not modal_blocks_orb_a and not aug_open_orb_a:
+                                    now_fy = time.time()
+                                    with self._orb_lock:
+                                        while self._orb_fast_yield_ts and (now_fy - self._orb_fast_yield_ts[0]) > 3.0:
+                                            self._orb_fast_yield_ts.popleft()
+                                        if len(self._orb_fast_yield_ts) < 2:
+                                            self._orb_fast_yield_ts.append(now_fy)
+                                            can_fast_yield = True
+                                if can_fast_yield:
+                                    # Brief 0.18s interruptible yield so Frame 2 confirms real orbs in <0.25s before buy/roll/deploy starves it!
+                                    if self._stop_event.wait(0.18):
+                                        break
+                                    if self.safe_mode or not (self.auto_running and self.agent_autoplay_enabled):
+                                        continue
+                                    self._process_log_events()
+                                    phase_re = self._compute_active_phase()
+                                    if phase_re == "carousel":
+                                        continue
+                                    phase = phase_re
+                                    with self._modal_lock:
+                                        modal_blocks_re = bool(
+                                            self._latest_aug_titles
+                                            or self._latest_armory_items
+                                            or time.time() < self._anvil_opened_until
+                                        )
+                                    if (
+                                        phase == "planning"
+                                        and not modal_blocks_re
+                                        and not bool(getattr(self.event_stream, "augment_modal_open", False))
+                                    ):
+                                        orbs_now_a, _ = self._scan_live_orbs_now(
+                                            win,
+                                            phase,
+                                            shop_hud_visible=shop_hud_visible,
+                                            sell_banner_active=sell_banner_active,
+                                        )
+                                        with self._orb_lock:
+                                            orb_pending_a = bool(self._orb_pending_confirm and not orbs_now_a)
+                                if orb_pending_a:
+                                    # Still pending (cap hit or transient flash): schedule fast retry without stalling!
+                                    last_agent_step_ts = min(last_agent_step_ts, time.time() - step_interval + 0.20)
 
                             # Synchronous <1.5ms 10-slot Item-Bench scan right before planning so craft/equip NEVER sees stale slots!
                             with self._modal_lock:
@@ -4027,7 +4139,8 @@ class BotRunner(QObject):
                                 ActionType.OPEN_ANVIL,
                                 ActionType.PICK_ARMORY,
                             )
-                            _item_cooldown_skip_actions = (
+                            _cooldown_skip_actions = (
+                                ActionType.BUY_SHOP,
                                 ActionType.EQUIP_ITEM,
                                 ActionType.CRAFT_BIS_PAIR,
                                 ActionType.USE_MAGNETIC_REMOVER,
@@ -4042,6 +4155,7 @@ class BotRunner(QObject):
                                 last_agent_step_ts = time.time() - step_interval + 0.25
 
                             # Iterate non-cooldown candidates; if one hits blocked_invariant, try next cleanly
+                            executed_any_a = False
                             for chosen in planned:
                                 if self.agent_executor.is_in_cooldown(chosen.signature):
                                     continue
@@ -4057,8 +4171,8 @@ class BotRunner(QObject):
                                         cur_board_len = len(self.state.board)
                                     if cur_board_len == 0 and (time.time() - self._last_combat_exit_ts) < 2.5:
                                         continue
-                                # Block shop/XP/roll actions while UE 5.7 "Sell for Xg" banner replaces the shop!
-                                if sell_banner_active and chosen.action_type in (
+                                # Block shop/XP/roll actions while UE 5.7 "Sell for Xg" banner replaces the shop or Shop HUD is hidden!
+                                if (sell_banner_active or not shop_hud_visible) and chosen.action_type in (
                                     ActionType.BUY_SHOP, ActionType.ROLL_SHOP, ActionType.BUY_XP
                                 ):
                                     continue
@@ -4106,6 +4220,21 @@ class BotRunner(QObject):
 
                                 if res.status == "executed":
                                     at = chosen.action_type
+                                    aug_exec_suffix = ""
+                                    if at in (ActionType.PICK_AUGMENT, ActionType.REROLL_AUGMENT):
+                                        aug_m_name = str(chosen.params.get("name") or "").strip()
+                                        aug_raw_t = str(chosen.params.get("raw_title") or "").strip()
+                                        if not aug_raw_t:
+                                            aug_idx_p = int(chosen.params.get("index", -1))
+                                            with self._modal_lock:
+                                                if 0 <= aug_idx_p < len(self._latest_aug_titles):
+                                                    aug_raw_t = str(self._latest_aug_titles[aug_idx_p] or "").strip()
+                                        disp_aug = self._format_aug_name_with_raw(aug_m_name, aug_raw_t)
+                                        if disp_aug and (
+                                            (aug_raw_t and aug_raw_t.lower() != aug_m_name.lower())
+                                            or (aug_m_name and aug_m_name not in str(chosen.label or ""))
+                                        ):
+                                            aug_exec_suffix = f" [{disp_aug}]"
                                     if at == ActionType.BUY_SHOP:
                                         ck = buy_credit_ck or normalize_champ_key(str(chosen.params.get("champ_key") or ""))
                                         if ck:
@@ -4261,7 +4390,8 @@ class BotRunner(QObject):
                                     if at in _item_settle_actions:
                                         time.sleep(0.18)
                                         self._refresh_items_after_orb_pickup(win)
-                                    self.emit_log(f"🤖 [Agent {res.latency_ms}ms] {chosen.label} — {res.detail}")
+                                    self.emit_log(f"🤖 [Agent {res.latency_ms}ms] {chosen.label}{aug_exec_suffix} — {res.detail}")
+                                    executed_any_a = True
                                     break
                                 elif res.status == "blocked_invariant":
                                     if buy_credit_ck:
@@ -4307,7 +4437,7 @@ class BotRunner(QObject):
                                         time.sleep(0.18)
                                         self._refresh_items_after_orb_pickup(win)
                                     self.emit_log(f"⚠️ [Agent] {chosen.label}: {res.detail}")
-                                    if res.status == "cooldown" and chosen.action_type in _item_cooldown_skip_actions:
+                                    if res.status == "cooldown" and chosen.action_type in _cooldown_skip_actions:
                                         continue
                                     break
                                 elif res.status == "blocked_user_busy":
@@ -4319,6 +4449,16 @@ class BotRunner(QObject):
                                     if buy_credit_ck:
                                         self._reclaim_unused_buy_credit(buy_credit_ck, buy_credit_ts)
                                     break
+
+                            if not executed_any_a and phase == "planning":
+                                with self._orb_lock:
+                                    supp_u = self._orb_vfx_suppress_until
+                                now_post = time.time()
+                                if 0.0 < (supp_u - now_post) <= 1.25:
+                                    last_agent_step_ts = min(
+                                        last_agent_step_ts,
+                                        supp_u - step_interval + 0.05,
+                                    )
 
                     # Mode B: Prioritized Orb Pickup FIRST (before Shop Buy & Roll when Xả Vàng is OFF)
                     if (
@@ -4903,9 +5043,10 @@ class BotRunner(QObject):
                                                 self._last_combat_exit_ts = exit_now
                                                 self._round_timer_s = None
                                                 self._round_timer_ts = 0.0
+                                                orb_supp_v = self._post_combat_orb_suppress_s(self.state.stage)
                                                 with self._orb_lock:
                                                     self._orb_vfx_suppress_until = max(
-                                                        self._orb_vfx_suppress_until, exit_now + 2.0
+                                                        self._orb_vfx_suppress_until, exit_now + orb_supp_v
                                                     )
                                                     self._orb_prev_frame = []
                                                     self._latest_orbs_xy = []
@@ -5342,6 +5483,7 @@ class BotRunner(QObject):
                                 self.auto_running = True
                                 self.agent_autoplay_enabled = True
                                 self.agent_executor.shadow_only = False
+                                self.orb_pickup_enabled = True
                                 self.emit_log("🚀 Vào trận đấu — Tự động bật Autoplay Agent (26 thao tác)!")
                                 self._emit_status()
                             last_phase = phase

@@ -3252,6 +3252,252 @@ def test_tier_s_metatft_build_path_and_ui_suite(db: MetaTFTDatabase) -> None:
     )
 
 
+def test_live_top1_match_6_bugs_regression_suite(db: MetaTFTDatabase) -> None:
+    """Section 16: Regression suite for all 6 live Top-1 match bugs + CRITICAL #1 bridge Buy->Sell fix."""
+    import time as _t
+    import numpy as np
+    import cv2
+    from hextech.agent.actions import ActionInvariantValidator, ActionType, AgentAction
+    from hextech.agent.closed_loop import ClosedLoopExecutor
+    from hextech.agent.fsm_planner import TacticalFSMPlanner
+    from hextech.agent.som_grounder import SetOfMarksGrounder
+    from hextech.engine.bot_runner import BotRunner
+    from hextech.engine.build_path import StageGuidePlanner
+    from hextech.engine.controller import TFTActionController
+    from hextech.engine.game_state import TFTGameStateTracker, TrackedUnit
+    from hextech.engine.planners import (
+        AugmentAdvisor,
+        AugmentContext,
+        ItemCraftPlanner,
+        is_board_stabilized,
+    )
+    from hextech.vision.auto_roi import TFTAutoROI
+    from hextech.vision.scanners import BoardVisionScanner
+
+    c_ashe, c_jax, c_qiyana = db.comps[:3]
+    sgp = StageGuidePlanner(db)
+    ip = ItemCraftPlanner(db)
+    adv_aug = AugmentAdvisor(db)
+    fsm = TacticalFSMPlanner(db, ip, adv_aug)
+    roi = TFTAutoROI()
+    win = roi.compute_rois(0, 0, 1920, 1200)
+    win.update({"found": True, "left": 0, "top": 0, "width": 1920, "height": 1200})
+
+    # ---- 1) Bug 1 + CRITICAL #1: Zac/Evelynn Bridge Window, 1-Copy Cap, Zero Buy->Sell Loop & Shop Cooldown ----
+    # 431000 at Stage 3-2 (before Zac min_stage 3-5): must emit ZERO Zac bridge buys
+    g_32 = sgp.build_step_guide(
+        c_ashe,
+        {"stage": "3-2", "level": 6, "hp": 91, "gold": 54, "unlocked_champs": ["ashe"], "board": {"0,3": {"key": "taric", "star": 2}, "1,0": {"key": "annie", "star": 2}}, "bench": {}},
+    )
+    assert g_32 is not None and not ({"gragas", "olaf", "braum"} & set(g_32.unlock_bridge_champs)), (
+        f"Zac bridges leaked before Stage 3-5: {g_32.unlock_bridge_champs}"
+    )
+
+    # CRITICAL #1: 431010 Evelynn Stage 2-1 with {qiyana, gragas, kennen} on board + neeko on bench at 19g
+    # Must NOT sell neeko for 20g interest (Buy->Sell loop!), must NOT buy a 2nd neeko or lillia!
+    st_ev = TFTGameStateTracker()
+    st_ev.update_hud(stage="2-1", level=4, gold=19, hp=100, in_combat=False, shop=["neeko", "samira", "gnar", "kayn", "varus"])
+    st_ev.board[(0, 0)] = TrackedUnit(key="qiyana", star=1, identity_verified=True)
+    st_ev.board[(0, 3)] = TrackedUnit(key="gragas", star=1, identity_verified=True)
+    st_ev.board[(0, 2)] = TrackedUnit(key="kennen", star=1, identity_verified=True)
+    st_ev.bench[0] = TrackedUnit(key="neeko", star=1, identity_verified=True)
+    g_ev = sgp.build_step_guide(c_qiyana, st_ev.to_dict())
+    assert g_ev is not None and "neeko" in g_ev.unlock_bridge_champs and "neeko" not in g_ev.retire_units, (
+        f"CRITICAL #1 regression: owned Evelynn bridge neeko dropped! bridges={g_ev.unlock_bridge_champs}, retire={g_ev.retire_units}"
+    )
+    assert "samira" not in g_ev.unlock_bridge_champs, f"Unowned bridge samira emitted when deficit==0: {g_ev.unlock_bridge_champs}"
+    acts_ev = fsm.plan(st_ev, win=win, target_champs=c_qiyana.champs, target_comp=c_qiyana, phase="planning", step_guide=g_ev)
+    assert not any(a.action_type == ActionType.SELL_BENCH and a.params.get("champ_key") == "neeko" for a in acts_ev), (
+        f"CRITICAL #1 Buy->Sell loop: FSM tried to sell Evelynn bridge neeko! {acts_ev}"
+    )
+    assert not any(a.action_type == ActionType.BUY_SHOP and a.params.get("champ_key") == "neeko" for a in acts_ev), (
+        f"FSM tried to over-buy owned bridge neeko when deficit==0: {acts_ev}"
+    )
+    assert any(a.action_type == ActionType.DEPLOY_BENCH_TO_BOARD and a.params.get("champ_key") == "neeko" for a in acts_ev), (
+        f"FSM failed to deploy owned Evelynn bridge neeko: {acts_ev}"
+    )
+
+    # 431000 Zac bridge 1-copy cap + surplus 2nd copy cleanup
+    st_zac = TFTGameStateTracker()
+    st_zac.update_hud(stage="3-6", level=6, gold=54, hp=91, in_combat=False, shop=["gragas", "braum", "olaf", "kayn", "varus"])
+    st_zac.unlocked_champs = ["ashe"]
+    st_zac.board[(0, 3)] = TrackedUnit(key="taric", star=2, identity_verified=True)
+    st_zac.board[(1, 0)] = TrackedUnit(key="annie", star=2, identity_verified=True)
+    st_zac.board[(3, 0)] = TrackedUnit(key="ashe", star=2, identity_verified=True)
+    st_zac.board[(3, 1)] = TrackedUnit(key="syndra", star=2, identity_verified=True)
+    st_zac.board[(3, 2)] = TrackedUnit(key="ziggs", star=2, identity_verified=True)
+    st_zac.bench[0] = TrackedUnit(key="gragas", star=1, identity_verified=True)
+    g_zac = sgp.build_step_guide(c_ashe, st_zac.to_dict())
+    assert g_zac is not None and "gragas" in g_zac.unlock_bridge_champs and "braum" not in g_zac.unlock_bridge_champs
+    acts_zac = fsm.plan(st_zac, win=win, target_champs=c_ashe.champs, target_comp=c_ashe, phase="planning", step_guide=g_zac)
+    assert not any(a.action_type == ActionType.BUY_SHOP and a.params.get("champ_key") in ("gragas", "braum", "olaf") for a in acts_zac), (
+        f"Zac bridge spam recurred: {acts_zac}"
+    )
+
+    # Per-slot BUY_SHOP cooldown in ClosedLoopExecutor + FSM skip
+    ctrl_cd = TFTActionController(roi, safe_mode=True, dnd_mode=True)
+    ex_shop = ClosedLoopExecutor(ctrl_cd, SetOfMarksGrounder(), st_zac, shadow_only=True)
+    ex_shop._record_shop_slot_failure((0, "gragas"))
+    cds = ex_shop.get_shop_cooldown_slots()
+    assert (0, "gragas") in cds, f"Shop cooldown not recorded: {cds}"
+    st_cd = TFTGameStateTracker()
+    st_cd.update_hud(stage="3-6", level=6, gold=54, hp=91, in_combat=False, shop=["ashe", "kayn", "varus", "gnar", "sett"])
+    acts_cd = fsm.plan(st_cd, win=win, target_champs=c_ashe.champs, target_comp=c_ashe, phase="planning", shop_cooldown_slots={(0, "ashe")})
+    assert not any(a.action_type == ActionType.BUY_SHOP and a.params.get("slot") == 0 for a in acts_cd), (
+        f"FSM did not skip cooled-down shop slot (0, 'ashe'): {acts_cd}"
+    )
+
+    # ---- 2) Bug 2: Kobuko Unverified Sole Ziggs 2★ Unlock + Stage 2 Ashe Reserve + Stage 6-7 Clone Prune + 431000 Valve ----
+    st_kob_unv = {
+        "stage": "3-5",
+        "level": 6,
+        "hp": 91,
+        "gold": 55,
+        "unlocked_champs": ["ashe"],
+        "board": {
+            "0,3": {"key": "taric", "star": 2, "items": ["gargoylestoneplate", "ionicspark"], "identity_verified": True},
+            "1,0": {"key": "annie", "star": 2, "items": [], "identity_verified": True},
+            "3,1": {"key": "ziggs", "star": 2, "items": [], "identity_verified": False},
+        },
+        "bench": {},
+        "item_bench": [{"slot": 0, "key": "needlesslylargerod"}],
+    }
+    g_ku = sgp.build_step_guide(c_ashe, st_kob_unv)
+    adv_ku = ip.get_item_craft_advice(
+        [{"slot": 0, "key": "needlesslylargerod"}],
+        target_comp=c_ashe,
+        owned_board_champs=["taric", "annie", "ziggs"],
+        board_units=st_kob_unv["board"],
+        stage="3-5",
+        step_guide=g_ku,
+        strict_bis_mode=True,
+    )
+    assert any(a.get("tag") == "MỞ KHÓA" and a.get("champ_key") == "ziggs" and a.get("min_star") == 2 for a in adv_ku), (
+        f"Kobuko unlock missed unverified sole Ziggs 2★: {adv_ku}"
+    )
+    v_kob_ok = ActionInvariantValidator.validate(
+        AgentAction(
+            ActionType.EQUIP_ITEM,
+            params={"slot_idx": 0, "item_key": "needlesslylargerod", "zone": "board", "loc": [3, 1], "champ_key": "ziggs", "unlock_mission": "kobuko_ziggs2_1_item"},
+        ),
+        "planning",
+        st_kob_unv,
+        6,
+    )
+    assert v_kob_ok[0] is True, f"Validator rejected unique Ziggs 2★ Kobuko unlock: {v_kob_ok}"
+    # Normal non-unlock item on same unverified Ziggs MUST still be rejected!
+    v_norm_no = ActionInvariantValidator.validate(
+        AgentAction(
+            ActionType.EQUIP_ITEM,
+            params={"slot_idx": 0, "item_key": "needlesslylargerod", "zone": "board", "loc": [3, 1], "champ_key": "ziggs"},
+        ),
+        "planning",
+        st_kob_unv,
+        6,
+    )
+    assert v_norm_no[0] is False, "Validator allowed normal item on unverified board unit!"
+
+    # Stage 2 Ashe Beach Pop component reserve (hold 2 components instead of slamming on Annie when hp=95 & no Beach Pop deployed yet)
+    st_s2_res = {
+        "stage": "2-2",
+        "level": 4,
+        "hp": 95,
+        "gold": 12,
+        "unlocked_champs": [],
+        "board": {
+            "0,3": {"key": "annie", "star": 1, "items": [], "identity_verified": True},
+            "3,6": {"key": "ziggs", "star": 1, "items": [], "identity_verified": True},
+        },
+        "bench": {},
+    }
+    g_s2r = sgp.build_step_guide(c_ashe, st_s2_res)
+    adv_s2r = ip.get_item_craft_advice(
+        [{"slot": 0, "key": "chainvest"}, {"slot": 1, "key": "negatroncloak"}],
+        target_comp=c_ashe,
+        owned_board_champs=["annie", "ziggs"],
+        board_units=st_s2_res["board"],
+        stage="2-2",
+        hp=95,
+        step_guide=g_s2r,
+        strict_bis_mode=True,
+    )
+    assert not any(a.get("champ_key") == "annie" and a.get("tag") != "GIỮ MẢNH" for a in adv_s2r), (
+        f"Stage 2 slammed items on Annie instead of reserving 2 components for Ashe Beach Pop unlock: {adv_s2r}"
+    )
+
+    # 431000 stabilization valve at Stage 5-1 when lulu not unlocked vs 4-2 when lulu 2★ owned
+    b_aa = {"0,3": {"key": "annie", "star": 3}, "3,0": {"key": "ashe", "star": 3}}
+    assert is_board_stabilized({"board": b_aa, "bench": {}, "stage": "5-1", "level": 7, "hp": 91, "unlocked_champs": ["ashe"]}, c_ashe, db) is True
+    assert is_board_stabilized({"board": {**b_aa, "3,1": {"key": "lulu", "star": 2}}, "bench": {}, "stage": "4-2", "level": 6, "hp": 60, "unlocked_champs": ["ashe", "lulu"]}, c_ashe, db) is False
+
+    # Stage 6-7 duplicate clone / summon blob pruning in sync_live_board_and_bench
+    st_cl = TFTGameStateTracker()
+    st_cl.update_hud(stage="6-5", level=9, gold=20, hp=41)
+    st_cl.board[(3, 0)] = TrackedUnit(key="ashe", star=3, items=["deathblade", "infinityedge"], identity_verified=False)
+    st_cl.board[(3, 1)] = TrackedUnit(key="ashe", star=3, items=["deathblade", "infinityedge"], identity_verified=False)
+    st_cl.board[(0, 3)] = TrackedUnit(key="annie", star=3, items=["gargoylestoneplate"], identity_verified=False)
+    eog_2 = [
+        {"key": "annie", "tier": 3, "items": ["gargoylestoneplate"]},
+        {"key": "ashe", "tier": 3, "items": ["deathblade", "infinityedge"]},
+    ]
+    st_cl.sync_live_board_and_bench(
+        occupied_hexes=[(0, 3), (3, 0), (3, 1)],
+        eog_units=eog_2,
+        occupied_bench_slots=[],
+        frontline_keys={"annie"},
+        hex_item_counts={(0, 3): 1, (3, 0): 2, (3, 1): 0},
+        eog_mtime=_t.time() + 10.0,
+    )
+    ashe_copies = [rc for rc, u in st_cl.board.items() if u.key == "ashe"]
+    assert len(ashe_copies) == 1, f"Duplicate Ashe 3★ clone persisted on board: {st_cl.board}"
+
+    # ---- 3) Bug 3: Bilingual EN/VI Augment Modal Language Lock & Garbage Rejection ----
+    sc_en = adv_aug.score_choices(
+        ["Calculated Loss", "Patient Study", "Caretaker's Favor"],
+        c_ashe,
+        ctx=AugmentContext(stage="2-1"),
+    )
+    assert sc_en.get("modal_lang") == "en", f"Modal lang did not lock to EN: {sc_en.get('modal_lang')}"
+    assert sc_en["choices"][0]["en_name"] == "Calculated Loss" and float(sc_en["choices"][0]["score"]) >= 90.0
+    m_garb = adv_aug.match_augment("V了")
+    assert m_garb[0] is None and m_garb[1] == 0.0, f"OCR garbage hijacked augment match: {m_garb}"
+
+    # ---- 4) Bug 4: Real UE 5.7 Blue '?' Sphere Detection (~3000*sc²) & Safe Orb Pickup Config ----
+    sc = win["scale"]
+    orb_r = win["orb_scan_rect"]
+    arena_o = np.full((orb_r[3], orb_r[2], 3), (42, 48, 52), dtype=np.uint8)
+    # Draw realistic UE 5.7 solid glowing blue '?' orb (r=33px -> area/sc² ≈ 2770) at arena center
+    cv2.circle(arena_o, (420, 260), int(round(33 * sc)), (235, 165, 35), -1)
+    cv2.circle(arena_o, (420, 260), int(round(16 * sc)), (250, 225, 140), -1)
+    orbs_det = BoardVisionScanner.detect_loot_orbs(
+        arena_o, origin_x=orb_r[0], origin_y=orb_r[1], scale=sc, arena_cx=win["width"] / 2.0, arena_top=orb_r[1]
+    )
+    assert len(orbs_det) == 1 and orbs_det[0][2] == "blue", f"Failed to detect real-size UE5 blue '?' orb: {orbs_det}"
+
+    cfg_s = BotConfig()
+    assert cfg_s.safe_copilot_mode is True and cfg_s.dnd_mode is True and cfg_s.auto_orb_pickup is True
+    r_s = BotRunner(cfg_s, db)
+    assert r_s.orb_pickup_enabled is False, "Safe Mode MUST force orb_pickup_enabled=False!"
+    r_s.set_safe_copilot_mode(False)
+    r_s.toggle_agent_autoplay(True)
+    assert r_s.orb_pickup_enabled is True, "Autoplay ON must sync orb_pickup_enabled=True!"
+
+    # ---- 5) Bug 5: Ghost Bench Prune + Safe Mouse Parking (Zero-Teleport) ----
+    st_bn = TFTGameStateTracker()
+    st_bn.bench[4] = TrackedUnit(key="unknown", star=1, identity_verified=False)
+    st_bn.sync_live_board_and_bench(occupied_hexes=[], eog_units=[], occupied_bench_slots=[0, 1])
+    assert 4 not in st_bn.bench, f"Ghost unknown bench slot 4 was not pruned on absent scan: {st_bn.bench}"
+
+    assert "safe_park_pt" in win and isinstance(win["safe_park_pt"], tuple) and len(win["safe_park_pt"]) == 2
+    assert ctrl_cd.park_cursor_safe(win) is False, "park_cursor_safe must return False in safe_mode!"
+
+    print(
+        "[PASS] Section 16 Live Top-1 Match 6-Bugs Regression Suite "
+        "(Zac/Evelynn 1-copy + no Buy->Sell loop, shop cooldown, Kobuko unverified Ziggs 2★, "
+        "Stage 2 Ashe reserve, clone prune, EN/VI modal lock, UE5 3000px² blue orb, ghost bench prune & safe_park_pt)"
+    )
+
+
 if __name__ == "__main__":
     if os.environ.get("QT_QPA_PLATFORM") == "offscreen" and Path(r"C:\Windows\Fonts").exists():
         os.environ.setdefault("QT_QPA_FONTDIR", r"C:\Windows\Fonts")
@@ -3272,5 +3518,6 @@ if __name__ == "__main__":
     test_challenger_positioning_carousel_and_lag_mouse_suite(database)
     test_live_playtest_7_issues_regression_suite(database)
     test_tier_s_metatft_build_path_and_ui_suite(database)
+    test_live_top1_match_6_bugs_regression_suite(database)
     render_ui_snapshots(database)
     print("\nALL TESTS PASSED SUCCESSFULLY!")

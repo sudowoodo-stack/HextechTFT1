@@ -7,7 +7,7 @@ import math
 import random
 import threading
 import time
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import keyboard
 
@@ -300,14 +300,19 @@ class TFTActionController:
                 return True
             return self.poll_user_mouse_activity()
 
-    def can_act(self, require_foreground: bool = True, check_idle: bool = False) -> bool:
+    def can_act(
+        self,
+        require_foreground: bool = True,
+        check_idle: bool = False,
+        allow_dnd: bool = False,
+    ) -> bool:
         if self.safe_mode or self.abort_requested:
             return False
         with self._input_lock:
             if is_any_mouse_button_held() and not self.is_bot_dragging:
                 self._last_user_move_ts = time.time()
                 return False
-            if (check_idle or self.dnd_mode) and self.poll_user_mouse_activity():
+            if (check_idle or (self.dnd_mode and not allow_dnd)) and self.poll_user_mouse_activity():
                 return False
             if require_foreground and not self.roi.is_tft_foreground():
                 return False
@@ -1143,6 +1148,49 @@ class TFTActionController:
     def close_inspect_panel(self, blank_top_left_xy: Tuple[int, int]) -> bool:
         """Left-click neutral top-left sky area to dismiss Inspect without moving Tactician."""
         return self.left_click(blank_top_left_xy[0], blank_top_left_xy[1], hold_s=0.045, restore_cursor=True, speed_mult=0.95)
+
+    def park_cursor_safe(self, win: Optional[Dict[str, Any]] = None) -> bool:
+        """Zero-teleport humanized glide to neutral top-left-center arena margin (NO click) to dismiss UE 5.7 hover tooltips."""
+        if self.safe_mode or self.abort_requested:
+            return False
+        try:
+            if not self.can_act(allow_dnd=False):
+                return False
+        except TypeError:
+            if not self.can_act():
+                return False
+        with self._input_lock:
+            w = win if (isinstance(win, dict) and win.get("found")) else (self.roi.last_window or {})
+            if not isinstance(w, dict) or not w.get("found"):
+                return False
+            wl = int(w.get("left", 0))
+            wt = int(w.get("top", 0))
+            ww = int(w.get("width", 0))
+            wh = int(w.get("height", 0))
+            if ww <= 0 or wh <= 0:
+                return False
+            sc = max(0.35, float(w.get("scale") or (wh / 1080.0) or 1.0))
+            raw_pt = w.get("safe_park_pt")
+            if raw_pt and isinstance(raw_pt, (tuple, list)) and len(raw_pt) >= 2:
+                px, py = int(round(raw_pt[0])), int(round(raw_pt[1]))
+            else:
+                px = wl + int(round(320.0 * sc))
+                py = wt + int(round(58.0 * sc))
+            cur_x, cur_y = get_cursor_pos()
+            if math.hypot(cur_x - px, cur_y - py) <= 45.0:
+                return True
+            jx = self._rng.randint(-10, 10)
+            jy = self._rng.randint(-6, 6)
+            tx = max(wl + 2, min(wl + ww - 2, px + jx))
+            ty = max(wt + 2, min(wt + wh - 2, py + jy))
+            ok, _, _ = self._smooth_move_to(
+                (tx, ty),
+                clamp=True,
+                speed_mult=0.65,
+                arc_scale=0.65,
+                require_foreground=True,
+            )
+            return ok
 
     def carousel_move_to(self, wp_xy: Tuple[int, int]) -> bool:
         return self.right_click(

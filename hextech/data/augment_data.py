@@ -1053,17 +1053,31 @@ class AugmentCatalog:
             out.append(aug)
         return out
 
-    def match_ocr(
+    @staticmethod
+    def _normalize_lang_hint(lang_hint: str) -> str:
+        lh = (lang_hint or "").strip().lower()
+        if lh.startswith("en"):
+            return "en"
+        if lh.startswith("vi"):
+            return "vi"
+        return ""
+
+    def match_ocr_with_lang(
         self,
         raw_ocr: str,
         stage: str = "",
         tier_hint: str = "",
-        min_score: float = 0.48,
-    ) -> Tuple[Optional[AugmentInfo], float]:
-        """Match noisy VI/EN OCR text against selectable augments with Roman numeral & stage/tier disambiguation."""
+        min_score: float = 0.62,
+        lang_hint: str = "",
+    ) -> Tuple[Optional[AugmentInfo], float, str]:
+        """Match noisy VI/EN OCR text against selectable augments and return (AugmentInfo, conf, matched_lang).
+
+        `lang_hint`: '' (bilingual), 'en' (English names only), or 'vi' (Vietnamese names only).
+        `matched_lang`: 'en', 'vi', or '' (unmatched or identical EN/VI spelling when lang_hint == '').
+        """
         q_base = _normalize_ocr_text(raw_ocr, map_six_to_o=False)
         if not q_base or len(q_base) < 3:
-            return None, 0.0
+            return None, 0.0, ""
 
         queries = [q_base]
         if "6" in q_base:
@@ -1073,21 +1087,33 @@ class AugmentCatalog:
 
         pool = self.selectable or self.all_augments
         if not pool:
-            return None, 0.0
+            return None, 0.0, ""
 
+        lh = self._normalize_lang_hint(lang_hint)
         tier_norm = normalize_tier_name(tier_hint)
         stage_s = (stage or "").strip()
+        eff_min_score = float(min_score)
+        short_min_score = max(eff_min_score, 0.72)
 
         best_aug: Optional[AugmentInfo] = None
         best_rank = -1.0
         best_text_sim = 0.0
+        best_lang = ""
 
         for aug in pool:
-            targets = (aug.norm_vi, aug.norm_en)
+            if lh == "en":
+                cand_targets: Tuple[Tuple[str, str], ...] = (("en", aug.norm_en),)
+            elif lh == "vi":
+                cand_targets = (("vi", aug.norm_vi),)
+            else:
+                cand_targets = (("vi", aug.norm_vi), ("en", aug.norm_en))
+
             sim = 0.0
+            sim_by_lang: Dict[str, float] = {}
             for q in queries:
                 q_len = len(q)
-                for target in targets:
+                q_words = {w for w in q.split() if len(w) >= 3}
+                for t_lang, target in cand_targets:
                     if not target:
                         continue
                     t_len = len(target)
@@ -1097,11 +1123,37 @@ class AugmentCatalog:
                         sc = max(sc, 0.86 + 0.08 * (q_len / t_len))
                     elif t_len >= 6 and q_len > 0 and target in q and (t_len / q_len) >= 0.58:
                         sc = max(sc, 0.84 + 0.08 * (t_len / q_len))
+
+                    # Penalize severe length mismatch so short OCR garbage cannot hijack long names (or vice versa)
+                    len_ratio = min(q_len, t_len) / float(max(1, max(q_len, t_len)))
+                    if len_ratio < 0.52:
+                        sc *= max(0.35, len_ratio / 0.52)
+
+                    # Short-target guard (len <= 9): require >= 0.72 or exact >=3-char word overlap
+                    if t_len <= 9 and sc < short_min_score:
+                        t_words = {w for w in target.split() if len(w) >= 3}
+                        if not (q_words and t_words and (q_words & t_words)):
+                            continue
+
+                    if sc > sim_by_lang.get(t_lang, 0.0):
+                        sim_by_lang[t_lang] = sc
                     if sc > sim:
                         sim = sc
 
-            if sim < min_score:
+            if sim < eff_min_score:
                 continue
+
+            if lh:
+                cand_lang = lh
+            else:
+                vi_s = sim_by_lang.get("vi", 0.0)
+                en_s = sim_by_lang.get("en", 0.0)
+                if abs(en_s - vi_s) <= 1e-6:
+                    cand_lang = ""
+                elif en_s > vi_s:
+                    cand_lang = "en"
+                else:
+                    cand_lang = "vi"
 
             rank_sc = sim
             if stage_s:
@@ -1113,7 +1165,26 @@ class AugmentCatalog:
                 best_rank = rank_sc
                 best_text_sim = sim
                 best_aug = aug
+                best_lang = cand_lang
 
         if best_aug is None:
-            return None, 0.0
-        return best_aug, round(min(1.0, best_text_sim), 3)
+            return None, 0.0, ""
+        return best_aug, round(min(1.0, best_text_sim), 3), best_lang
+
+    def match_ocr(
+        self,
+        raw_ocr: str,
+        stage: str = "",
+        tier_hint: str = "",
+        min_score: float = 0.62,
+        lang_hint: str = "",
+    ) -> Tuple[Optional[AugmentInfo], float]:
+        """Match noisy VI/EN OCR text against selectable augments with Roman numeral, language & stage/tier disambiguation."""
+        aug, score, _lang = self.match_ocr_with_lang(
+            raw_ocr,
+            stage=stage,
+            tier_hint=tier_hint,
+            min_score=min_score,
+            lang_hint=lang_hint,
+        )
+        return aug, score

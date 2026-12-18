@@ -95,7 +95,7 @@ class BotConfig:
     overlay_pinned: bool = False
     show_pool_hud: bool = True
     auto_flex_comp: bool = False
-    auto_orb_pickup: bool = False
+    auto_orb_pickup: bool = True
     strict_bis_crafting: bool = True
     qwen_enabled: bool = False
     sound_enabled: bool = True

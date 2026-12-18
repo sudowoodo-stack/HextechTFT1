@@ -611,8 +611,19 @@ def is_board_stabilized(
             return count_3star >= min_3s and all(all_max_star.get(ck, 0) >= 3 for ck in core_trio)
 
         # 2) Juggernaut Ashe (431000): ALL 3 mandatory 2-cost carries (ashe, annie, lulu) at 3★
+        #    with Stage 4-5 (unowned/locked Lulu) & Stage 5-1 (Ashe 3★ + Annie 3★) escape valves!
         if ckey == "431000":
             if hp <= 28 and stage_num >= 5 and count_3star >= 2:
+                return True
+            ashe_annie_3 = all_max_star.get("ashe", 0) >= 3 and all_max_star.get("annie", 0) >= 3
+            if st_tuple >= (5, 1) and ashe_annie_3:
+                return True
+            unlocked_or_owned_431 = set(all_max_star.keys()) | {
+                normalize_champ_key(str(u))
+                for u in (state_dict.get("unlocked_champs") or ())
+                if normalize_champ_key(str(u))
+            }
+            if st_tuple >= (4, 5) and "lulu" not in unlocked_or_owned_431 and ashe_annie_3:
                 return True
             raw_mand = bp.get("mandatory_3stars") or bp.get("mandatory_3star") or ("ashe", "annie", "lulu")
             mand_ashe = [normalize_champ_key(c) for c in raw_mand if normalize_champ_key(c)] or [
@@ -1322,24 +1333,35 @@ _FREE_ROLL_TOKENS = {
 }
 
 
+_VI_EXCLUSIVE_CHARS: Set[str] = set(
+    "ăâđơưạảãằắặẳẵầấậẩẫẹẻẽềếệểễịỉĩọỏõồốộổỗờớợởỡụủũừứựửữỳýỵỷỹ"
+)
+
+
 class AugmentAdvisor:
     """Challenger 5-Factor Augment Evaluator + Empirical Option-Value EV Reroll Optimizer (Set 19)."""
 
     def __init__(self, db: MetaTFTDatabase) -> None:
         self.db = db
         self._index_lock = threading.RLock()
-        self._norm_index: List[Tuple[str, str, Set[str], AugmentInfo]] = []
+        self._norm_index: List[Tuple[str, str, str, str, str, AugmentInfo]] = []
         self._pool_score_cache: Dict[Tuple[Any, ...], List[float]] = {}
         self.rebuild_index()
 
+    @property
+    def catalog(self) -> Any:
+        return getattr(self.db, "augment_catalog", None)
+
     def rebuild_index(self) -> None:
         with self._index_lock:
-            idx: List[Tuple[str, str, Set[str], AugmentInfo]] = []
+            idx: List[Tuple[str, str, str, str, str, AugmentInfo]] = []
             for a in list(self.db.augments):
                 vi_n = _normalize_roman_ocr(a.name)
                 en_n = _normalize_roman_ocr(a.en_name)
-                toks = {t for t in (_canonical_token(a.api_name), _canonical_token(a.name), _canonical_token(a.en_name)) if t}
-                idx.append((vi_n, en_n, toks, a))
+                vi_tok = _canonical_token(a.name)
+                en_tok = _canonical_token(a.en_name)
+                api_tok = _canonical_token(a.api_name)
+                idx.append((vi_n, en_n, vi_tok, en_tok, api_tok, a))
             self._norm_index = idx
             self._pool_score_cache.clear()
 
@@ -1474,27 +1496,53 @@ class AugmentAdvisor:
         raw_ocr: str,
         stage: str = "",
         tier_hint: str = "",
+        lang_hint: str = "",
     ) -> Tuple[Optional[AugmentInfo], float]:
-        """Match raw OCR augment title to Set 19 AugmentInfo (delegates to Builder A's catalog when available)."""
+        """Match raw OCR augment title to Set 19 AugmentInfo (delegates to catalog with lang_hint when available)."""
         raw_s = str(raw_ocr or "").strip()
         if not raw_s:
             return None, 0.0
 
-        catalog = getattr(self.db, "augment_catalog", None)
+        lang_norm = (lang_hint or "").strip().lower()
+        if lang_norm not in ("en", "vi"):
+            lang_norm = ""
+
+        catalog = self.catalog
         if catalog is not None and callable(getattr(catalog, "match_ocr", None)):
-            try:
-                res = catalog.match_ocr(raw_s, stage=stage, tier_hint=tier_hint)
-                if isinstance(res, tuple) and len(res) == 2:
-                    return res[0], round(float(res[1] or 0.0), 3)
-            except TypeError:
+            if lang_norm:
+                # Only delegate to catalog.match_ocr when it supports lang_hint; on TypeError fall through to
+                # our language-strict _norm_index matcher so lang_hint is NEVER silently dropped!
                 try:
-                    res = catalog.match_ocr(raw_s, stage, tier_hint)
+                    res = catalog.match_ocr(raw_s, stage=stage, tier_hint=tier_hint, lang_hint=lang_norm)
                     if isinstance(res, tuple) and len(res) == 2:
-                        return res[0], round(float(res[1] or 0.0), 3)
+                        cand_a, cand_c = res[0], round(float(res[1] or 0.0), 3)
+                        if cand_a is not None and cand_c >= 0.62:
+                            return cand_a, cand_c
+                        return None, 0.0
+                except TypeError:
+                    pass
                 except Exception:
                     pass
-            except Exception:
-                pass
+            else:
+                try:
+                    res = catalog.match_ocr(raw_s, stage=stage, tier_hint=tier_hint)
+                    if isinstance(res, tuple) and len(res) == 2:
+                        cand_a, cand_c = res[0], round(float(res[1] or 0.0), 3)
+                        if cand_a is not None and cand_c >= 0.62:
+                            return cand_a, cand_c
+                        return None, 0.0
+                except TypeError:
+                    try:
+                        res = catalog.match_ocr(raw_s, stage, tier_hint)
+                        if isinstance(res, tuple) and len(res) == 2:
+                            cand_a, cand_c = res[0], round(float(res[1] or 0.0), 3)
+                            if cand_a is not None and cand_c >= 0.62:
+                                return cand_a, cand_c
+                            return None, 0.0
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
 
         with self._index_lock:
             self._ensure_index()
@@ -1504,41 +1552,64 @@ class AugmentAdvisor:
             return None, 0.0
 
         q_tok = _canonical_token(raw_s)
+        is_api_query = bool(re.match(r"^(?:da_|tft\d*_augment_)", raw_s, re.I))
         st_b = _stage_bucket(stage) if stage else ""
         tier_low = (tier_hint or "").strip().lower()
+        min_req = 0.72 if len(q) <= 5 else 0.62
 
         best_aug: Optional[AugmentInfo] = None
-        best_score = 0.0
+        best_rank = -1.0
+        best_sim = 0.0
 
-        for vi_n, en_n, toks, aug in norm_snapshot:
+        for vi_n, en_n, vi_tok, en_tok, api_tok, aug in norm_snapshot:
             if self._is_excluded_augment(aug):
                 continue
-            if q == vi_n or q == en_n or (q_tok and q_tok in toks):
-                sc = 0.96
+            if lang_norm == "en":
+                cand_names = (en_n,) if en_n else ()
+                cand_toks = {t for t in (en_tok, api_tok if is_api_query else "") if t}
+            elif lang_norm == "vi":
+                cand_names = (vi_n,) if vi_n else ()
+                cand_toks = {t for t in (vi_tok, api_tok if is_api_query else "") if t}
             else:
-                s1 = difflib.SequenceMatcher(None, q, vi_n).ratio() if vi_n else 0.0
-                s2 = difflib.SequenceMatcher(None, q, en_n).ratio() if en_n else 0.0
-                sc = max(s1, s2)
-                # Strict length-ratio substring guard: len(q) >= 6 and len(q)/len(target) >= 0.58
-                if len(q) >= 6:
-                    if vi_n and q in vi_n and (len(q) / float(len(vi_n))) >= 0.58:
-                        sc = max(sc, 0.84 + 0.12 * (len(q) / float(len(vi_n))))
-                    if en_n and q in en_n and (len(q) / float(len(en_n))) >= 0.58:
-                        sc = max(sc, 0.84 + 0.12 * (len(q) / float(len(en_n))))
+                cand_names = tuple(x for x in (vi_n, en_n) if x)
+                cand_toks = {t for t in (vi_tok, en_tok, api_tok) if t}
 
-            # Stage & rarity disambiguation
+            if not cand_names and not cand_toks:
+                continue
+
+            if (q in cand_names) or (q_tok and q_tok in cand_toks):
+                sim = 1.0
+            else:
+                sim = 0.0
+                for target in cand_names:
+                    s_t = difflib.SequenceMatcher(None, q, target).ratio()
+                    # Strict length-ratio substring guard: len(q) >= 6 and len(q)/len(target) >= 0.58
+                    if len(q) >= 6 and q in target and (len(q) / float(len(target))) >= 0.58:
+                        s_t = max(s_t, 0.84 + 0.12 * (len(q) / float(len(target))))
+                    elif len(target) >= 6 and target in q and (len(target) / float(len(q))) >= 0.58:
+                        s_t = max(s_t, 0.84 + 0.12 * (len(target) / float(len(q))))
+                    if s_t > sim:
+                        sim = s_t
+
+            if sim < min_req:
+                continue
+
+            # Stage & rarity tie-breaker (bounded so an exact 1.0 match always beats a near match!)
+            rank_sc = sim
             aug_rounds = getattr(aug, "rounds", None) or []
             if st_b and aug_rounds:
-                sc += 0.03 if st_b in aug_rounds else -0.035
+                rank_sc += 0.025 if st_b in aug_rounds else -0.025
             if tier_low and aug.tier:
-                sc += 0.03 if aug.tier.lower() == tier_low else -0.03
+                rank_sc += 0.025 if aug.tier.lower() == tier_low else -0.025
 
-            sc = min(1.0, sc)
-            if sc > best_score:
-                best_score = sc
+            if rank_sc > best_rank or (abs(rank_sc - best_rank) < 1e-6 and sim > best_sim):
+                best_rank = rank_sc
+                best_sim = sim
                 best_aug = aug
 
-        return (best_aug, round(best_score, 3)) if best_score >= 0.48 else (None, 0.0)
+        if best_aug is None or best_sim < 0.62:
+            return None, 0.0
+        return best_aug, round(min(1.0, best_sim), 3)
 
     def resolve_picked_augments(self, picked: List[str]) -> List[AugmentInfo]:
         """Resolve & deduplicate picked augments across VI display names and Riot API names."""
@@ -2372,10 +2443,56 @@ class AugmentAdvisor:
             item_bench=eff_ctx.item_bench,
         )
 
+        raw_cards = list(raw_titles[:3])
+        # Two-Pass Bilingual EN/VI Modal Language Lock:
+        # All 2-3 augment cards in a modal share one client language (EN or VI). Compare aggregate EN-only vs VI-only
+        # confidence across all cards so 1 noisy EN OCR card NEVER hijacks a short VI name ("Túi Mù II", "Kim Long")!
+        locked_lang = ""
+        card_matches: List[Tuple[Optional[AugmentInfo], float]] = []
+        if len(raw_cards) >= 2:
+            en_matches: List[Tuple[Optional[AugmentInfo], float]] = []
+            vi_matches: List[Tuple[Optional[AugmentInfo], float]] = []
+            en_agg = 0.0
+            vi_agg = 0.0
+            vi_diacritic_cards = 0
+            for idx, raw in enumerate(raw_cards):
+                raw_s = str(raw or "").strip()
+                if any(ch.lower() in _VI_EXCLUSIVE_CHARS for ch in raw_s):
+                    vi_diacritic_cards += 1
+                t_hint = card_tiers[idx] if (card_tiers and idx < len(card_tiers)) else ""
+                a_en, c_en = self.match_augment(raw_s, stage=eff_ctx.stage, tier_hint=t_hint, lang_hint="en")
+                a_vi, c_vi = self.match_augment(raw_s, stage=eff_ctx.stage, tier_hint=t_hint, lang_hint="vi")
+                en_matches.append((a_en, c_en))
+                vi_matches.append((a_vi, c_vi))
+                en_agg += float(c_en)
+                vi_agg += float(c_vi)
+
+            en_strong = sum(1 for a_e, c_e in en_matches if a_e is not None and c_e >= 0.75)
+            vi_strong = sum(1 for a_v, c_v in vi_matches if a_v is not None and c_v >= 0.75)
+            en_score_lang = en_agg + 0.15 * en_strong
+            vi_score_lang = vi_agg + 0.15 * vi_strong + 0.25 * vi_diacritic_cards
+
+            if en_agg > 0.0 or vi_agg > 0.0:
+                if en_score_lang > vi_score_lang:
+                    locked_lang = "en"
+                    card_matches = en_matches
+                elif vi_score_lang > en_score_lang:
+                    locked_lang = "vi"
+                    card_matches = vi_matches
+                else:
+                    locked_lang = "vi" if vi_diacritic_cards > 0 else "en"
+                    card_matches = vi_matches if locked_lang == "vi" else en_matches
+            else:
+                card_matches = [(None, 0.0) for _ in raw_cards]
+        else:
+            for idx, raw in enumerate(raw_cards):
+                t_hint = card_tiers[idx] if (card_tiers and idx < len(card_tiers)) else ""
+                card_matches.append(self.match_augment(raw, stage=eff_ctx.stage, tier_hint=t_hint))
+
         choices: List[Dict[str, Any]] = []
-        for idx, raw in enumerate(raw_titles[:3]):
+        for idx, raw in enumerate(raw_cards):
             t_hint = card_tiers[idx] if (card_tiers and idx < len(card_tiers)) else ""
-            aug, conf = self.match_augment(raw, stage=eff_ctx.stage, tier_hint=t_hint)
+            aug, conf = card_matches[idx]
             scored = self.score_single(
                 aug,
                 target_comp,
@@ -2451,6 +2568,7 @@ class AugmentAdvisor:
             "gold": eff_ctx.gold,
             "picked_augments": list(eff_ctx.picked_augments),
             "comp_title": target_comp.title if target_comp else "",
+            "modal_lang": locked_lang,
             "best_idx": best_idx,
             "best_name": best["name"] if best else "",
             "best_reason": best["reason"] if best else "",
@@ -3925,9 +4043,15 @@ class ItemCraftPlanner:
         if board_present_keys & anti_heal_champs:
             active_debuffs.add("burn")
 
-        def _unit_can_hold(rec: Dict[str, Any], ik: str, for_pair_craft: bool = False, loose_match: str = "") -> bool:
-            # ONLY verified board units may receive active item crafts/equips!
-            if not rec.get("identity_verified", True):
+        def _unit_can_hold(
+            rec: Dict[str, Any],
+            ik: str,
+            for_pair_craft: bool = False,
+            loose_match: str = "",
+            allow_unverified: bool = False,
+        ) -> bool:
+            # ONLY verified board units may receive active item crafts/equips (unless explicitly opted in for unique unlock target)!
+            if not allow_unverified and not rec.get("identity_verified", True):
                 return False
             uk = rec["ck"]
             if rec["has_tg"]:
@@ -4156,6 +4280,8 @@ class ItemCraftPlanner:
                 })
 
         # 0b) Stage 2 Unlock Mission Deadlock Breakers (Ashe 2-item Beach Pop & Kobuko Ziggs 2★ 1-item!)
+        beachpop_reserved_cnt = 0
+        beachpop_mission_id = ""
         raw_missions = _sg_attr(step_guide, "active_unlock_missions", None)
         if raw_missions is None:
             raw_missions = _sg_attr(step_guide, "unlock_missions", None)
@@ -4178,6 +4304,40 @@ class ItemCraftPlanner:
                         rem_l.remove(bk_m)
                         return
 
+            def _reserve_beachpop_stage2_components(req_it_cnt: int, mission_key: str) -> None:
+                nonlocal beachpop_reserved_cnt, beachpop_mission_id
+                if not (
+                    s_num_st <= 2
+                    and int(hp) > 60
+                    and not slam_all_items
+                    and len(bench_comps) <= 3
+                    and (len(bench_comps) + len(bench_completed)) > 0
+                ):
+                    return
+                need_res = max(1, int(req_it_cnt))
+                for ci_r, ck_r in enumerate(bench_comps):
+                    if need_res <= 0:
+                        break
+                    if ci_r not in used_comp_indices and ck_r not in ("spatula", "fryingpan"):
+                        used_comp_indices.add(ci_r)
+                        beachpop_reserved_cnt += 1
+                        need_res -= 1
+                if need_res > 0 and (len(bench_comps) + len(bench_completed)) <= 3:
+                    for ci_c, ik_c in enumerate(bench_completed):
+                        if need_res <= 0:
+                            break
+                        if (
+                            ci_c not in used_completed_indices
+                            and ik_c not in TACTICIAN_ITEMS
+                            and "anvil" not in ik_c
+                            and "tomeoftraits" not in ik_c
+                        ):
+                            used_completed_indices.add(ci_c)
+                            beachpop_reserved_cnt += 1
+                            need_res -= 1
+                if beachpop_reserved_cnt > 0:
+                    beachpop_mission_id = mission_key or "ashe_2_items_beachpop"
+
             for m in raw_missions:
                 if bool(_sg_attr(m, "completed", False) or _sg_attr(m, "is_completed", False) or _sg_attr(m, "done", False) or _sg_attr(m, "unlocked", False)):
                     continue
@@ -4185,7 +4345,11 @@ class ItemCraftPlanner:
                 m_id = str(_sg_attr(m, "id", "") or _sg_attr(m, "mission_id", "") or _sg_attr(m, "key", "") or "").lower().strip()
 
                 # Mission A: Ashe 2-item Beach Pop unlock (priority 96, tag 'MỞ KHÓA')
-                if m_type == "equip_trait_items" or "ashe_2_items" in m_id or "beachpop" in m_id:
+                # Guard: never match non-item missions like 'zac_5_beachpop_jugg' (field_trait_count)!
+                if m_type == "equip_trait_items" or (
+                    m_type not in ("field_trait_count", "field_bridge_units", "hold_gold", "stage2_rerolls")
+                    and ("ashe_2_items" in m_id or "beachpop" in m_id)
+                ):
                     req_items = max(1, int(_sg_attr(m, "min_items", None) or _sg_attr(m, "required_items", None) or 2))
                     raw_elig = (
                         _sg_attr(m, "target_trait_champs", None)
@@ -4212,6 +4376,8 @@ class ItemCraftPlanner:
                             continue
                         beach_recs = [r for r in beach_recs if (len(r["completed"]) + len(r["loose"])) < req_items]
                         if not beach_recs:
+                            # Stage 2 Ashe Beach Pop component reserve: hold 2 components until Taric/Zoe enters!
+                            _reserve_beachpop_stage2_components(req_items, m_id)
                             continue
                         # Prefer unit already holding 1 item (finishes 2-item unlock immediately!), then taric > renekton > zoe > syndra
                         bp_order = {ck_b: i_b for i_b, ck_b in enumerate(("taric", "renekton", "zoe", "syndra"))}
@@ -4229,6 +4395,7 @@ class ItemCraftPlanner:
                         ordered_elig = [c for c in bp_pref_order if c in elig_beach] + [c for c in elig_beach if c not in bp_pref_order]
                         beach_owned = [ck_b for ck_b in ordered_elig if ck_b in owned_set]
                         if not beach_owned:
+                            _reserve_beachpop_stage2_components(req_items, m_id)
                             continue
                         beach_recs = [{"ck": ck_b, "star": 1, "completed": [], "loose": [], "has_tg": False, "identity_verified": True} for ck_b in beach_owned]
 
@@ -4372,21 +4539,35 @@ class ItemCraftPlanner:
                         if not emitted_ashe:
                             break
 
-                # Mission B: Kobuko unlock — equip 1 item onto verified Ziggs 2★ with 0 items (priority 94, tag 'MỞ KHÓA')
-                elif m_type == "equip_unit_star_items" or "kobuko" in m_id or "ziggs2" in m_id:
+                # Mission B: Kobuko unlock — equip 1 item onto Ziggs 2★ with 0 items (priority 94, tag 'MỞ KHÓA')
+                # Prefers verified Ziggs 2★; falls back to uniquely-present board Ziggs >= 2★ if briefly unverified post-combat!
+                elif m_type == "equip_unit_star_items" or (
+                    m_type not in ("field_trait_count", "field_bridge_units", "hold_gold", "stage2_rerolls")
+                    and ("kobuko" in m_id or "ziggs2" in m_id)
+                ):
                     target_u = normalize_champ_key(str(_sg_attr(m, "target_unit", "") or _sg_attr(m, "unit", "") or "ziggs"))
                     req_star = max(1, int(_sg_attr(m, "min_star", None) or _sg_attr(m, "required_star", None) or 2))
                     req_items = max(1, int(_sg_attr(m, "min_items", None) or _sg_attr(m, "required_items", None) or 1))
                     if not has_board_units:
                         continue
+                    z_all_board = [r for r in unit_records if r["ck"] == target_u]
                     z_cands = [
-                        r for r in unit_records
+                        r for r in z_all_board
                         if r["identity_verified"]
-                        and r["ck"] == target_u
                         and r["star"] >= req_star
                         and not r["has_tg"]
                         and (len(r["completed"]) + len(r["loose"])) < req_items
                     ]
+                    allow_unv_kob = False
+                    if not z_cands and len(z_all_board) == 1:
+                        sole_z = z_all_board[0]
+                        if (
+                            sole_z["star"] >= req_star
+                            and not sole_z["has_tg"]
+                            and (len(sole_z["completed"]) + len(sole_z["loose"])) < req_items
+                        ):
+                            z_cands = [sole_z]
+                            allow_unv_kob = True
                     if not z_cands:
                         continue
                     z_rec = z_cands[0]
@@ -4405,7 +4586,7 @@ class ItemCraftPlanner:
                         dg_k = self._debuff_group(ik)
                         if dg_k and dg_k in active_debuffs:
                             continue
-                        if not _unit_can_hold(z_rec, ik, for_pair_craft=False):
+                        if not _unit_can_hold(z_rec, ik, for_pair_craft=False, allow_unverified=allow_unv_kob):
                             continue
                         base_k_it = self._base_bis_key(ik)
                         rk = 100 if base_k_it in lulu_bis_pref else (70 if ITEM_ROLE_MAP.get(base_k_it) in ("ap", "flex") else 40)
@@ -4429,6 +4610,7 @@ class ItemCraftPlanner:
                             "components": [],
                             "tag": "MỞ KHÓA",
                             "priority": 94,
+                            "min_star": req_star,
                             "unlock_mission": m_id or "kobuko_ziggs2_1_item",
                         })
                         emitted_k = True
@@ -4443,7 +4625,7 @@ class ItemCraftPlanner:
                             if dg_p and dg_p in active_debuffs:
                                 continue
                             rec_p = ITEM_TO_RECIPE.get(base_p)
-                            if not rec_p or not _unit_can_hold(z_rec, base_p, for_pair_craft=True):
+                            if not rec_p or not _unit_can_hold(z_rec, base_p, for_pair_craft=True, allow_unverified=allow_unv_kob):
                                 continue
                             c1_p, c2_p = rec_p
                             i1 = next((i for i, k in enumerate(bench_comps) if k == c1_p and i not in used_comp_indices), None)
@@ -4467,6 +4649,7 @@ class ItemCraftPlanner:
                                 "components": [c1_p, c2_p],
                                 "tag": "MỞ KHÓA",
                                 "priority": 94,
+                                "min_star": req_star,
                                 "unlock_mission": m_id or "kobuko_ziggs2_1_item",
                             })
                             emitted_k = True
@@ -4494,6 +4677,7 @@ class ItemCraftPlanner:
                                 "components": [comp_k],
                                 "tag": "MỞ KHÓA",
                                 "priority": 94,
+                                "min_star": req_star,
                                 "unlock_mission": m_id or "kobuko_ziggs2_1_item",
                             })
 
@@ -5298,6 +5482,17 @@ class ItemCraftPlanner:
                     "tag": "PANDORA",
                     "priority": 40,
                 })
+        elif beachpop_reserved_cnt > 0 and len(advice) == 0:
+            advice.append({
+                "champ_key": "",
+                "champ_name": f"Giữ {beachpop_reserved_cnt} mảnh (Beach Pop)",
+                "item_key": "",
+                "item_name": "Chờ Taric/Zoe mở khóa Ashe",
+                "components": [],
+                "tag": "GIỮ MẢNH",
+                "priority": 45,
+                "unlock_mission": beachpop_mission_id or "ashe_2_items_beachpop",
+            })
         elif held_reserved_count > 0 and len(advice) == 0:
             # Non-executable HUD blueprint status row when holding reserved components for locked BIS
             rem_comp_set = set(rem_comps)
