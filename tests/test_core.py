@@ -2292,6 +2292,93 @@ def test_six_round_challenger_audit_regressions(db: MetaTFTDatabase) -> None:
     print("[PASS] 6-Round Challenger Audit Regression Suite (All Rounds 1-6 P0/P1/P2 invariants verified!)")
 
 
+def test_zero_teleport_human_mouse_motion() -> None:
+    """Verify ZERO cursor teleport across all mouse operations + natural slow-fast-slow velocity & organic tempo variation."""
+    import math as _m
+    import random as _rnd
+    import hextech.engine.controller as ctrl_mod
+    from hextech.engine.controller import TFTActionController
+    from hextech.vision.auto_roi import TFTAutoROI
+
+    # 1) Trajectory math: continuous steps, max step bounded, slow-start -> fast-middle -> slow-end, gentle curve
+    rng = _rnd.Random(42)
+    dur_short = TFTActionController.compute_human_move_duration(80.0, scale=1.0, rng=rng)
+    dur_long = TFTActionController.compute_human_move_duration(900.0, scale=1.0, rng=rng)
+    assert 0.10 <= dur_short < dur_long <= 0.90, f"Fitts duration violated: short={dur_short}, long={dur_long}"
+    # Organic fast/slow inter-move tempo variation across repeated calls
+    durs = [TFTActionController.compute_human_move_duration(450.0, scale=1.0, rng=rng) for _ in range(16)]
+    assert max(durs) - min(durs) >= 0.08, f"Expected organic fast/slow speed variation, got spread {max(durs) - min(durs):.3f}s"
+
+    traj = TFTActionController.build_human_trajectory((100, 100), (700, 420), duration_s=0.40, scale=1.0, rng=rng)
+    assert len(traj) >= 25, f"Expected smooth multi-step glide (>=25 steps), got {len(traj)}"
+    assert traj[-1][0] == 700 and traj[-1][1] == 420, f"Trajectory must land exactly on target, got {traj[-1]}"
+    pts = [(100, 100)] + [(x, y) for x, y, _ in traj]
+    step_dists = [_m.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]) for i in range(1, len(pts))]
+    assert max(step_dists) < 42.0, f"Teleport detected! Max single-step jump was {max(step_dists):.1f}px"
+    # Velocity profile: middle third MUST travel faster per step than first & last 15% (slow -> fast -> slow)
+    n_s = len(step_dists)
+    v_start = sum(step_dists[: max(1, n_s // 6)]) / max(1, n_s // 6)
+    v_mid = sum(step_dists[n_s // 3 : (2 * n_s) // 3]) / max(1, (2 * n_s) // 3 - n_s // 3)
+    v_end = sum(step_dists[-max(1, n_s // 6) :]) / max(1, n_s // 6)
+    assert v_mid > v_start * 1.8 and v_mid > v_end * 1.8, (
+        f"Expected slow-fast-slow velocity curve, got start={v_start:.1f}, mid={v_mid:.1f}, end={v_end:.1f}"
+    )
+
+    # 2) Live controller methods MUST NEVER teleport (mock Win32 primitives without moving real cursor)
+    roi = TFTAutoROI()
+    roi.last_window = {"found": True, "left": 0, "top": 0, "width": 1920, "height": 1080, "scale": 1.0}
+    roi.is_tft_foreground = lambda: True  # type: ignore[method-assign]
+    ctrl = TFTActionController(roi, safe_mode=False, dnd_mode=False)
+
+    cur_pos = [120, 140]
+    recorded: list[tuple[int, int]] = []
+    events: list[str] = []
+
+    orig_get_pos = ctrl_mod.get_cursor_pos
+    orig_btn_held = ctrl_mod.is_any_mouse_button_held
+    orig_send_flag = ctrl_mod._send_mouse_flag
+    orig_sleep = ctrl_mod.time.sleep
+    try:
+        ctrl_mod.get_cursor_pos = lambda: (cur_pos[0], cur_pos[1])
+        ctrl_mod.is_any_mouse_button_held = lambda: False
+        ctrl_mod._send_mouse_flag = lambda fl: (events.append(f"flag:{fl}"), True)[1]
+        ctrl_mod.time.sleep = lambda _s: None
+
+        def _fake_step(x: int, y: int, clamp: bool = True, verify_exact: bool = True):
+            cx, cy = roi.clamp_point(x, y) if clamp else (int(x), int(y))
+            jump = _m.hypot(cx - cur_pos[0], cy - cur_pos[1])
+            assert jump < 48.0, f"Cursor teleported {jump:.1f}px from {cur_pos} to {(cx, cy)}!"
+            cur_pos[0], cur_pos[1] = cx, cy
+            recorded.append((cx, cy))
+            return (cx, cy)
+
+        ctrl._move_cursor_sendinput = _fake_step  # type: ignore[method-assign]
+        ctrl.press_key = lambda k, require_foreground=True: (events.append(f"key:{k}"), True)[1]  # type: ignore[method-assign]
+
+        # Test move_to, left_click (with restore_cursor=True!), right_click, drag_ue5 (approach + drag), sell_at_point
+        assert ctrl.move_to(620, 480) is True and len(recorded) >= 15 and cur_pos == [620, 480]
+        n0 = len(recorded)
+        assert ctrl.left_click(1200, 900, restore_cursor=True) is True
+        assert len(recorded) - n0 >= 30 and cur_pos == [620, 480], "left_click + restore_cursor must glide smoothly both ways!"
+        n1 = len(recorded)
+        assert ctrl.right_click(320, 620) is True and len(recorded) - n1 >= 15 and cur_pos == [320, 620]
+        n2 = len(recorded)
+        assert ctrl.drag_ue5((980, 740), (520, 380)) is True
+        assert len(recorded) - n2 >= 30 and cur_pos == [520, 380], "drag_ue5 must glide to src AND glide during drag!"
+        n3 = len(recorded)
+        assert ctrl.sell_at_point((1100, 760)) is True and len(recorded) - n3 >= 15 and "key:e" in events
+    finally:
+        ctrl_mod.get_cursor_pos = orig_get_pos
+        ctrl_mod.is_any_mouse_button_held = orig_btn_held
+        ctrl_mod._send_mouse_flag = orig_send_flag
+        ctrl_mod.time.sleep = orig_sleep
+
+    print(
+        f"[PASS] Zero-Teleport Humanized Mouse Motion Suite ({len(recorded)} continuous glide steps, "
+        f"v_start={v_start:.1f} < v_mid={v_mid:.1f} > v_end={v_end:.1f} px/step, 0 teleports)"
+    )
+
+
 if __name__ == "__main__":
     if os.environ.get("QT_QPA_PLATFORM") == "offscreen" and Path(r"C:\Windows\Fonts").exists():
         os.environ.setdefault("QT_QPA_FONTDIR", r"C:\Windows\Fonts")
@@ -2308,5 +2395,6 @@ if __name__ == "__main__":
     test_loot_orb_priority_and_multitier_sweep(database)
     test_critical_positioning_and_item_removal_safety(database)
     test_six_round_challenger_audit_regressions(database)
+    test_zero_teleport_human_mouse_motion()
     render_ui_snapshots(database)
     print("\nALL TESTS PASSED SUCCESSFULLY!")

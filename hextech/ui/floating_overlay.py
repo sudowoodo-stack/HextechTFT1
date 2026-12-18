@@ -426,7 +426,7 @@ class FloatingLiquidOverlay(QWidget):
         ctrl = getattr(self.runner, "controller", None)
         if ctrl is None:
             return False
-        if bool(getattr(ctrl, "is_bot_dragging", False)):
+        if bool(getattr(ctrl, "is_bot_dragging", False)) or bool(getattr(ctrl, "is_bot_moving", False)):
             return True
         last_ts = float(getattr(ctrl, "last_bot_input_ts", 0.0) or 0.0)
         return last_ts > 0.0 and (time.time() - last_ts) < 0.8
