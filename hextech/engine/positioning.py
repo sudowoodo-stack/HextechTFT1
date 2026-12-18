@@ -929,6 +929,7 @@ class PositioningEngine:
         solo_leveling = _dir_flag(directives, "solo_leveling")
         lock_board_units = _dir_flag(directives, "lock_board_units")
         exiles_isolated = _dir_flag(directives, "exiles_isolated", "exiles")
+        cooking_pot = _dir_flag(directives, "cooking_pot")
 
         active_rules: List[str] = []
         reasons: List[str] = []
@@ -945,6 +946,7 @@ class PositioningEngine:
             (submit_to_pit, "submit_to_pit", "Submit to the Pit: ưu tiên 2 hàng đấu trường"),
             (group_hug, "group_hug", "Group Hug: gom sát nhau tối đa số cặp liền kề"),
             (exiles_isolated, "exiles_isolated", "Exiles: tách cô lập không đứng cạnh đồng minh"),
+            (cooking_pot, "cooking_pot", "Cooking Pot: đặt tướng cầm Ấn kề Main Tank (+70 Máu/vòng)"),
         ):
             if flag:
                 active_rules.append(name)
@@ -961,20 +963,26 @@ class PositioningEngine:
         solo_front_hard = False
         if solo_plate and not twin_guardians and not strange_duet:
             solo_front_hard = True
-            if gargoyle_indices:
+            if main_tank_idx >= 0 and main_tank_idx in gargoyle_indices and specs[main_tank_idx].is_frontline_archetype:
+                solo_front_idx = main_tank_idx
+            elif gargoyle_indices:
                 solo_front_idx = max(gargoyle_indices, key=lambda i: specs[i].priority_score)
             elif main_tank_idx >= 0:
                 solo_front_idx = main_tank_idx
         elif (
-            len(gargoyle_indices) == 1
-            and not group_hug
+            not group_hug
             and not hold_the_line
             and not twin_guardians
             and not strange_duet
         ):
-            # Soft Solo Front Mode: 1 main Gargoyle tank soaks front row alone
-            cand_g = gargoyle_indices[0]
-            if specs[cand_g].is_frontline_archetype:
+            # Soft Solo Front Mode: keep main tank solo-front whenever main_tank holds Gargoyle
+            # (even if a 2nd frontline unit like Taric/Zac also holds a spare Gargoyle or Thief's Gloves!)
+            cand_g = -1
+            if main_tank_idx >= 0 and main_tank_idx in gargoyle_indices and specs[main_tank_idx].is_frontline_archetype:
+                cand_g = main_tank_idx
+            elif len(gargoyle_indices) == 1 and specs[gargoyle_indices[0]].is_frontline_archetype:
+                cand_g = gargoyle_indices[0]
+            if cand_g >= 0:
                 solo_front_idx = cand_g
                 active_rules.append("solo_front_gargoyle")
                 reasons.append(f"Solo Front: {specs[cand_g].key.title()} Thú Tượng đứng đơn hàng 0")
@@ -1050,6 +1058,7 @@ class PositioningEngine:
 
         # ---- 2. Precompute Unary Score Matrix U[u_idx][hex_idx] ----
         allow_bodyguard = threat.assassin_threat >= 0.45
+        n_tanks = sum(1 for x in specs if x.archetype == "tank")
         unary: List[List[float]] = [[0.0] * 28 for _ in range(n_units)]
 
         for u_idx, sp in enumerate(specs):
@@ -1086,6 +1095,23 @@ class PositioningEngine:
                 if _is_row_legal_for_heatmap(sp, r, allow_r2_bodyguard=allow_bodyguard):
                     pro_mirrored.add((r, mc))
 
+            # 2nd-row bruiser pocket (e.g. Bodyguard Jax (1,0)/(1,6) behind 4+ frontline tanks)
+            bruiser_row1_pocket = False
+            if sp.archetype == "bruiser" and n_tanks >= 4 and w_map:
+                row0_max = max((cnt for (r, _), cnt in w_map.items() if r == 0), default=0)
+                row1_max = max((cnt for (r, _), cnt in w_map.items() if r == 1), default=0)
+                row1_sum = sum(cnt for (r, _), cnt in w_map.items() if r == 1)
+                legal_hm_sum = sum(
+                    cnt
+                    for (r, _), cnt in w_map.items()
+                    if _is_row_legal_for_heatmap(sp, r, allow_r2_bodyguard=allow_bodyguard)
+                )
+                if row1_max > 0 and (
+                    row1_max >= 3 * row0_max
+                    or (legal_hm_sum > 0 and row1_sum >= 0.5 * legal_hm_sum)
+                ):
+                    bruiser_row1_pocket = True
+
             row_u = unary[u_idx]
             row_illegal = [_is_row_hard_illegal(sp, r) for r in range(BOARD_ROWS)]
             for h_idx, rc in enumerate(ALL_BOARD_HEXES):
@@ -1106,9 +1132,9 @@ class PositioningEngine:
                         sc -= 400.0
                 elif sp.archetype == "bruiser":
                     if r == 0:
-                        sc += 26.0
+                        sc += 18.0 if bruiser_row1_pocket else 26.0
                     elif r == 1:
-                        sc += 20.0
+                        sc += 28.0 if bruiser_row1_pocket else 20.0
                     else:  # r == 2
                         sc += (-12.0 if allow_bodyguard else -220.0)
                 elif sp.archetype == "assassin_diver":
@@ -1278,6 +1304,52 @@ class PositioningEngine:
         row_aura_idxs = tuple(i for i, sp in enumerate(specs) if any(it in _ROW_AURA_ITEMS for it in sp.items))
         tf_idxs = tuple(i for i, sp in enumerate(specs) if sp.key == "twistedfate" and i != primary_carry_idx)
 
+        # Cooking Pot adjacency: reward hex_distance == 1 (+32.0) between Bodyguard Emblem holder
+        # (or highest-cost Spatula/Pan/Emblem holder) and main_tank_idx for +70 perm HP/round.
+        def _is_bodyguard_emblem(it: str) -> bool:
+            return "bodyguard" in it and "emblem" in it
+
+        def _is_emblem_or_pan_item(it: str) -> bool:
+            return (
+                "emblem" in it
+                or it in ("spatula", "fryingpan", "tacticianscrown", "tacticianscape", "tacticiansshield", "tftemblemchangeme")
+            )
+
+        cooking_pot_pairs: Tuple[Tuple[int, int], ...] = ()
+        if cooking_pot and main_tank_idx >= 0 and n_units >= 2:
+            bg_holders = [
+                i for i, sp in enumerate(specs)
+                if i != main_tank_idx and any(_is_bodyguard_emblem(it) for it in sp.items)
+            ]
+            if bg_holders:
+                cooking_pot_pairs = tuple((i, main_tank_idx) for i in bg_holders)
+            else:
+                emblem_holders = [
+                    i for i, sp in enumerate(specs)
+                    if i != main_tank_idx and any(_is_emblem_or_pan_item(it) for it in sp.items)
+                ]
+                if emblem_holders:
+                    best_emb = max(
+                        emblem_holders,
+                        key=lambda i: (specs[i].cost, specs[i].priority_score, -i),
+                    )
+                    cooking_pot_pairs = ((best_emb, main_tank_idx),)
+                elif any(_is_emblem_or_pan_item(it) for it in specs[main_tank_idx].items):
+                    front_partners = [
+                        i for i, sp in enumerate(specs)
+                        if i != main_tank_idx and sp.is_frontline_archetype
+                    ]
+                    if front_partners:
+                        best_partner = max(
+                            front_partners,
+                            key=lambda i: (
+                                1 if specs[i].archetype in ("bruiser", "assassin_diver", "midrange") else 0,
+                                specs[i].priority_score,
+                                -i,
+                            ),
+                        )
+                        cooking_pot_pairs = ((main_tank_idx, best_partner),)
+
         has_ionic = [i in ionic_idxs for i in range(n_units)]
         has_evenshroud = [i in evenshroud_idxs for i in range(n_units)]
         wants_isolation = [i in iso_idxs for i in range(n_units)]
@@ -1390,6 +1462,12 @@ class PositioningEngine:
                     for b_i in range(a_i + 1, m_sc):
                         if d_row[h_by_idx[spread_carry_idxs[b_i]]] == 1:
                             total += aoe_spread_pen
+
+            # Cooking Pot (+70 perm HP/round): Emblem holder adjacent to main tank
+            if cooking_pot_pairs:
+                for cp_a, cp_b in cooking_pot_pairs:
+                    if dist28[h_by_idx[cp_a]][h_by_idx[cp_b]] == 1:
+                        total += 32.0
 
             # Row aura (Zeke's / Chalice / Infinity Force / Locket / Banshee's)
             if row_aura_idxs:
@@ -1537,6 +1615,10 @@ class PositioningEngine:
                             val += 55.0
                         if do_anti_aoe_spread and is_spread_carry[u_idx] and is_spread_carry[prev_i]:
                             val += aoe_spread_pen
+                        if cooking_pot_pairs:
+                            for cp_a, cp_b in cooking_pot_pairs:
+                                if (u_idx == cp_a and prev_i == cp_b) or (u_idx == cp_b and prev_i == cp_a):
+                                    val += 32.0
                     if rc[0] == prev_rc[0] and abs(rc[1] - prev_rc[1]) <= 2:
                         if has_row_aura[u_idx]:
                             val += 26.0 if is_carry_for_aura[prev_i] else 12.0

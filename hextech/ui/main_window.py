@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import threading
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -31,6 +32,11 @@ from PySide6.QtWidgets import (
 from ..config import BotConfig, tr
 from ..data.game_constants import ITEM_VI_NAMES, normalize_item_key, strip_accents
 from ..data.metatft_sync import ChampionInfo, MetaComp, MetaTFTDatabase
+try:
+    from ..data.tier_s_plans import get_tier_s_blueprint
+except ImportError:
+    def get_tier_s_blueprint(_comp_or_key: Any) -> Optional[Dict[str, Any]]:
+        return None
 from ..data.riot_client import is_current_process_admin, relaunch_as_admin
 from ..engine.bot_runner import BotRunner
 from ..sound import SoundManager
@@ -74,6 +80,459 @@ CARD_TEXT_TINTS: Dict[int, str] = {
     6: "#FDA4AF",
     7: "#FEF08A",
 }
+
+_TIER_S_PILL_INACTIVE_QSS = (
+    "QPushButton {"
+    " background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 rgba(245,158,11,0.16), stop:1 rgba(15,23,42,0.78));"
+    " color: #FDE68A; border: 1px solid rgba(251,191,36,0.48);"
+    " border-top: 1px solid rgba(253,224,71,0.68); border-radius: 10px;"
+    " font-size: 11px; font-weight: 800; padding: 3px 11px;"
+    "}"
+    "QPushButton:hover {"
+    " background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 rgba(245,158,11,0.34), stop:1 rgba(56,189,248,0.22));"
+    " color: #FFFFFF; border-color: #FDE047;"
+    "}"
+)
+
+_TIER_S_PILL_ACTIVE_QSS = (
+    "QPushButton {"
+    " background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 rgba(56,189,248,0.34), stop:0.55 rgba(245,158,11,0.36), stop:1 rgba(251,191,36,0.28));"
+    " color: #FEF9C3; border: 1.8px solid #FDE047;"
+    " border-top: 1.8px solid #7DD3FC; border-radius: 10px;"
+    " font-size: 11px; font-weight: 900; padding: 3px 11px;"
+    "}"
+    "QPushButton:hover {"
+    " background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 rgba(56,189,248,0.44), stop:1 rgba(245,158,11,0.44));"
+    " color: #FFFFFF; border-color: #FFFFFF;"
+    "}"
+)
+
+
+def _is_tier_s_comp(comp: Optional[MetaComp]) -> bool:
+    if comp is None:
+        return False
+    return bool(getattr(comp, "is_tier_s_pinned", False) or getattr(comp, "tier", "") == "S")
+
+
+def _get_tier_s_rank(comp: MetaComp, fallback_rank: int) -> int:
+    bp = getattr(comp, "build_path", None) or getattr(comp, "build_plan", None)
+    for src in (comp, bp):
+        if src is None:
+            continue
+        for attr in ("tier_s_rank", "pin_rank", "s_rank", "rank"):
+            raw = src.get(attr) if isinstance(src, dict) else getattr(src, attr, None)
+            if raw is not None and not isinstance(raw, bool):
+                try:
+                    val = int(raw)
+                    if val > 0:
+                        return val
+                except (TypeError, ValueError):
+                    pass
+    return max(1, int(fallback_rank))
+
+
+def _order_teams_tier_s_first(teams: List[MetaComp]) -> List[MetaComp]:
+    """Pin Tier S comps at the very top while preserving relative order inside each bucket."""
+    pinned: List[Tuple[int, int, MetaComp]] = []
+    tier_s_meta: List[Tuple[int, MetaComp]] = []
+    rest: List[MetaComp] = []
+    for idx, comp in enumerate(teams):
+        if getattr(comp, "is_tier_s_pinned", False):
+            pinned.append((_get_tier_s_rank(comp, 90 + idx), idx, comp))
+        elif getattr(comp, "tier", "") == "S" and getattr(comp, "source", "") not in ("riot_ingame", "yaml", "code"):
+            tier_s_meta.append((idx, comp))
+        else:
+            rest.append(comp)
+    pinned.sort(key=lambda item: (item[0], item[1]))
+    return [c for _, _, c in pinned] + [c for _, c in tier_s_meta] + rest
+
+
+def _comps_equal(a: Optional[MetaComp], b: Optional[MetaComp]) -> bool:
+    if a is None or b is None:
+        return False
+    if a is b:
+        return True
+    ack = str(getattr(a, "cluster_key", "") or "").strip()
+    bck = str(getattr(b, "cluster_key", "") or "").strip()
+    if ack and bck:
+        return ack == bck and getattr(a, "source", "") == getattr(b, "source", "")
+    return str(getattr(a, "title", "")) == str(getattr(b, "title", ""))
+
+
+def _fmt_rate_pct(val: Any) -> str:
+    if val is None or val == "" or isinstance(val, bool):
+        return ""
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return ""
+        if s.endswith("%"):
+            return s
+        try:
+            val = float(s)
+        except ValueError:
+            return s
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return ""
+    if f <= 0.0:
+        return ""
+    if f <= 1.0:
+        f *= 100.0
+    return f"{f:.1f}%"
+
+
+def _extract_unlock_text(comp: Optional[MetaComp]) -> str:
+    if comp is None:
+        return ""
+    bp = (
+        getattr(comp, "build_path", None)
+        or getattr(comp, "build_plan", None)
+        or getattr(comp, "comp_build_path", None)
+    )
+    tier_bp = get_tier_s_blueprint(comp)
+    for src in (comp, bp, tier_bp):
+        if src is None:
+            continue
+        for attr in ("unlock_badge_vi", "unlock_rule_vi", "unlock_rule", "unlock_summary", "unlock_mission_vi", "unlock_mission", "unlock_vi", "unlock_tip"):
+            raw = src.get(attr) if isinstance(src, dict) else getattr(src, attr, None)
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+        missions = src.get("unlock_missions") if isinstance(src, dict) else getattr(src, "unlock_missions", None)
+        if isinstance(missions, (list, tuple)) and missions:
+            parts: List[str] = []
+            for m in missions[:2]:
+                if isinstance(m, str) and m.strip():
+                    parts.append(m.strip())
+                elif isinstance(m, dict):
+                    txt = str(
+                        m.get("desc_vi")
+                        or m.get("summary_vi")
+                        or m.get("rule_vi")
+                        or m.get("condition_vi")
+                        or m.get("text")
+                        or m.get("title")
+                        or ""
+                    ).strip()
+                    ch = str(m.get("champ_name") or m.get("champ") or "").strip()
+                    if txt:
+                        parts.append(f"{ch.title()}: {txt}" if ch and ch.lower() not in txt.lower() else txt)
+                else:
+                    txt = str(
+                        getattr(m, "desc_vi", "")
+                        or getattr(m, "summary_vi", "")
+                        or getattr(m, "rule_vi", "")
+                        or getattr(m, "condition_vi", "")
+                        or getattr(m, "description_vi", "")
+                        or ""
+                    ).strip()
+                    ch = str(getattr(m, "champ_name", "") or getattr(m, "champ", "") or "").strip()
+                    if txt:
+                        parts.append(f"{ch.title()}: {txt}" if ch and ch.lower() not in txt.lower() else txt)
+            if parts:
+                return parts[0]
+    return ""
+
+
+def _extract_comp_meta_stats(comp: MetaComp) -> Tuple[str, str, str]:
+    bp = (
+        getattr(comp, "build_path", None)
+        or getattr(comp, "build_plan", None)
+        or getattr(comp, "comp_build_path", None)
+    )
+    tier_bp = get_tier_s_blueprint(comp)
+    top4_s = ""
+    win_s = ""
+    for src in (comp, bp, tier_bp):
+        if src is None:
+            continue
+        if not top4_s:
+            for attr in ("top4_rate", "top4_pct", "top4", "top_4_rate"):
+                raw = src.get(attr) if isinstance(src, dict) else getattr(src, attr, None)
+                top4_s = _fmt_rate_pct(raw)
+                if top4_s:
+                    break
+        if not win_s:
+            for attr in ("win_rate", "win_pct", "win", "first_rate"):
+                raw = src.get(attr) if isinstance(src, dict) else getattr(src, attr, None)
+                win_s = _fmt_rate_pct(raw)
+                if win_s:
+                    break
+    return top4_s, win_s, _extract_unlock_text(comp)
+
+
+def _champ_display_name(db: MetaTFTDatabase, ck: str) -> str:
+    s = str(ck or "").strip()
+    if not s:
+        return ""
+    ch = db.champions.get(s) or db.champions.get(s.lower())
+    return ch.name if ch is not None else s.title()
+
+
+def _format_stage_entry(entry: Any, db: MetaTFTDatabase) -> str:
+    if isinstance(entry, str):
+        return entry.strip()
+    if isinstance(entry, dict):
+        lbl = str(entry.get("badge") or entry.get("label") or entry.get("stage_label") or entry.get("phase") or entry.get("title") or "").strip()
+        timing = str(entry.get("timing") or entry.get("level_timing") or entry.get("target_timing") or "").strip()
+        note = str(entry.get("summary_vi") or entry.get("note_vi") or entry.get("action_vi") or entry.get("desc_vi") or entry.get("note") or "").strip()
+        champs = entry.get("champs") or entry.get("add_champs") or []
+    else:
+        lbl = str(getattr(entry, "badge", "") or getattr(entry, "label", "") or getattr(entry, "stage_label", "") or getattr(entry, "phase", "") or getattr(entry, "title", "") or "").strip()
+        timing = str(getattr(entry, "timing", "") or getattr(entry, "level_timing", "") or getattr(entry, "target_timing", "") or "").strip()
+        note = str(getattr(entry, "summary_vi", "") or getattr(entry, "note_vi", "") or getattr(entry, "action_vi", "") or getattr(entry, "desc_vi", "") or getattr(entry, "note", "") or "").strip()
+        champs = getattr(entry, "champs", None) or getattr(entry, "add_champs", None) or []
+    if not note and champs:
+        note = ", ".join(_champ_display_name(db, c) for c in list(champs)[:3])
+    head = " ".join(p for p in (lbl, timing) if p).strip()
+    if head and note:
+        return f"{head} ({note})" if len(note) <= 44 else f"{head}: {note[:48]}…"
+    return head or note
+
+
+def _format_plan_banner(
+    comp: Optional[MetaComp],
+    db: MetaTFTDatabase,
+    rank: int = 0,
+    guide: Optional[Dict[str, Any]] = None,
+) -> str:
+    if isinstance(guide, dict) and guide:
+        direct = str(
+            guide.get("plan_banner_vi")
+            or guide.get("banner_vi")
+            or guide.get("roadmap_vi")
+            or guide.get("plan_summary_vi")
+            or ""
+        ).strip()
+        unlock_b = str(
+            guide.get("unlock_badge_vi")
+            or guide.get("unlock_mission_vi")
+            or guide.get("unlock_rule_vi")
+            or ""
+        ).strip()
+        unlock_done = bool(guide.get("unlock_done", False))
+        if direct:
+            out = direct if direct.startswith("📋") else f"📋 {direct}"
+            if unlock_b and not unlock_done and unlock_b.lstrip("🔓 ").lower() not in out.lower():
+                u_disp = unlock_b if unlock_b.startswith(("🔓", "✅")) else f"🔓 {unlock_b}"
+                out = f"{out}  •  {u_disp}"
+            return out
+
+        g_title = str(guide.get("comp_title") or (comp.title if comp is not None else "")).strip()
+        g_rank = int(guide.get("tier_s_rank") or guide.get("rank") or rank or 0)
+        tag = f"S#{g_rank} {g_title}" if (g_rank > 0 and g_title) else (g_title or "Đội hình")
+        phase_lbl = str(
+            guide.get("phase_badge")
+            or guide.get("phase_label_vi")
+            or guide.get("stage_badge")
+            or guide.get("phase_label")
+            or guide.get("active_stage_label")
+            or ""
+        ).strip()
+        timing_lbl = str(
+            guide.get("next_level_timing")
+            or guide.get("target_level_timing")
+            or guide.get("level_timing")
+            or guide.get("target_timing")
+            or guide.get("timing_vi")
+            or ""
+        ).strip()
+        stages_raw = guide.get("stages") or guide.get("steps") or guide.get("roadmap") or guide.get("phases")
+        parts: List[str] = []
+        if isinstance(stages_raw, (list, tuple)) and stages_raw:
+            for st_item in stages_raw[:4]:
+                seg = _format_stage_entry(st_item, db)
+                if seg:
+                    parts.append(seg)
+
+        # Build compact live active-phase + unlock status prefix, paired with full 4-stage roadmap when comp exists
+        base_roadmap = ""
+        if not parts and comp is not None:
+            static_full = _format_plan_banner(comp, db, rank=g_rank, guide=None)
+            colon_idx = static_full.find("]: ")
+            if colon_idx >= 0:
+                base_roadmap = static_full[colon_idx + 3 :].strip()
+
+        live_bits: List[str] = []
+        if phase_lbl:
+            live_bits.append(f"▶ {phase_lbl}")
+        if timing_lbl and timing_lbl.lower() not in (phase_lbl.lower() + " " + base_roadmap.lower()):
+            live_bits.append(timing_lbl)
+        if unlock_b and not unlock_done:
+            # Prefer concise live progress badge when active_unlock_missions is present
+            missions_raw = guide.get("active_unlock_missions") or []
+            short_u = ""
+            if isinstance(missions_raw, (list, tuple)) and missions_raw:
+                pend = [m for m in missions_raw if isinstance(m, dict) and not m.get("completed")]
+                pick = next((m for m in pend if m.get("urgent")), None) or (pend[0] if pend else None)
+                if isinstance(pick, dict):
+                    ch_n = _champ_display_name(db, str(pick.get("champ_key") or pick.get("champ") or ""))
+                    prog = str(pick.get("progress_text") or "").strip()
+                    if ch_n and prog:
+                        short_u = f"🔓 {ch_n}: {prog}"
+            if not short_u:
+                clean_u = unlock_b if len(unlock_b) <= 52 else (unlock_b[:51] + "…")
+                short_u = clean_u if clean_u.startswith(("🔓", "✅")) else f"🔓 {clean_u}"
+            live_bits.append(short_u)
+
+        if parts:
+            body = " → ".join(parts)
+            if live_bits:
+                body = f"{' • '.join(live_bits)}  |  {body}"
+            return f"📋 Kế hoạch [{tag}]: {body}"
+
+        if base_roadmap:
+            prefix_live = " • ".join(live_bits)
+            body = f"{prefix_live}  |  {base_roadmap}" if prefix_live else base_roadmap
+            return f"📋 Kế hoạch [{tag}]: {body}"
+
+        summary_vi = str(guide.get("step_summary_vi") or guide.get("summary_vi") or "").strip()
+        if summary_vi:
+            body = summary_vi
+            if phase_lbl and phase_lbl.lower() not in body.lower():
+                body = f"▶ {phase_lbl}  |  {body}"
+            if timing_lbl and timing_lbl.lower() not in body.lower():
+                body = f"{body}  •  {timing_lbl}"
+            return f"📋 Kế hoạch [{tag}]: {body}"
+
+        if live_bits:
+            return f"📋 Kế hoạch [{tag}]: {' • '.join(live_bits)}"
+
+    if comp is None:
+        return "📋 Kế hoạch: Chọn 1 đội hình Tier S ở trên (hoặc dropdown) để mở lộ trình 4 giai đoạn, mốc lên cấp & nhiệm vụ Mở Khóa Mùa 19."
+
+    tag = f"S#{rank} {comp.title}" if (rank > 0 and _is_tier_s_comp(comp)) else comp.title
+    unlock_s = _extract_unlock_text(comp)
+    bp = getattr(comp, "build_path", None) or getattr(comp, "build_plan", None) or getattr(comp, "comp_build_path", None)
+    if bp is not None:
+        direct_bp = ""
+        for attr in ("banner_vi", "roadmap_vi", "plan_banner_vi", "plan_summary_vi", "summary_vi"):
+            raw = bp.get(attr) if isinstance(bp, dict) else getattr(bp, attr, None)
+            if isinstance(raw, str) and raw.strip():
+                direct_bp = raw.strip()
+                break
+        if direct_bp:
+            out = direct_bp if direct_bp.startswith("📋") else f"📋 Kế hoạch [{tag}]: {direct_bp}"
+            if unlock_s and unlock_s.lower() not in out.lower():
+                u_disp = unlock_s if unlock_s.startswith("🔓") else f"🔓 {unlock_s}"
+                out = f"{out}  •  {u_disp}"
+            return out
+        raw_stages = (
+            bp.get("stages") or bp.get("steps") or bp.get("phases")
+            if isinstance(bp, dict)
+            else (getattr(bp, "stages", None) or getattr(bp, "steps", None) or getattr(bp, "phases", None))
+        )
+        if isinstance(raw_stages, (list, tuple)) and raw_stages:
+            segs = [_format_stage_entry(s, db) for s in raw_stages[:4]]
+            segs = [s for s in segs if s]
+            if segs:
+                body = " → ".join(segs)
+                if unlock_s and unlock_s.lower() not in body.lower():
+                    u_disp = unlock_s if unlock_s.startswith("🔓") else f"🔓 {unlock_s}"
+                    body = f"{body}  •  {u_disp}"
+                return f"📋 Kế hoạch [{tag}]: {body}"
+
+    # Use curated Patch 19.2 Tier S blueprint timings, unlock missions & cap steps if available
+    tier_bp = get_tier_s_blueprint(comp)
+    if isinstance(tier_bp, dict) and tier_bp:
+        lt = tier_bp.get("level_timings") or getattr(comp, "level_timings", None) or {}
+
+        def _fmt_timing(lvl: int, default_st: str) -> str:
+            t = lt.get(lvl)
+            if isinstance(t, (tuple, list)) and len(t) >= 2:
+                return f"Lv{lvl} @ {int(t[0])}-{int(t[1])}"
+            return f"Lv{lvl} @ {default_st}"
+
+        m0_short = ""
+        missions = tier_bp.get("unlock_missions") or []
+        if missions and isinstance(missions[0], dict):
+            m0 = missions[0]
+            m_type = str(m0.get("type") or "")
+            m_ch = _champ_display_name(db, str(m0.get("champ") or ""))
+            if m_type == "stage2_rerolls":
+                m0_short = f"Đổi {int(m0.get('required_rolls') or 4)} lần trước 2-4 mở {m_ch}"
+            elif m_type == "equip_trait_items":
+                m0_short = f"Đeo {int(m0.get('min_items') or 2)} đồ Beach Pop mở {m_ch}"
+            elif m_type == "field_trait_count":
+                m0_short = f"Kẹp {int(m0.get('min_unique') or 3)} K/DA·Ngoại Đạo mở {m_ch}"
+            else:
+                m0_short = str(m0.get("desc_vi") or "")[:44]
+
+        s2 = f"S2 Mở bài ({m0_short})" if m0_short else "S2 Mở bài giữ máu"
+        cap_add = tier_bp.get("cap_additions") or {}
+        c7 = _champ_display_name(db, cap_add[7][0]) if cap_add.get(7) else ""
+        c8 = _champ_display_name(db, cap_add[8][0]) if cap_add.get(8) else ""
+        c9 = _champ_display_name(db, cap_add[9][0]) if cap_add.get(9) else ""
+
+        if tier_bp.get("dual_roll_split"):
+            r6 = ", ".join(_champ_display_name(db, c) for c in (tier_bp.get("lvl6_3stars") or [])[:2])
+            r7 = ", ".join(_champ_display_name(db, c) for c in (tier_bp.get("lvl7_3stars") or [])[:2])
+            segs = [
+                s2,
+                f"{_fmt_timing(6, '3-2')} Slow-Roll ({r6})",
+                f"{_fmt_timing(7, '4-5')} Roll ({r7})" + (f" + {c7}" if c7 else ""),
+            ]
+            if c8:
+                segs.append(f"Lv8 {c8}")
+            if c9:
+                segs.append(f"Lv9 {c9}")
+            return f"📋 Kế hoạch [{tag}]: " + " → ".join(segs)
+
+        mand = ", ".join(_champ_display_name(db, c) for c in (tier_bp.get("mandatory_3stars") or [])[:3])
+        if tier_bp.get("require_superstar_4x3star"):
+            roll_seg = f"{_fmt_timing(6, '3-3')} Slow-Roll 4× 3★ Siêu Sao ({mand})"
+        else:
+            roll_seg = f"{_fmt_timing(6, '3-2')} Slow-Roll 3★ ({mand})"
+        segs = [s2, roll_seg]
+        if c7:
+            segs.append(f"Lv7 {c7}")
+        if c8:
+            segs.append(f"Lv8 {c8}")
+        if c9:
+            segs.append(f"Lv9 {c9}")
+        return f"📋 Kế hoạch [{tag}]: " + " → ".join(segs)
+
+    # Synthesize crisp 4-stage roadmap from comp play_style, early_options, stars & costs
+    champs = list(comp.champs or [])
+    by_cost = sorted(
+        champs,
+        key=lambda ck: (db.champions[ck].cost if ck in db.champions else 3, ck),
+    )
+    early_src = (
+        (comp.early_options.get("4") or comp.early_options.get("5") or [{}])[0].get("champs")
+        if getattr(comp, "early_options", None)
+        else None
+    ) or by_cost[:4]
+    early_names = ", ".join(_champ_display_name(db, c) for c in list(early_src)[:3])
+    stars = list(getattr(comp, "stars", None) or [])
+    star_names = ", ".join(_champ_display_name(db, c) for c in (stars[:3] or by_cost[:2]))
+    high_champs = [c for c in reversed(by_cost) if (db.champions[c].cost if c in db.champions else 1) >= 4]
+    late_cap = ", ".join(_champ_display_name(db, c) for c in (high_champs[:2] or by_cost[-2:]))
+
+    ps_low = str(comp.play_style or "Fast 8").lower()
+    s2 = f"S2 Mở bài ({unlock_s})" if unlock_s else (f"S2 Mở bài ({early_names})" if early_names else "S2 Mở bài giữ máu")
+    if "lvl 5" in ps_low or "lv5" in ps_low:
+        s3 = f"S3 Lv5 @ 3-1 Slow-Roll 3★ ({star_names})"
+        s4 = f"S4 Lv7-8 Bổ sung ({late_cap})"
+        s5 = "S5 Cap Tộc/Hệ"
+    elif "lvl 6" in ps_low or "lv6" in ps_low:
+        s3 = f"S3 Lv6 @ 3-2 Slow-Roll 3★ ({star_names})"
+        s4 = f"S4 Lv7-8 Kích hệ ({late_cap})"
+        s5 = "S5 Lv9 Cap bài"
+    elif "lvl 7" in ps_low or "lv7" in ps_low:
+        s3 = "S3 Lv6 @ 3-2 Cầu nối"
+        s4 = f"S4 Lv7 @ 4-1 Slow-Roll 3★ ({star_names})"
+        s5 = f"S5 Lv8-9 Cap ({late_cap})"
+    elif "fast 9" in ps_low or "fast9" in ps_low:
+        s3 = "S3 Lv6 @ 3-2 / Lv7 @ 3-5 Giữ chuỗi"
+        s4 = "S4 Lv8 @ 4-2 Ổn định sân"
+        s5 = f"S5 Lv9 @ 5-1 Cap 5v ({late_cap})"
+    else:
+        s3 = "S3 Lv6 @ 3-2 Cầu nối"
+        s4 = f"S4 Lv8 @ 4-2 Roll Carry ({late_cap})"
+        s5 = "S5 Lv9 Cap 5v"
+    return f"📋 Kế hoạch [{tag}]: {s2} → {s3} → {s4} → {s5}"
 
 
 class PillToggleSwitch(QWidget):
@@ -343,6 +802,10 @@ class HextechMainWindow(QMainWindow):
         self._last_auto_btn_visual: Optional[Tuple] = None
         self._last_xa_btn_visual: Optional[Tuple] = None
         self._last_status_badge: Optional[str] = None
+        self._last_plan_banner_text: str = ""
+        self._last_tier_s_active_idx: int = -2
+        self._has_live_step_guide: bool = False
+        self._tier_s_pills: List[Tuple[MetaComp, QPushButton, int]] = []
         self.sound = SoundManager(
             enabled=cfg.sound_enabled,
             dnd_muted=bool(cfg.dnd_mode and not (self._last_is_tft_fg or self._last_is_app_fg)),
@@ -847,6 +1310,47 @@ class HextechMainWindow(QMainWindow):
         row2.addWidget(btn_pick)
         lay.addLayout(row2)
 
+        # Row 2b: 1-Click Tier S Quick-Select Strip directly below Row 2
+        self.tier_s_strip_frame = QFrame()
+        self.tier_s_strip_frame.setObjectName("tier_s_strip")
+        self.tier_s_strip_frame.setStyleSheet(
+            "QFrame#tier_s_strip { background: rgba(245,158,11,0.08); border: 1px solid rgba(251,191,36,0.28);"
+            " border-top: 1px solid rgba(253,224,71,0.40); border-radius: 11px; }"
+        )
+        ts_lay = QHBoxLayout(self.tier_s_strip_frame)
+        ts_lay.setContentsMargins(10, 5, 10, 5)
+        ts_lay.setSpacing(7)
+        self.tier_s_title_lbl = QLabel("⭐ TIER S 19.2:")
+        self.tier_s_title_lbl.setStyleSheet(
+            "background: transparent; border: none; font-size: 11px; font-weight: 900; color: #FDE68A; letter-spacing: 0.4px;"
+        )
+        ts_lay.addWidget(self.tier_s_title_lbl)
+        self.tier_s_pills_lay = QHBoxLayout()
+        self.tier_s_pills_lay.setContentsMargins(0, 0, 0, 0)
+        self.tier_s_pills_lay.setSpacing(6)
+        ts_lay.addLayout(self.tier_s_pills_lay, 1)
+        self.tier_s_strip_frame.setVisible(False)
+        lay.addWidget(self.tier_s_strip_frame)
+
+        # Row 2c: Compact Live Build-Plan Strip right below the Tier S pills
+        self.plan_banner_frame = QFrame()
+        self.plan_banner_frame.setObjectName("plan_banner")
+        self.plan_banner_frame.setStyleSheet(
+            "QFrame#plan_banner { background: rgba(14, 27, 50, 0.78); border: 1px solid rgba(56, 189, 248, 0.34);"
+            " border-top: 1px solid rgba(253, 224, 71, 0.28); border-radius: 10px; }"
+        )
+        pb_lay = QHBoxLayout(self.plan_banner_frame)
+        pb_lay.setContentsMargins(10, 6, 10, 6)
+        pb_lay.setSpacing(6)
+        self.plan_banner_lbl = QLabel(
+            "📋 Kế hoạch: Chọn 1 đội hình Tier S ở trên (hoặc dropdown) để mở lộ trình 4 giai đoạn, mốc lên cấp & nhiệm vụ Mở Khóa Mùa 19."
+        )
+        self.plan_banner_lbl.setWordWrap(True)
+        self.plan_banner_lbl.setStyleSheet("background: transparent; border: none; font-size: 11px; font-weight: 600; color: #E0F2FE;")
+        self._last_plan_banner_text = self.plan_banner_lbl.text()
+        pb_lay.addWidget(self.plan_banner_lbl, 1)
+        lay.addWidget(self.plan_banner_frame)
+
         # Row 3: Lọc bậc: [Tất cả] (1) (2) (3) (4) (5) (7) | Tộc/Hệ: [Dropdown] [+ Chọn hệ]
         row3 = QHBoxLayout()
         row3.setSpacing(6)
@@ -954,6 +1458,8 @@ class HextechMainWindow(QMainWindow):
             self.runner.auto_pivot_signal.connect(self.apply_comp)
         if hasattr(self.runner, "foreground_signal"):
             self.runner.foreground_signal.connect(self._on_foreground_changed)
+        if hasattr(self.runner, "step_guide_signal"):
+            self.runner.step_guide_signal.connect(self._on_step_guide_update)
         self.icons_ready_signal.connect(self._on_icons_downloaded)
         self.sync_done_signal.connect(self._on_sync_done)
         self.comp_details_ready_signal.connect(self._on_comp_details_ready)
@@ -1005,7 +1511,7 @@ class HextechMainWindow(QMainWindow):
                 ig.play_style = closest.play_style
                 ig.cluster_id = closest.cluster_id
                 ig.cluster_key = closest.cluster_key
-        self.all_teams = ingame + list(self.db.comps)
+        self.all_teams = _order_teams_tier_s_first(ingame + list(self.db.comps))
 
         self._populate_comp_dropdown()
         self._rebuild_grid()
@@ -1024,12 +1530,133 @@ class HextechMainWindow(QMainWindow):
             self.floating_overlay.refresh_target_strip(force=True)
 
     def _populate_comp_dropdown(self) -> None:
+        self.all_teams = _order_teams_tier_s_first(self.all_teams)
         self.comp_cb.blockSignals(True)
         self.comp_cb.clear()
-        self.comp_cb.addItem(tr(self.cfg.language, "select_comp_placeholder"))
-        for comp in self.all_teams:
-            self.comp_cb.addItem(f"{comp.title} ({len(comp.champs)} tướng)  •  {comp.avg_place}")
+        self.comp_cb.addItem(tr(self.cfg.language, "select_comp_placeholder"), None)
+        s_rank_counter = 0
+        matched_idx = -1
+        for idx, comp in enumerate(self.all_teams):
+            if _is_tier_s_comp(comp):
+                s_rank_counter += 1
+                rank = _get_tier_s_rank(comp, s_rank_counter)
+                label = f"⭐ [S#{rank}] {comp.title} ({len(comp.champs)} tướng)  •  {comp.avg_place}  •  {comp.play_style}"
+            else:
+                label = f"[{comp.tier}] {comp.title} ({len(comp.champs)} tướng)  •  {comp.avg_place}"
+            self.comp_cb.addItem(label, comp)
+            if matched_idx < 0 and _comps_equal(self.active_comp, comp):
+                matched_idx = idx
+        if matched_idx >= 0:
+            self.active_team_idx = matched_idx
+            self.comp_cb.setCurrentIndex(matched_idx + 1)
         self.comp_cb.blockSignals(False)
+        self._rebuild_tier_s_strip()
+
+    def _rebuild_tier_s_strip(self) -> None:
+        while self.tier_s_pills_lay.count():
+            item = self.tier_s_pills_lay.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        self._tier_s_pills.clear()
+        self._last_tier_s_active_idx = -2
+
+        tier_s_comps = [c for c in self.all_teams if _is_tier_s_comp(c)][:3]
+        if not tier_s_comps:
+            self.tier_s_strip_frame.setVisible(False)
+            return
+
+        self.tier_s_strip_frame.setVisible(True)
+        for idx, comp in enumerate(tier_s_comps, start=1):
+            rank = _get_tier_s_rank(comp, idx)
+            avg_clean = str(getattr(comp, "avg_place", "") or f"{getattr(comp, 'avg_num', 4.20):.2f}").lstrip("#").strip()
+            btn = QPushButton(f"⭐ S#{rank} {comp.title} • {avg_clean}")
+            btn.setFixedHeight(28)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setStyleSheet(_TIER_S_PILL_INACTIVE_QSS)
+
+            top4_s, win_s, unlock_s = _extract_comp_meta_stats(comp)
+            stat_bits = [f"Avg {comp.avg_place}"]
+            if top4_s:
+                stat_bits.append(f"Top 4: {top4_s}")
+            if win_s:
+                stat_bits.append(f"Win: {win_s}")
+            elif getattr(comp, "count", 0):
+                stat_bits.append(f"{int(comp.count):,} trận")
+            tt_lines = [
+                f"<b>⭐ S#{rank} {html.escape(comp.title)}</b>",
+                f"Lối chơi: <b>{html.escape(str(comp.play_style))}</b>  •  {' • '.join(html.escape(b) for b in stat_bits)}",
+            ]
+            if unlock_s:
+                tt_lines.append(f"<span style='color:#FDE68A;'>🔓 Mở khóa Mùa 19: {html.escape(unlock_s)}</span>")
+            else:
+                tt_lines.append("<span style='color:#7DD3FC;'>Bấm 1 click để khóa bài, BIS & lộ trình 4 giai đoạn</span>")
+            btn.setToolTip("<br/>".join(tt_lines))
+            btn.clicked.connect(lambda _c, cp=comp: self.apply_comp(cp))
+            self.tier_s_pills_lay.addWidget(btn)
+            self._tier_s_pills.append((comp, btn, rank))
+
+        self.tier_s_pills_lay.addStretch()
+        self._refresh_tier_s_pill_highlight()
+
+    def _refresh_tier_s_pill_highlight(self) -> None:
+        active_idx = -1
+        for i, (comp, _btn, _rank) in enumerate(self._tier_s_pills):
+            if _comps_equal(self.active_comp, comp):
+                active_idx = i
+                break
+        if active_idx == self._last_tier_s_active_idx:
+            return
+        self._last_tier_s_active_idx = active_idx
+        for i, (_comp, btn, _rank) in enumerate(self._tier_s_pills):
+            btn.setStyleSheet(_TIER_S_PILL_ACTIVE_QSS if i == active_idx else _TIER_S_PILL_INACTIVE_QSS)
+
+    def _find_tier_s_rank_for_comp(self, comp: Optional[MetaComp]) -> int:
+        if comp is None or not _is_tier_s_comp(comp):
+            return 0
+        for p_comp, _btn, rank in self._tier_s_pills:
+            if _comps_equal(p_comp, comp):
+                return rank
+        s_cnt = 0
+        for c in self.all_teams:
+            if _is_tier_s_comp(c):
+                s_cnt += 1
+                if _comps_equal(c, comp):
+                    return _get_tier_s_rank(c, s_cnt)
+        return _get_tier_s_rank(comp, 1)
+
+    def _set_plan_banner_text(self, text: str) -> None:
+        clean = str(text or "").strip()
+        if clean == self._last_plan_banner_text:
+            return
+        self._last_plan_banner_text = clean
+        self.plan_banner_lbl.setText(clean)
+
+    def _refresh_plan_banner_from_comp(self, comp: Optional[MetaComp]) -> None:
+        rank = self._find_tier_s_rank_for_comp(comp)
+        live_guide: Optional[Dict[str, Any]] = None
+        if comp is not None:
+            for getter in ("get_step_guide", "get_active_step_guide"):
+                fn = getattr(self.runner, getter, None)
+                if callable(fn):
+                    try:
+                        res = fn()
+                        if isinstance(res, dict) and res:
+                            live_guide = res
+                            break
+                    except Exception:
+                        pass
+        txt = _format_plan_banner(comp, self.db, rank=rank, guide=live_guide)
+        self._set_plan_banner_text(txt)
+
+    def _on_step_guide_update(self, guide: Any) -> None:
+        if not isinstance(guide, dict) or not guide:
+            self._has_live_step_guide = False
+            self._refresh_plan_banner_from_comp(self.active_comp)
+            return
+        self._has_live_step_guide = True
+        rank = self._find_tier_s_rank_for_comp(self.active_comp)
+        txt = _format_plan_banner(self.active_comp, self.db, rank=rank, guide=guide)
+        self._set_plan_banner_text(txt)
 
     # ---- Champion Grid ----
     def _set_cost_filter(self, cost: int) -> None:
@@ -1141,17 +1768,21 @@ class HextechMainWindow(QMainWindow):
     def clear_selection(self) -> None:
         self.selected_champs.clear()
         self.active_comp = None
+        self._has_live_step_guide = False
         for card in self._cards.values():
             card.set_selected(False)
         self.comp_cb.blockSignals(True)
         self.comp_cb.setCurrentIndex(0)
         self.comp_cb.blockSignals(False)
+        self._refresh_tier_s_pill_highlight()
+        self._refresh_plan_banner_from_comp(None)
         self._sync_selection_to_runner()
         if self.augment_dialog is not None:
             self.augment_dialog.set_active_comp(None)
 
     def apply_comp(self, comp: MetaComp) -> None:
         self.active_comp = comp
+        self._has_live_step_guide = False
         self.selected_champs = {c for c in comp.champs if c in self.db.champions} or set(comp.champs)
         for ck, card in self._cards.items():
             card.set_selected(ck in self.selected_champs)
@@ -1185,6 +1816,8 @@ class HextechMainWindow(QMainWindow):
             self.comp_cb.blockSignals(False)
 
         self._sync_selection_to_runner()
+        self._refresh_tier_s_pill_highlight()
+        self._refresh_plan_banner_from_comp(comp)
         if self.augment_dialog is not None:
             self.augment_dialog.set_active_comp(comp)
         self.append_log(f"🎯 Đã chọn đội hình: {comp.title} ({len(self.selected_champs)} tướng • {comp.play_style} • {comp.avg_place})")
@@ -1198,6 +1831,8 @@ class HextechMainWindow(QMainWindow):
     def _on_comp_details_ready(self, comp: MetaComp) -> None:
         if self.active_comp is comp:
             self.runner.refresh_ghost_board()
+            if not self._has_live_step_guide:
+                self._refresh_plan_banner_from_comp(comp)
             if self.floating_overlay:
                 self.floating_overlay.update_active_comp(comp)
             if self.augment_dialog is not None:
@@ -1214,9 +1849,13 @@ class HextechMainWindow(QMainWindow):
             self.floating_overlay.update_targets(sorted_targets, self.active_comp)
 
     def _on_comp_combo_changed(self, idx: int) -> None:
-        if idx <= 0 or idx - 1 >= len(self.all_teams):
+        if idx <= 0:
             return
-        self.apply_comp(self.all_teams[idx - 1])
+        comp = self.comp_cb.itemData(idx)
+        if isinstance(comp, MetaComp):
+            self.apply_comp(comp)
+        elif idx - 1 < len(self.all_teams):
+            self.apply_comp(self.all_teams[idx - 1])
 
     def _import_code(self) -> None:
         raw = self.search_edit.text().strip() or QGuiApplication.clipboard().text().strip()

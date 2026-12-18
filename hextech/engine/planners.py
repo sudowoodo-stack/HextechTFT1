@@ -25,6 +25,234 @@ from ..data.game_constants import (
 )
 from ..data.metatft_sync import AugmentInfo, MetaComp, MetaTFTDatabase, assign_unique_board_slots
 
+try:
+    from ..data.tier_s_plans import get_tier_s_blueprint
+except Exception:
+    get_tier_s_blueprint = None  # type: ignore[assignment]
+
+
+def _sg_attr(obj: Any, key: str, default: Any = None) -> Any:
+    """Safely read an attribute or dict key from a step_guide / mission object."""
+    if obj is None:
+        return default
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def _lookup_tier_s_blueprint(comp_or_key: Any) -> Optional[Dict[str, Any]]:
+    """Safely resolve a Tier S blueprint dict via tier_s_plans.get_tier_s_blueprint when available."""
+    if comp_or_key is None or not callable(get_tier_s_blueprint):
+        return None
+    try:
+        bp = get_tier_s_blueprint(comp_or_key)
+        if isinstance(bp, dict) and bp:
+            return bp
+    except Exception:
+        pass
+    return None
+
+
+def _comp_cluster_key(target_comp: Optional[MetaComp], step_guide: Optional[Any] = None) -> str:
+    """Resolve canonical cluster key (e.g. '431000', '431005', '431010') from target_comp / blueprint / step_guide."""
+    if target_comp is not None:
+        for fld in ("cluster_key", "cluster_id"):
+            val = str(getattr(target_comp, fld, "") or "").strip()
+            if val in ("431000", "431005", "431010"):
+                return val
+        bp = _lookup_tier_s_blueprint(target_comp)
+        if bp and str(bp.get("cluster_key") or "").strip():
+            return str(bp["cluster_key"]).strip()
+        ck = str(getattr(target_comp, "cluster_key", "") or getattr(target_comp, "cluster_id", "") or "").strip()
+        if ck:
+            return ck
+    if step_guide is not None:
+        for fld in ("cluster_key", "comp_id"):
+            val = str(_sg_attr(step_guide, fld, "") or "").strip()
+            if val:
+                return val
+    return ""
+
+
+def _canon_item_match_key(ik: str) -> str:
+    """Canonical base key for trap/emblem matching (maps Radiant->base and *19emblem->*emblem)."""
+    nk = normalize_item_key(str(ik or ""))
+    if not nk:
+        return ""
+    if nk.endswith("radiant") and len(nk) > 7:
+        base = normalize_item_key(nk[:-7])
+        if base:
+            nk = base
+    if nk.endswith("emblem"):
+        nk = re.sub(r"\d+emblem$", "emblem", nk)
+    return nk
+
+
+def _normalize_fallback_augments(raw_fb: Any) -> Dict[str, str]:
+    """Normalize Tier S blueprint fallback_augments ({'S': [...], 'A': [...]} or {'DA_...': 'S'}) -> {id: grade}."""
+    out: Dict[str, str] = {}
+    if isinstance(raw_fb, dict):
+        for k, v in raw_fb.items():
+            ku = str(k or "").strip().upper()
+            if ku in ("S+", "S", "A", "B", "C", "D") and isinstance(v, (list, tuple, set)):
+                for aid in v:
+                    aid_s = str(aid or "").strip()
+                    if aid_s and aid_s not in out:
+                        out[aid_s] = ku
+            elif isinstance(v, str):
+                aid_s = str(k or "").strip()
+                gu = v.strip().upper()
+                if aid_s and gu:
+                    out[aid_s] = gu
+            elif isinstance(v, dict):
+                aid_s = str(k or "").strip()
+                gu = str(v.get("tier") or v.get("grade") or "").strip().upper()
+                if aid_s and gu:
+                    out[aid_s] = gu
+    elif isinstance(raw_fb, (list, tuple, set)):
+        for entry in raw_fb:
+            if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+                aid_s = str(entry[0] or "").strip()
+                gu = str(entry[1] or "A").strip().upper()
+                if aid_s:
+                    out[aid_s] = gu
+            elif isinstance(entry, dict):
+                aid_s = str(entry.get("api_name") or entry.get("name") or "").strip()
+                gu = str(entry.get("tier") or entry.get("grade") or "A").strip().upper()
+                if aid_s:
+                    out[aid_s] = gu
+            elif isinstance(entry, str) and entry.strip():
+                out[entry.strip()] = "A"
+    return out
+
+
+def _parse_timing_value(val: Any) -> Optional[Tuple[int, int]]:
+    if isinstance(val, (list, tuple)) and len(val) == 2:
+        try:
+            s_i, r_i = int(val[0]), int(val[1])
+            if s_i >= 1 and r_i >= 1:
+                return (s_i, r_i)
+        except (TypeError, ValueError):
+            return None
+    if isinstance(val, str):
+        return parse_stage(val)
+    if isinstance(val, dict):
+        st = val.get("stage")
+        rd = val.get("round")
+        if st not in (None, "") and rd not in (None, ""):
+            try:
+                s_i, r_i = int(st), int(rd)
+                if s_i >= 1 and r_i >= 1:
+                    return (s_i, r_i)
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def _extract_level_timings(
+    step_guide: Optional[Any],
+    target_comp: Optional[MetaComp],
+) -> Dict[int, Tuple[int, int]]:
+    """Extract empirical {level: (stage, round)} merging blueprint <- target_comp <- step_guide."""
+    out: Dict[int, Tuple[int, int]] = {}
+    bp = _lookup_tier_s_blueprint(target_comp)
+    sources = (
+        bp.get("level_timings") if isinstance(bp, dict) else None,
+        getattr(target_comp, "level_timings", None) if target_comp is not None else None,
+        _sg_attr(step_guide, "level_timings", None),
+    )
+    for src in sources:
+        if isinstance(src, dict):
+            for k, v in src.items():
+                try:
+                    lvl = int(str(k).strip())
+                except (TypeError, ValueError):
+                    continue
+                parsed = _parse_timing_value(v)
+                if 2 <= lvl <= 10 and parsed is not None:
+                    out[lvl] = parsed
+        elif isinstance(src, (list, tuple)):
+            for entry in src:
+                if not isinstance(entry, dict):
+                    continue
+                try:
+                    lvl = int(entry.get("level"))
+                except (TypeError, ValueError):
+                    continue
+                parsed = _parse_timing_value(entry)
+                if 2 <= lvl <= 10 and parsed is not None:
+                    out[lvl] = parsed
+    return out
+
+
+def _extract_mandatory_3star_from_unit_stats(
+    target_comp: Optional[MetaComp],
+    db: Optional[MetaTFTDatabase],
+    cost_cap: int = 3,
+    threshold: float = 0.65,
+) -> List[str]:
+    """Derive mandatory 3★ units (cost <= cost_cap, star3_rate >= threshold) from MetaComp.unit_stats."""
+    if target_comp is None:
+        return []
+    raw_us = getattr(target_comp, "unit_stats", None)
+    if not raw_us:
+        return []
+
+    def _unit_cost(ck: str) -> int:
+        ch = db.champions.get(ck) if (db is not None and getattr(db, "champions", None)) else None
+        return int(ch.cost) if ch else 1
+
+    ranked: List[Tuple[float, str]] = []
+    seen: Set[str] = set()
+
+    if isinstance(raw_us, dict):
+        items_iter: List[Tuple[str, Any]] = list(raw_us.items())
+    elif isinstance(raw_us, (list, tuple)):
+        items_iter = [
+            (str(e.get("unit") or e.get("champ_key") or e.get("key") or ""), e)
+            for e in raw_us
+            if isinstance(e, dict)
+        ]
+    else:
+        return []
+
+    for raw_ck, stats in items_iter:
+        ck = normalize_champ_key(str(raw_ck))
+        if not ck or ck == "unknown" or ck in seen or _unit_cost(ck) > cost_cap:
+            continue
+        rate = 0.0
+        if isinstance(stats, (int, float)):
+            rate = float(stats)
+        elif isinstance(stats, dict):
+            raw_r = (
+                stats.get("star3_rate")
+                if stats.get("star3_rate") is not None
+                else (
+                    stats.get("star_3_rate")
+                    if stats.get("star_3_rate") is not None
+                    else stats.get("tier3_rate")
+                )
+            )
+            if raw_r is not None:
+                try:
+                    rate = float(raw_r)
+                except (TypeError, ValueError):
+                    rate = 0.0
+            elif isinstance(stats.get("tiers"), (list, tuple)):
+                for t_row in stats["tiers"]:
+                    if isinstance(t_row, dict):
+                        try:
+                            if int(t_row.get("tier") or 0) >= 3:
+                                rate += float(t_row.get("pcnt") or 0.0)
+                        except (TypeError, ValueError):
+                            pass
+        if rate >= threshold:
+            seen.add(ck)
+            ranked.append((rate, ck))
+
+    ranked.sort(key=lambda x: x[0], reverse=True)
+    return [ck for _, ck in ranked]
+
 UNIQUE_PER_CHAMP_ITEMS: Set[str] = {
     normalize_item_key(x)
     for x in getattr(
@@ -274,6 +502,7 @@ def is_board_stabilized(
     overall_win_chance: float = 50.0,
     play_style_override: str = "auto",
     target_champs: Optional[List[str]] = None,
+    step_guide: Optional[Any] = None,
 ) -> bool:
     """Detect whether the current board has stabilized enough to stop rolling and push the next level."""
     if not state_dict:
@@ -288,7 +517,9 @@ def is_board_stabilized(
         return False
 
     level = max(1, int(state_dict.get("level") or 1))
-    hp = int(state_dict.get("hp") or 100)
+    hp = int(state_dict.get("hp") if state_dict.get("hp") is not None else 100)
+    st_tuple = parse_stage(str(state_dict.get("stage") or "2-1")) or (2, 1)
+    stage_num, _round_num = st_tuple
     eff_champs = (
         list(target_champs)
         if target_champs is not None
@@ -301,23 +532,124 @@ def is_board_stabilized(
         ch = db.champions.get(ck) if (db is not None and getattr(db, "champions", None)) else None
         return int(ch.cost) if ch else 1
 
-    # Collect max star per unit across board (and bench for slow-roll 3★ check)
+    # Collect max star, copy counts & 3★ total across board + bench
     board_units = list(board.values())
     board_max_star: Dict[str, int] = {}
+    all_copies: Counter[str] = Counter()
+    count_3star = 0
     for u in board_units:
         uk = normalize_champ_key(u.get("key", ""))
         if uk and uk != "unknown":
-            board_max_star[uk] = max(board_max_star.get(uk, 0), int(u.get("star", 1)))
+            st_u = max(1, int(u.get("star", 1) or 1))
+            board_max_star[uk] = max(board_max_star.get(uk, 0), st_u)
+            all_copies[uk] += (9 if st_u >= 3 else (3 if st_u == 2 else 1))
+            if st_u >= 3:
+                count_3star += 1
 
     all_max_star = dict(board_max_star)
     for u in bench.values():
         uk = normalize_champ_key(u.get("key", ""))
         if uk and uk != "unknown":
-            all_max_star[uk] = max(all_max_star.get(uk, 0), int(u.get("star", 1)))
+            st_u = max(1, int(u.get("star", 1) or 1))
+            all_max_star[uk] = max(all_max_star.get(uk, 0), st_u)
+            all_copies[uk] += (9 if st_u >= 3 else (3 if st_u == 2 else 1))
+            if st_u >= 3:
+                count_3star += 1
 
-    # Slow-roll comps (lvl 5 / 6 / 7): stabilized iff primary <=3g target carries reached 3★
-    is_slow_roll = any(f"lvl {tl}" in ps or f"lv{tl}" in ps or f"lv {tl}" in ps for tl in (5, 6, 7))
+    bp = _lookup_tier_s_blueprint(target_comp) or {}
+    ckey = _comp_cluster_key(target_comp, step_guide)
+    dual_levels: Set[int] = set()
+    raw_sg_dual = _sg_attr(step_guide, "dual_roll_levels", None)
+    if isinstance(raw_sg_dual, (list, tuple, set)):
+        for lv_x in raw_sg_dual:
+            try:
+                dual_levels.add(int(lv_x))
+            except (TypeError, ValueError):
+                pass
+    elif bp.get("dual_roll_split") and isinstance(bp.get("roll_levels"), (list, tuple, set)):
+        for lv_x in bp["roll_levels"]:
+            try:
+                dual_levels.add(int(lv_x))
+            except (TypeError, ValueError):
+                pass
+
+    require_superstar = (
+        ckey == "431005"
+        or bool(bp.get("require_superstar_4x3star", False))
+        or bool(_sg_attr(step_guide, "require_superstar_4x3star", False))
+    )
+    is_dual_6_7 = (ckey == "431010") or (6 in dual_levels and 7 in dual_levels)
+
+    # Slow-roll comps (lvl 5 / 6 / 7): Tier S multi-3★ / dual-roll rules + MetaTFT unit_stats fallback
+    is_slow_roll = (
+        any(f"lvl {tl}" in ps or f"lv{tl}" in ps or f"lv {tl}" in ps for tl in (5, 6, 7))
+        or require_superstar
+        or is_dual_6_7
+    )
     if is_slow_roll:
+        # 1) Bodyguard Jax Superstar (431005 / require_superstar_4x3star): >=4 total 3★ + core trio (jax, seraphine, nasus)
+        #    Respects step_guide overrides (e.g. missed-Seraphine Renata escape: 3× 3★ on jax/nasus/lillia).
+        if require_superstar:
+            if hp <= 28 and stage_num >= 5 and count_3star >= 3:
+                return True
+            sg_mand = _sg_attr(step_guide, "mandatory_3stars", None)
+            raw_trio = (
+                sg_mand
+                if (isinstance(sg_mand, (list, tuple, set)) and len(sg_mand) > 0)
+                else (bp.get("mandatory_3stars") or bp.get("mandatory_3star") or ("jax", "seraphine", "nasus"))
+            )
+            core_trio = [normalize_champ_key(c) for c in raw_trio if normalize_champ_key(c)] or [
+                "jax",
+                "seraphine",
+                "nasus",
+            ]
+            sg_min = _sg_attr(step_guide, "min_3star_count", None)
+            if sg_min is not None and int(sg_min or 0) > 0:
+                min_3s = int(sg_min)
+            else:
+                min_3s = max(4, int(bp.get("min_3star_count", 4) or 4))
+            return count_3star >= min_3s and all(all_max_star.get(ck, 0) >= 3 for ck in core_trio)
+
+        # 2) Juggernaut Ashe (431000): ALL 3 mandatory 2-cost carries (ashe, annie, lulu) at 3★
+        if ckey == "431000":
+            if hp <= 28 and stage_num >= 5 and count_3star >= 2:
+                return True
+            raw_mand = bp.get("mandatory_3stars") or bp.get("mandatory_3star") or ("ashe", "annie", "lulu")
+            mand_ashe = [normalize_champ_key(c) for c in raw_mand if normalize_champ_key(c)] or [
+                "ashe",
+                "annie",
+                "lulu",
+            ]
+            return all(all_max_star.get(ck, 0) >= 3 for ck in mand_ashe)
+
+        # 3) Renegade Qiyana (431010 — Dual-Level Lv6 -> Lv7 Reroll)
+        if is_dual_6_7:
+            raw_lv6 = bp.get("lvl6_3stars") or bp.get("lv6_mandatory_3star") or ("qiyana", "gragas")
+            lv6_targets = [normalize_champ_key(c) for c in raw_lv6 if normalize_champ_key(c)] or ["qiyana", "gragas"]
+            if level <= 6:
+                if all(all_max_star.get(ck, 0) >= 3 for ck in lv6_targets):
+                    return True
+                return all_max_star.get(lv6_targets[0], 0) >= 3 and st_tuple >= (4, 5)
+            # Lv7+ (Lv7 -> Lv8 push): require Evelynn 3★ (+ Ekko 3★ if >=6 copies held) OR Stage >= 5-5 / HP <= 30
+            if st_tuple >= (5, 5) or hp <= 30:
+                return True
+            raw_lv7 = bp.get("lvl7_3stars") or bp.get("lv7_mandatory_3star") or ("evelynn", "ekko")
+            lv7_list = [normalize_champ_key(c) for c in raw_lv7 if normalize_champ_key(c)] or ["evelynn", "ekko"]
+            lv7_main = lv7_list[0]
+            lv7_opt = lv7_list[1] if len(lv7_list) > 1 else "ekko"
+            if all_max_star.get(lv7_main, 0) < 3:
+                return False
+            if lv7_opt and all_copies.get(lv7_opt, 0) >= 6 and all_max_star.get(lv7_opt, 0) < 3:
+                return False
+            return True
+
+        # 4) General MetaTFT unit_stats fallback (star3_rate >= 0.65)
+        us_mandatory = _extract_mandatory_3star_from_unit_stats(target_comp, db, cost_cap=3, threshold=0.65)
+        if us_mandatory:
+            if len(us_mandatory) >= 3 and hp <= 28 and stage_num >= 5 and count_3star >= len(us_mandatory) - 1:
+                return True
+            return all(all_max_star.get(ck, 0) >= 3 for ck in us_mandatory)
+
         primary_carries: List[str] = [
             normalize_champ_key(c)
             for c in inferred_stars
@@ -593,6 +925,7 @@ class AugmentDirectives:
     salvage_bin: bool = False            # True for DA_SalvageBin / DA_SalvageBinPlus
     lucky_gloves: bool = False
     thief_gloves_priority: bool = False  # True for DA_LuckyGloves*
+    cooking_pot: bool = False            # True for DA_CookingPot (Nồi Nấu Ăn)
     lock_board_units: bool = False       # True for DA_NoScoutNoPivot
     double_trouble: bool = False         # True for DA_DoubleTrouble
     golden_egg_active: bool = False      # True for DA_GoldenEgg
@@ -638,6 +971,7 @@ class AugmentDirectives:
             or self.solo_leveling
             or self.exiles
             or self.exiles_isolated
+            or self.cooking_pot
         )
 
     @classmethod
@@ -770,6 +1104,8 @@ class AugmentDirectives:
             if any(t.startswith(("luckygloves", "donidonggiay")) for t in toks):
                 d.lucky_gloves = True
                 d.thief_gloves_priority = True
+            if any(t.startswith(("cookingpot", "noinauan")) for t in toks):
+                d.cooking_pot = True
 
             # Board / Strategy / Positioning rules
             if toks & {"noscoutnopivot", "nhammatchoibua"}:
@@ -1437,9 +1773,17 @@ class AugmentAdvisor:
         if target_comp is not None:
             comp_traits_norm = {strip_accents(t).lower().strip() for t in (target_comp.traits or []) if t}
             comp_augs = getattr(target_comp, "comp_augments", None) or {}
+            rec_augs = getattr(target_comp, "recommended_augments", None) or []
+            eff_comp_augs: Dict[str, str] = dict(comp_augs) if isinstance(comp_augs, dict) else {}
+            used_bp_fallback_augs = False
+            if not eff_comp_augs and not rec_augs:
+                bp_aug = _lookup_tier_s_blueprint(target_comp)
+                if isinstance(bp_aug, dict) and bp_aug.get("fallback_augments"):
+                    eff_comp_augs = _normalize_fallback_augments(bp_aug.get("fallback_augments"))
+                    used_bp_fallback_augs = bool(eff_comp_augs)
             matched_grade = ""
-            if isinstance(comp_augs, dict) and comp_augs:
-                for k_ca, g_ca in comp_augs.items():
+            if eff_comp_augs:
+                for k_ca, g_ca in eff_comp_augs.items():
                     if (
                         k_ca == aug.api_name
                         or k_ca == getattr(aug, "uid", "")
@@ -1448,11 +1792,12 @@ class AugmentAdvisor:
                         matched_grade = str(g_ca or "").upper().strip()
                         break
             if matched_grade in ("S+", "S"):
-                _add(16.0, f"Lõi tủ MetaTFT [{matched_grade}] của bài {target_comp.title}")
+                src_lbl = "Tier S" if used_bp_fallback_augs else "MetaTFT"
+                _add(16.0, f"Lõi tủ {src_lbl} [{matched_grade}] của bài {target_comp.title}")
             elif matched_grade == "A":
-                _add(10.5, f"Rất hợp bài {target_comp.title} (MetaTFT [A])")
+                src_lbl = "Tier S" if used_bp_fallback_augs else "MetaTFT"
+                _add(10.5, f"Rất hợp bài {target_comp.title} ({src_lbl} [A])")
             else:
-                rec_augs = getattr(target_comp, "recommended_augments", None) or []
                 if rec_augs and any(_canonical_token(getattr(ra, "api_name", None) or str(ra)) in aug_toks for ra in rec_augs):
                     _add(9.0, f"MetaTFT gợi ý cho bài {target_comp.title}")
 
@@ -2269,6 +2614,8 @@ class LevelingPlanner:
         max_xp: int = 0,
         board_stabilized: bool = False,
         streak: int = 0,
+        step_guide: Optional[Any] = None,
+        target_comp: Optional[MetaComp] = None,
     ) -> Tuple[bool, str]:
         d = directives or AugmentDirectives()
         if not getattr(d, "can_buy_xp", True):
@@ -2282,6 +2629,22 @@ class LevelingPlanner:
         cap = int(d.interest_cap)
         eco_cap = effective_eco_cap(d, hp)
 
+        bp = _lookup_tier_s_blueprint(target_comp) or {}
+        level_timings = _extract_level_timings(step_guide, target_comp)
+        pending_unlock_rolls = int(_sg_attr(step_guide, "pending_unlock_rolls", 0) or 0)
+        sg_sup = _sg_attr(step_guide, "suppress_stage2_xp", None)
+        suppress_s2 = bool(sg_sup) if sg_sup is not None else bool(bp.get("suppress_stage2_xp", False))
+        hold_gold_target = int(_sg_attr(step_guide, "hold_gold_target", 0) or 0)
+
+        # Stage 2 Unlock Protection (e.g. 431000 / 431005 / 431010 or Seraphine 4-roll unlock):
+        # suppress Stage 2 BUY_XP (2-1..2-6) so natural Lv4 -> Lv5@3-1 -> Lv6@3-2/3-3!
+        if s_num == 2 and r_num <= 6 and (pending_unlock_rolls > 0 or suppress_s2):
+            return False, ""
+
+        # Pyke 85g Hold: pause non-emergency BUY_XP at Lv8+ while banking 85g!
+        if hold_gold_target >= 85 and gold < max(85, hold_gold_target) and hp >= 40 and level >= 8:
+            return False, ""
+
         cur_xp_i = max(0, int(cur_xp or 0))
         max_xp_i = max(0, int(max_xp or 0))
         xp_rem = (max_xp_i - cur_xp_i) if (max_xp_i > 0 and max_xp_i > cur_xp_i) else 0
@@ -2294,6 +2657,20 @@ class LevelingPlanner:
                     if target_lvl == 5:
                         # Preserve 55% 1-cost shop odds at Lv4 for 3-1 roll! NEVER buy XP before Lv5!
                         return False, ""
+                    lv4_stage = level_timings.get(4, (2, 1))
+                    lv5_stage = level_timings.get(5, (2, 5))
+                    lv6_stage = level_timings.get(6, (3, 2))
+                    lv7_stage = level_timings.get(7, (4, 1))
+                    # Empirical Lv6 timing guard (e.g. 431005 hits Lv6 at 3-3, NOT 3-2)
+                    if (
+                        target_lvl == 6
+                        and level == 5
+                        and 6 in level_timings
+                        and lv6_stage > (3, 2)
+                        and (s_num, r_num) < lv6_stage
+                        and hp > 40
+                    ):
+                        return False, ""
                     # Never break interest when <=2 XP away from natural level-up unless urgent
                     if cap > 0 and 0 < xp_rem <= 2 and breaks_interest(gold, xp_cost, eco_cap) and streak < 3 and hp > 35:
                         return False, ""
@@ -2303,35 +2680,53 @@ class LevelingPlanner:
                     if cap > 0 and gold_to_lvl > 0 and gold < gold_to_lvl and hp > 25:
                         return False, ""
                     if target_lvl == 6:
-                        if level < 4 and (s_num, r_num) >= (2, 1) and gold >= 8:
+                        if level < 4 and (s_num, r_num) >= lv4_stage and gold >= 8:
                             if gold >= 14 or not breaks_interest(gold, xp_cost, eco_cap) or streak >= 2 or gold < 10:
                                 return True, "Lộ trình Slow Roll Lv6 (2-1) -> lên Cấp 4"
-                        if level < 5 and (s_num, r_num) >= (2, 5) and gold >= 12:
-                            if streak > -2 or hp <= 50:
+                        if level < 5 and (s_num, r_num) >= lv5_stage:
+                            if lv5_stage >= (3, 1):
+                                if gold >= max(8, gold_to_lvl):
+                                    return True, f"Lộ trình Slow Roll Lv6 ({lv5_stage[0]}-{lv5_stage[1]}) -> lên Cấp 5"
+                            elif gold >= 12 and (streak > -2 or hp <= 50):
                                 return True, "Lộ trình Slow Roll Lv6 (2-5) -> lên Cấp 5"
-                        if (s_num, r_num) >= (3, 2) and gold >= max(20, gold_to_lvl):
+                        if (s_num, r_num) >= lv6_stage and gold >= max(20, gold_to_lvl):
                             if (gold_to_lvl > 0 and (gold - gold_to_lvl) >= 20) or (gold_to_lvl == 0 and (gold - xp_cost) >= 30) or hp <= 40:
-                                return True, "Đạt vòng 3-2 -> lên Cấp 6 mở đỉnh 40% tướng 2 vàng!"
+                                return True, f"Đạt vòng {lv6_stage[0]}-{lv6_stage[1]} -> lên Cấp 6 mở đỉnh 40% tướng 2 vàng!"
                         return False, ""
                     # target_lvl == 7
-                    if level < 4 and (s_num, r_num) >= (2, 1) and gold >= 8:
+                    if level < 4 and (s_num, r_num) >= lv4_stage and gold >= 8:
                         if gold >= 14 or not breaks_interest(gold, xp_cost, eco_cap) or streak >= 2 or gold < 10:
                             return True, "Lộ trình Slow Roll Lv7 (2-1) -> lên Cấp 4"
-                    if level < 5 and (s_num, r_num) >= (2, 5) and gold >= 12:
-                        if streak > -2 or hp <= 50:
+                    if level < 5 and (s_num, r_num) >= lv5_stage:
+                        if lv5_stage >= (3, 1):
+                            if gold >= max(8, gold_to_lvl):
+                                return True, f"Lộ trình Slow Roll Lv7 ({lv5_stage[0]}-{lv5_stage[1]}) -> lên Cấp 5"
+                        elif gold >= 12 and (streak > -2 or hp <= 50):
                             return True, "Lộ trình Slow Roll Lv7 (2-5) -> lên Cấp 5"
-                    if level < 6 and (s_num, r_num) >= (3, 2) and gold >= max(24, gold_to_lvl):
-                        return True, "Lộ trình Slow Roll Lv7 (3-2) -> lên Cấp 6"
-                    if (s_num, r_num) >= (4, 1) and gold >= max(32, gold_to_lvl):
-                        return True, "Đạt vòng 4-1 -> lên Cấp 7 mở đỉnh 40% tướng 3 vàng!"
+                    if level < 6 and (s_num, r_num) >= lv6_stage and gold >= max(24, gold_to_lvl):
+                        return True, f"Lộ trình Slow Roll Lv7 ({lv6_stage[0]}-{lv6_stage[1]}) -> lên Cấp 6"
+                    if (s_num, r_num) >= lv7_stage and gold >= max(32, gold_to_lvl):
+                        return True, f"Đạt vòng {lv7_stage[0]}-{lv7_stage[1]} -> lên Cấp 7 mở đỉnh 40% tướng 3 vàng!"
                     return False, ""
 
                 # level >= target_lvl: ONLY push next level AFTER primary carries hit 3★ (board_stabilized)!
-                if board_stabilized and gold >= eco_cap + xp_cost:
-                    if level < 9:
-                        return True, f"Đã chốt 3★ ở Lv{target_lvl} -> dư lãi đẩy Cấp {level + 1}!"
-                    if level == 9 and s_num >= 5 and hp >= 35:
-                        return True, "Đã chốt 3★ & ổn định Lv9 -> dư lãi đẩy Cấp 10!"
+                if board_stabilized:
+                    if gold >= eco_cap + xp_cost:
+                        if level < 9:
+                            return True, f"Đã chốt 3★ ở Lv{target_lvl} -> dư lãi đẩy Cấp {level + 1}!"
+                        if level == 9 and s_num >= 5 and hp >= 35:
+                            return True, "Đã chốt 3★ & ổn định Lv9 -> dư lãi đẩy Cấp 10!"
+                    # Empirical level_timings push once stabilized (e.g. 431010 Lv6->Lv7 at 4-5, 431064 Lv7->Lv8 at 4-6)
+                    next_lvl = level + 1
+                    emp_stage = level_timings.get(next_lvl)
+                    if (
+                        emp_stage is not None
+                        and (s_num, r_num) >= emp_stage
+                        and next_lvl <= 9
+                        and gold >= max(24, gold_to_lvl)
+                        and (gold_to_lvl == 0 or (gold - gold_to_lvl) >= 16 or hp <= 45)
+                    ):
+                        return True, f"Đạt mốc {emp_stage[0]}-{emp_stage[1]} & đã chốt 3★ -> đẩy Cấp {next_lvl}!"
                 return False, ""
 
         # No-interest augments (Hustler / Going Long) -> pump XP aggressively until Lv8 or stabilized
@@ -2380,20 +2775,25 @@ class LevelingPlanner:
             if level == 9 and s_num >= 5 and hp >= 35:
                 return True, f"Đội hình Lv9 đã ổn định (Stage {stage}) → đẩy Cấp 10!"
 
-        # Standard / Fast 8 / Fast 9 breakpoints
-        if (s_num, r_num) >= (2, 1) and level < 4 and gold >= 8:
+        # Standard / Fast 8 / Fast 9 breakpoints (aligned to empirical level_timings when provided!)
+        t_lv4 = level_timings.get(4, (2, 1))
+        t_lv5 = level_timings.get(5, (2, 5))
+        t_lv6 = level_timings.get(6, (3, 2))
+        t_lv7 = level_timings.get(7, (4, 1))
+        t_lv8 = level_timings.get(8, (4, 2))
+        if (s_num, r_num) >= t_lv4 and level < 4 and gold >= 8:
             if gold >= 14 or not breaks_interest(gold, xp_cost, eco_cap) or streak >= 2 or gold < 10:
-                return True, "Lộ trình chuẩn 2-1 -> lên Cấp 4"
-        if (s_num, r_num) >= (2, 5) and level < 5 and gold >= 12:
+                return True, f"Lộ trình chuẩn {t_lv4[0]}-{t_lv4[1]} -> lên Cấp 4"
+        if (s_num, r_num) >= t_lv5 and level < 5 and gold >= 12:
             if streak > -2 or gold >= eco_cap + xp_cost or hp <= 50:
-                return True, "Lộ trình chuẩn 2-5 -> lên Cấp 5"
-        if (s_num, r_num) >= (3, 2) and level < 6 and gold >= max(24, gold_to_lvl):
-            return True, "Lộ trình chuẩn 3-2 -> lên Cấp 6"
-        if (s_num, r_num) >= (4, 1) and level < 7 and gold >= max(28, gold_to_lvl):
-            return True, "Lộ trình Fast 8 -> lên Cấp 7"
-        if (s_num, r_num) >= (4, 2) and level < 8 and gold >= max(32, gold_to_lvl):
+                return True, f"Lộ trình chuẩn {t_lv5[0]}-{t_lv5[1]} -> lên Cấp 5"
+        if (s_num, r_num) >= t_lv6 and level < 6 and gold >= max(24, gold_to_lvl):
+            return True, f"Lộ trình chuẩn {t_lv6[0]}-{t_lv6[1]} -> lên Cấp 6"
+        if (s_num, r_num) >= t_lv7 and level < 7 and gold >= max(28, gold_to_lvl):
+            return True, f"Lộ trình Fast 8 ({t_lv7[0]}-{t_lv7[1]}) -> lên Cấp 7"
+        if (s_num, r_num) >= t_lv8 and level < 8 and gold >= max(32, gold_to_lvl):
             if gold_to_lvl == 0 or (gold - gold_to_lvl) >= 20 or hp <= 30:
-                return True, "Lộ trình Fast 8 (4-2) -> lên Cấp 8 xả bài"
+                return True, f"Lộ trình Fast 8 ({t_lv8[0]}-{t_lv8[1]}) -> lên Cấp 8 xả bài"
         surplus_floor = eco_cap + xp_cost
         max_surplus_lvl = 10 if (board_stabilized and s_num >= 5 and hp >= 35) else (9 if "9" in ps else 8)
         if cap > 0 and gold >= surplus_floor and level < max_surplus_lvl:
@@ -2417,14 +2817,26 @@ class RollPlanner:
         directives: Optional[AugmentDirectives] = None,
         bench_full: bool = False,
         board_stabilized: bool = False,
+        step_guide: Optional[Any] = None,
+        target_comp: Optional[MetaComp] = None,
+        has_free_roll: bool = False,
     ) -> Tuple[bool, str]:
-        if has_unbought_target_in_shop or gold < 2:
+        if has_unbought_target_in_shop:
+            return False, ""
+        s_num, r_num = parse_stage(stage) or (2, 1)
+
+        # Seraphine 4-Roll Unlock (Stage 2-1..2-3): roll IMMEDIATELY even at Lv3/Lv4 (or with free roll)!
+        pending_unlock_rolls = int(_sg_attr(step_guide, "pending_unlock_rolls", 0) or 0)
+        eff_free_roll = bool(has_free_roll or _sg_attr(step_guide, "has_free_roll", False))
+        if pending_unlock_rolls > 0 and (2, 1) <= (s_num, r_num) <= (2, 3) and (gold >= 2 or eff_free_roll):
+            return True, f"Mở khóa Seraphine (còn {pending_unlock_rolls} lượt đổi trước chợ 2-4)"
+
+        if gold < 2 and not eff_free_roll:
             return False, ""
         # Prevent wasteful rolling onto a full 9/9 bench unless emergency all-in
         if bench_full and hp > 25:
             return False, ""
         d = directives or AugmentDirectives()
-        s_num, r_num = parse_stage(stage) or (2, 1)
         ps = (play_style or "Fast 8").lower()
         eco_cap = effective_eco_cap(d, hp)
         apply_lower_floor = bool(d.lower_roll_floor and (hp <= 45 or s_num >= 4))
@@ -2437,6 +2849,11 @@ class RollPlanner:
             floor = max(20, eco_cap - (10 if apply_lower_floor else 0))
             min_roll_gold = floor + 2
         preserve_invested = (d.interest_cap > 0 and eco_cap > d.interest_cap and hp > 42)
+
+        # Pyke 85g Hold: pause slow-rolling while banking 85g (unless emergency HP < 40)
+        hold_gold_target = int(_sg_attr(step_guide, "hold_gold_target", 0) or 0)
+        if hold_gold_target >= 85 and gold < max(85, hold_gold_target) and hp >= 40:
+            return False, ""
 
         target_lvl = 0
         for tl in (5, 6, 7):
@@ -2453,6 +2870,32 @@ class RollPlanner:
             min_allin = min_roll_gold if d.interest_cap == 0 else 4
             if gold >= min_allin:
                 return True, f"Xả vàng All-in cứu máu (HP {hp})"
+
+        # Dual-Level Lv7 Reroll (431010 Renegade Qiyana: slow-roll above eco_floor or roll-down at HP <= 38 to finish Evelynn 3★ + Ekko 3★)
+        bp = _lookup_tier_s_blueprint(target_comp) or {}
+        dual_levels: Set[int] = set()
+        raw_sg_dual = _sg_attr(step_guide, "dual_roll_levels", None)
+        if isinstance(raw_sg_dual, (list, tuple, set)):
+            for lv_x in raw_sg_dual:
+                try:
+                    dual_levels.add(int(lv_x))
+                except (TypeError, ValueError):
+                    pass
+        elif bp.get("dual_roll_split") and isinstance(bp.get("roll_levels"), (list, tuple, set)):
+            for lv_x in bp["roll_levels"]:
+                try:
+                    dual_levels.add(int(lv_x))
+                except (TypeError, ValueError):
+                    pass
+        elif _comp_cluster_key(target_comp, step_guide) == "431010":
+            dual_levels.update((6, 7))
+
+        if level == 7 and 7 in dual_levels and not board_stabilized:
+            if hp <= 38 and not preserve_invested and gold >= (min_roll_gold if d.interest_cap == 0 else 12):
+                return True, f"Roll-Down Lv7 chốt Evelynn/Ekko 3★ (HP {hp})"
+            if gold >= min_roll_gold:
+                return True, f"Slow Roll Lv7 giữ lãi {floor}g chốt Evelynn/Ekko 3★"
+            return False, ""
 
         # Slow Roll lvl 5 at 3-1 Lv4 (exploit 55% 1-cost odds!)
         if (
@@ -2654,6 +3097,9 @@ class CompItemPlan:
     champ_priority: List[str] = field(default_factory=list)
     strict_bis_only: bool = True
     pinned: bool = True
+    avoid_items: Dict[str, List[str]] = field(default_factory=dict)
+    alt_builds: Dict[str, List[List[str]]] = field(default_factory=dict)
+    built_in_anti_heal_champs: List[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.comp_id = str(self.comp_id or "").strip()
@@ -2689,6 +3135,54 @@ class CompItemPlan:
         self.strict_bis_only = bool(self.strict_bis_only)
         self.pinned = bool(self.pinned)
 
+        norm_avoid: Dict[str, List[str]] = {}
+        for raw_ck, raw_its in (self.avoid_items or {}).items():
+            ck = normalize_champ_key(str(raw_ck))
+            if not ck or ck == "unknown":
+                continue
+            clean_av: List[str] = []
+            for x in (raw_its or []):
+                bk = _base_bis_key(str(x))
+                if bk and bk not in clean_av:
+                    clean_av.append(bk)
+            if clean_av:
+                norm_avoid[ck] = clean_av
+        self.avoid_items = norm_avoid
+
+        norm_alt: Dict[str, List[List[str]]] = {}
+        for raw_ck, raw_builds in (self.alt_builds or {}).items():
+            ck = normalize_champ_key(str(raw_ck))
+            if not ck or ck == "unknown" or not raw_builds:
+                continue
+            builds_seq: List[Any] = (
+                [raw_builds]
+                if isinstance(raw_builds, (list, tuple)) and raw_builds and isinstance(raw_builds[0], str)
+                else list(raw_builds)
+            )
+            clean_builds: List[List[str]] = []
+            for b in builds_seq:
+                if not isinstance(b, (list, tuple)):
+                    continue
+                cb = [
+                    _base_bis_key(str(x))
+                    for x in b
+                    if _base_bis_key(str(x))
+                    and _base_bis_key(str(x)) not in BASE_COMPONENTS_VI
+                    and _base_bis_key(str(x)) not in _ALL_CONSUMABLE_KEYS
+                ]
+                if cb and cb not in clean_builds:
+                    clean_builds.append(cb)
+            if clean_builds:
+                norm_alt[ck] = clean_builds
+        self.alt_builds = norm_alt
+
+        clean_ah: List[str] = []
+        for raw_c in (self.built_in_anti_heal_champs or []):
+            ck = normalize_champ_key(str(raw_c))
+            if ck and ck != "unknown" and ck not in clean_ah:
+                clean_ah.append(ck)
+        self.built_in_anti_heal_champs = clean_ah
+
     @classmethod
     def from_meta_comp(
         cls,
@@ -2717,6 +3211,47 @@ class CompItemPlan:
                 champ_bis[ck] = clean_items
                 if ck not in champ_priority:
                     champ_priority.append(ck)
+
+        bp = _lookup_tier_s_blueprint(comp) or {}
+        avoid_items: Dict[str, List[str]] = {}
+        if isinstance(bp.get("avoid_items"), dict):
+            for k_av, v_av in bp["avoid_items"].items():
+                ck_av = normalize_champ_key(str(k_av))
+                if ck_av and v_av:
+                    avoid_items[ck_av] = [str(x) for x in v_av if x]
+
+        built_in_anti_heal: List[str] = [
+            normalize_champ_key(str(c))
+            for c in (bp.get("built_in_anti_heal_champs") or [])
+            if normalize_champ_key(str(c))
+        ]
+
+        alt_builds: Dict[str, List[List[str]]] = {}
+        for alt_src in (getattr(comp, "alt_builds", None), bp.get("alt_builds")):
+            if not isinstance(alt_src, dict):
+                continue
+            for k_ab, v_ab in alt_src.items():
+                ck_ab = normalize_champ_key(str(k_ab))
+                if not ck_ab or not v_ab:
+                    continue
+                dst_list = alt_builds.setdefault(ck_ab, [])
+                for b in v_ab:
+                    if isinstance(b, (list, tuple)):
+                        cb = [_base_bis_key(str(x)) for x in b if _base_bis_key(str(x))]
+                        if cb and cb not in dst_list:
+                            dst_list.append(cb)
+        # If blueprint supplies a cleaner non-debuff bis_items list (e.g. 431010 Ekko), include it in alt_builds!
+        if isinstance(bp.get("bis_items"), dict):
+            for k_bp, v_bp in bp["bis_items"].items():
+                ck_bp = normalize_champ_key(str(k_bp))
+                if not ck_bp or not v_bp:
+                    continue
+                cb_bp = [_base_bis_key(str(x)) for x in v_bp if _base_bis_key(str(x))]
+                if cb_bp and cb_bp != champ_bis.get(ck_bp):
+                    dst_list = alt_builds.setdefault(ck_bp, [])
+                    if cb_bp not in dst_list:
+                        dst_list.insert(0, cb_bp)
+
         return cls(
             comp_id=comp_id,
             comp_title=comp_title,
@@ -2724,6 +3259,9 @@ class CompItemPlan:
             champ_priority=champ_priority,
             strict_bis_only=bool(strict_bis_only),
             pinned=True,
+            avoid_items=avoid_items,
+            alt_builds=alt_builds,
+            built_in_anti_heal_champs=built_in_anti_heal,
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -2734,6 +3272,9 @@ class CompItemPlan:
             "champ_priority": list(self.champ_priority),
             "strict_bis_only": bool(self.strict_bis_only),
             "pinned": bool(self.pinned),
+            "avoid_items": {ck: list(its) for ck, its in self.avoid_items.items()},
+            "alt_builds": {ck: [list(b) for b in builds] for ck, builds in self.alt_builds.items()},
+            "built_in_anti_heal_champs": list(self.built_in_anti_heal_champs),
         }
 
     @classmethod
@@ -2742,6 +3283,9 @@ class CompItemPlan:
             return cls(comp_id="", comp_title="")
         raw_bis = d.get("champ_bis") if isinstance(d.get("champ_bis"), dict) else {}
         raw_prio = d.get("champ_priority") if isinstance(d.get("champ_priority"), (list, tuple)) else []
+        raw_avoid = d.get("avoid_items") if isinstance(d.get("avoid_items"), dict) else {}
+        raw_alt = d.get("alt_builds") if isinstance(d.get("alt_builds"), dict) else {}
+        raw_ah = d.get("built_in_anti_heal_champs") if isinstance(d.get("built_in_anti_heal_champs"), (list, tuple)) else []
         return cls(
             comp_id=str(d.get("comp_id", "") or ""),
             comp_title=str(d.get("comp_title", "") or ""),
@@ -2749,6 +3293,9 @@ class CompItemPlan:
             champ_priority=[str(x) for x in raw_prio if x],
             strict_bis_only=bool(d.get("strict_bis_only", True)),
             pinned=bool(d.get("pinned", True)),
+            avoid_items={str(k): list(v or []) for k, v in raw_avoid.items()},
+            alt_builds={str(k): [list(b) for b in (v or []) if isinstance(b, (list, tuple))] for k, v in raw_alt.items()},
+            built_in_anti_heal_champs=[str(x) for x in raw_ah if x],
         )
 
     def compute_remaining(
@@ -2757,13 +3304,16 @@ class CompItemPlan:
         bench_units: Optional[Any] = None,
         item_bench: Optional[Sequence[Any]] = None,
         equipped_counts: Optional[Dict[str, int]] = None,
+        active_debuffs: Optional[Set[str]] = None,
+        avoid_items: Optional[Dict[str, List[str]]] = None,
     ) -> Dict[str, Any]:
         """Compute 1-to-1 per-champion remaining BIS lists plus reserved/unreserved component pools."""
         per_champ_completed: Dict[str, Counter[str]] = {}
         per_champ_loose: Dict[str, Counter[str]] = {}
         total_unit_completed: Counter[str] = Counter()
+        board_champ_keys: Set[str] = set()
 
-        def _ingest_units(raw_units: Any) -> None:
+        def _ingest_units(raw_units: Any, is_board: bool = False) -> None:
             if not raw_units:
                 return
             vals = raw_units.values() if isinstance(raw_units, dict) else raw_units
@@ -2776,6 +3326,8 @@ class CompItemPlan:
                     raw_its = list(getattr(u, "items", None) or [])
                 if not uk or uk == "unknown":
                     continue
+                if is_board:
+                    board_champ_keys.add(uk)
                 norm_its = [normalize_item_key(str(x)) for x in raw_its if normalize_item_key(str(x))]
                 if not norm_its:
                     continue
@@ -2795,8 +3347,8 @@ class CompItemPlan:
                         per_champ_completed.setdefault(uk, Counter())[bk] += 1
                         total_unit_completed[bk] += 1
 
-        _ingest_units(board_units)
-        _ingest_units(bench_units)
+        _ingest_units(board_units, is_board=True)
+        _ingest_units(bench_units, is_board=False)
 
         # Extra equipped items present in equipped_counts beyond parsed board/bench units
         eq_completed_total: Counter[str] = Counter()
@@ -2812,6 +3364,30 @@ class CompItemPlan:
             diff = cnt - total_unit_completed.get(bk, 0)
             if diff > 0:
                 unassigned_equipped[bk] += diff
+
+        # Running covered debuff set (active_debuffs + already equipped + built-in anti-heal on board)
+        covered_debuffs: Set[str] = {str(x).lower().strip() for x in (active_debuffs or ()) if x}
+        for bk in set(total_unit_completed.keys()) | set(eq_completed_total.keys()):
+            dg_eq = _ITEM_TO_DEBUFF_GROUP.get(bk, "")
+            if dg_eq:
+                covered_debuffs.add(dg_eq)
+        if self.built_in_anti_heal_champs and (board_champ_keys & set(self.built_in_anti_heal_champs)):
+            covered_debuffs.add("burn")
+
+        # Effective per-champion avoided trap items
+        eff_avoid: Dict[str, Set[str]] = {}
+        for src_av in (self.avoid_items, avoid_items):
+            if not isinstance(src_av, dict):
+                continue
+            for raw_ck, raw_list in src_av.items():
+                ck_av = normalize_champ_key(str(raw_ck))
+                if not ck_av:
+                    continue
+                bucket = eff_avoid.setdefault(ck_av, set())
+                for x in (raw_list or []):
+                    cmk = _canon_item_match_key(str(x))
+                    if cmk:
+                        bucket.add(cmk)
 
         # Pass 1: 1-to-1 subtraction against each champion's OWN equipped items
         remaining_after_own: Dict[str, List[str]] = {}
@@ -2832,18 +3408,31 @@ class CompItemPlan:
             if uk not in self.champ_bis:
                 unassigned_equipped += held_u
 
-        # Pass 2: Subtract unassigned equipped items (temporary holders or equipped_counts-only callers)
+        # Pass 2: Subtract unassigned equipped items AND skip duplicate debuff items / avoid traps!
+        # Prevents lower-priority tanks (e.g. 431010 Ekko) from hoarding duplicate Evenshroud/Ionic/Sunfire components!
         remaining_by_champ: Dict[str, List[str]] = {}
         for ck in self.champ_priority:
+            ck_av_set = eff_avoid.get(ck, set())
             rem_list2: List[str] = []
             for bk in remaining_after_own.get(ck, []):
+                if ck_av_set and _canon_item_match_key(bk) in ck_av_set:
+                    continue
+                dg = _ITEM_TO_DEBUFF_GROUP.get(bk, "")
+                if dg and dg in covered_debuffs:
+                    continue
                 # Only allow unassigned equipped items to satisfy champions not already holding that item
                 if unassigned_equipped[bk] > 0 and (ck not in owned_champ_set or not per_champ_completed.get(ck)):
                     unassigned_equipped[bk] -= 1
+                    if dg:
+                        covered_debuffs.add(dg)
                 elif unassigned_equipped[bk] > 0 and not board_units and not bench_units:
                     unassigned_equipped[bk] -= 1
+                    if dg:
+                        covered_debuffs.add(dg)
                 else:
                     rem_list2.append(bk)
+                    if dg:
+                        covered_debuffs.add(dg)
             remaining_by_champ[ck] = rem_list2
 
         # Parse item_bench into base components vs completed items
@@ -2910,8 +3499,9 @@ def is_item_role_allowed_for_champ(
     comp_item_plan: Optional[CompItemPlan] = None,
     target_comp: Optional[MetaComp] = None,
     allow_emergency_bruiser_on_tank: bool = False,
+    avoid_items: Optional[Dict[str, List[str]]] = None,
 ) -> Tuple[bool, str]:
-    """Canonical strict role guard preventing cross-role item pollution (e.g. Rabadon's/IE on Tanks, Warmog on AP Carry)."""
+    """Canonical strict role & anti-trap guard preventing cross-role pollution and high-delta trap items."""
     ck = normalize_champ_key(str(champ_key or ""))
     if not ck or ck == "unknown":
         return False, "unknown_champ"
@@ -2921,6 +3511,25 @@ def is_item_role_allowed_for_champ(
     if not nk or nk in _ALL_CONSUMABLE_KEYS or is_non_equippable_special_item(nk):
         return False, "invalid_item"
     base_k = _base_bis_key(nk)
+    canon_k = _canon_item_match_key(nk)
+
+    # 0) Hard Anti-Trap Guard: reject any (ck, base_ik) explicitly listed in avoid_items (plan / blueprint / caller)
+    bp_role = _lookup_tier_s_blueprint(target_comp)
+    avoid_sources = (
+        avoid_items,
+        getattr(comp_item_plan, "avoid_items", None) if comp_item_plan is not None else None,
+        bp_role.get("avoid_items") if isinstance(bp_role, dict) else None,
+    )
+    for src_av in avoid_sources:
+        if not isinstance(src_av, dict):
+            continue
+        for raw_c, raw_traps in src_av.items():
+            if normalize_champ_key(str(raw_c)) != ck:
+                continue
+            for trap_it in (raw_traps or []):
+                t_canon = _canon_item_match_key(str(trap_it))
+                if t_canon and (t_canon == canon_k or t_canon == base_k):
+                    return False, f"avoid_trap_{base_k}_on_{ck}"
 
     # 1) Explicit BIS in comp_item_plan or target_comp always allowed (unless incompatible emblem)
     if comp_item_plan is not None:
@@ -3186,6 +3795,8 @@ class ItemCraftPlanner:
         slam_all_items: bool = False,
         comp_item_plan: Optional[CompItemPlan] = None,
         strict_bis_mode: Optional[bool] = None,
+        step_guide: Optional[Any] = None,
+        directives: Optional[AugmentDirectives] = None,
     ) -> List[Dict[str, Any]]:
         """Return structured item craft recommendations for the Liquid Glass top-left HUD."""
         st_parsed = parse_stage(stage)
@@ -3201,6 +3812,46 @@ class ItemCraftPlanner:
         else:
             eff_strict = True if strict_bis_mode is None else bool(strict_bis_mode)
             plan = None
+
+        bp = _lookup_tier_s_blueprint(target_comp) or {}
+        cooking_pot_active = bool(
+            (directives is not None and getattr(directives, "cooking_pot", False))
+            or _sg_attr(step_guide, "cooking_pot", False)
+        )
+
+        # Merge anti-trap avoid_items from plan, Tier S blueprint, step_guide & Cooking Pot rules
+        eff_avoid_raw: Dict[str, List[str]] = {}
+        eff_avoid_canon: Dict[str, Set[str]] = {}
+        for av_src in (
+            getattr(plan, "avoid_items", None) if plan is not None else None,
+            bp.get("avoid_items") if isinstance(bp, dict) else None,
+            _sg_attr(step_guide, "avoid_items", None),
+        ):
+            if not isinstance(av_src, dict):
+                continue
+            for raw_c, raw_traps in av_src.items():
+                ck_av = normalize_champ_key(str(raw_c))
+                if not ck_av:
+                    continue
+                r_list = eff_avoid_raw.setdefault(ck_av, [])
+                c_set = eff_avoid_canon.setdefault(ck_av, set())
+                for t_it in (raw_traps or []):
+                    bk_t = self._base_bis_key(str(t_it))
+                    cm_t = _canon_item_match_key(str(t_it))
+                    if bk_t and bk_t not in r_list:
+                        r_list.append(bk_t)
+                    if cm_t:
+                        c_set.add(cm_t)
+        if cooking_pot_active:
+            eff_avoid_raw.setdefault("seraphine", []).append("bodyguardemblem")
+            eff_avoid_canon.setdefault("seraphine", set()).add("bodyguardemblem")
+
+        def _is_avoid_trap(ck: str, ik: str) -> bool:
+            nk_c = normalize_champ_key(ck)
+            av_s = eff_avoid_canon.get(nk_c)
+            if not av_s:
+                return False
+            return _canon_item_match_key(ik) in av_s
 
         equipped: Counter[str] = Counter()
         active_debuffs: Set[str] = set()
@@ -3257,6 +3908,23 @@ class ItemCraftPlanner:
                 })
         has_board_units = len(unit_records) > 0
 
+        # Built-in Anti-Heal (e.g. Annie on board -> burn already covered so Annie never gets Sunfire & Ashe never gets Red Buff!)
+        anti_heal_champs: Set[str] = {"annie"}
+        if plan is not None and getattr(plan, "built_in_anti_heal_champs", None):
+            anti_heal_champs.update(normalize_champ_key(c) for c in plan.built_in_anti_heal_champs if c)
+        if isinstance(bp, dict) and bp.get("built_in_anti_heal_champs"):
+            anti_heal_champs.update(normalize_champ_key(c) for c in bp["built_in_anti_heal_champs"] if c)
+        sg_ah = _sg_attr(step_guide, "built_in_anti_heal_champs", None)
+        if isinstance(sg_ah, (list, tuple, set)):
+            anti_heal_champs.update(normalize_champ_key(c) for c in sg_ah if c)
+        board_present_keys = (
+            {r["ck"] for r in unit_records}
+            if has_board_units
+            else {normalize_champ_key(c) for c in (owned_board_champs or []) if c and normalize_champ_key(c) != "unknown"}
+        )
+        if board_present_keys & anti_heal_champs:
+            active_debuffs.add("burn")
+
         def _unit_can_hold(rec: Dict[str, Any], ik: str, for_pair_craft: bool = False, loose_match: str = "") -> bool:
             # ONLY verified board units may receive active item crafts/equips!
             if not rec.get("identity_verified", True):
@@ -3308,7 +3976,10 @@ class ItemCraftPlanner:
                 rec["loose"].remove(consumed_loose)
             if nk in ("thiefsgloves", "thiefsglovesradiant"):
                 rec["has_tg"] = True
-            rec["completed"].append(nk)
+            if nk in BASE_COMPONENTS_VI:
+                rec["loose"].append(nk)
+            else:
+                rec["completed"].append(nk)
 
         if plan is not None:
             rem_plan_info = plan.compute_remaining(
@@ -3316,6 +3987,8 @@ class ItemCraftPlanner:
                 bench_units=None,
                 item_bench=item_bench,
                 equipped_counts=equipped_counts,
+                active_debuffs=active_debuffs,
+                avoid_items=eff_avoid_raw,
             )
             remaining_by_champ: Dict[str, List[str]] = {
                 ck_p: list(its_p) for ck_p, its_p in rem_plan_info["remaining_by_champ"].items()
@@ -3339,6 +4012,42 @@ class ItemCraftPlanner:
                 for ck in (owned_board_champs or [])
                 if ck and normalize_champ_key(ck) != "unknown"
             ]
+
+        # Explicit designated item holders from step_guide.item_holder_map ({unowned_carry: holder | [holders]})
+        explicit_holder_map: Dict[str, List[str]] = {}
+        raw_ihm = _sg_attr(step_guide, "item_holder_map", None) or _sg_attr(step_guide, "item_holders", None)
+        if isinstance(raw_ihm, dict):
+            for raw_carry, raw_h in raw_ihm.items():
+                cck = normalize_champ_key(str(raw_carry or ""))
+                if not cck or cck == "unknown":
+                    continue
+                h_seq = [raw_h] if isinstance(raw_h, str) else (list(raw_h) if isinstance(raw_h, (list, tuple, set)) else [])
+                clean_h: List[str] = []
+                for h_item in h_seq:
+                    hck = normalize_champ_key(str(h_item or ""))
+                    if hck and hck != "unknown" and hck not in clean_h:
+                        clean_h.append(hck)
+                if clean_h:
+                    explicit_holder_map[cck] = clean_h
+
+        def _find_explicit_holder_for(
+            carry_ck: str,
+            ik: str,
+            for_pair_craft: bool = False,
+            loose_match: str = "",
+        ) -> Tuple[str, Optional[Dict[str, Any]]]:
+            if carry_ck in owned_set:
+                return "", None
+            for h_ck in explicit_holder_map.get(carry_ck, []):
+                if h_ck not in owned_set or _is_avoid_trap(h_ck, ik):
+                    continue
+                if has_board_units:
+                    h_rec = _find_unit_record_for(h_ck, ik, for_pair_craft=for_pair_craft, loose_match=loose_match)
+                    if h_rec is not None:
+                        return h_ck, h_rec
+                else:
+                    return h_ck, None
+            return "", None
 
         comp_trait_tokens, comp_traits_lower = self._build_comp_trait_matchers(target_comp)
         emblem_recipes = self._emblem_recipes()
@@ -3446,8 +4155,352 @@ class ItemCraftPlanner:
                     "prefer_non_carry": True,
                 })
 
+        # 0b) Stage 2 Unlock Mission Deadlock Breakers (Ashe 2-item Beach Pop & Kobuko Ziggs 2★ 1-item!)
+        raw_missions = _sg_attr(step_guide, "active_unlock_missions", None)
+        if raw_missions is None:
+            raw_missions = _sg_attr(step_guide, "unlock_missions", None)
+        if isinstance(raw_missions, (list, tuple, set)) and raw_missions:
+            annie_bis_pref = list(plan.champ_bis.get("annie", [])) if plan is not None else []
+            if not annie_bis_pref:
+                annie_bis_pref = ["crownguard", "gargoylestoneplate", "warmogsarmor", "spiritvisage"]
+            ashe_bis_pref = list(plan.champ_bis.get("ashe", [])) if plan is not None else []
+            if not ashe_bis_pref:
+                ashe_bis_pref = ["deathblade", "infinityedge", "lastwhisper"]
+            lulu_bis_pref = list(plan.champ_bis.get("lulu", [])) if plan is not None else []
+            if not lulu_bis_pref:
+                lulu_bis_pref = ["archangelsstaff", "bluebuff", "spearofshojin"]
+
+            def _consume_remaining_bis_if_matched(item_k: str, candidate_carries: Sequence[str]) -> None:
+                bk_m = self._base_bis_key(item_k)
+                for c_m in candidate_carries:
+                    rem_l = remaining_by_champ.get(c_m)
+                    if rem_l and bk_m in rem_l:
+                        rem_l.remove(bk_m)
+                        return
+
+            for m in raw_missions:
+                if bool(_sg_attr(m, "completed", False) or _sg_attr(m, "is_completed", False) or _sg_attr(m, "done", False) or _sg_attr(m, "unlocked", False)):
+                    continue
+                m_type = str(_sg_attr(m, "type", "") or _sg_attr(m, "kind", "") or _sg_attr(m, "mission_type", "") or "").lower().strip()
+                m_id = str(_sg_attr(m, "id", "") or _sg_attr(m, "mission_id", "") or _sg_attr(m, "key", "") or "").lower().strip()
+
+                # Mission A: Ashe 2-item Beach Pop unlock (priority 96, tag 'MỞ KHÓA')
+                if m_type == "equip_trait_items" or "ashe_2_items" in m_id or "beachpop" in m_id:
+                    req_items = max(1, int(_sg_attr(m, "min_items", None) or _sg_attr(m, "required_items", None) or 2))
+                    raw_elig = (
+                        _sg_attr(m, "target_trait_champs", None)
+                        or _sg_attr(m, "trait_champs", None)
+                        or _sg_attr(m, "eligible_units", None)
+                        or _sg_attr(m, "units", None)
+                        or ("taric", "zoe", "renekton", "syndra")
+                    )
+                    elig_beach: List[str] = [
+                        normalize_champ_key(str(c))
+                        for c in raw_elig
+                        if normalize_champ_key(str(c)) and normalize_champ_key(str(c)) != "ashe"
+                    ]
+                    for core_bp in ("taric", "zoe", "renekton", "syndra"):
+                        if core_bp not in elig_beach:
+                            elig_beach.append(core_bp)
+
+                    if has_board_units:
+                        beach_recs = [
+                            r for r in unit_records
+                            if r["identity_verified"] and r["ck"] in elig_beach and not r["has_tg"]
+                        ]
+                        if any((len(r["completed"]) + len(r["loose"])) >= req_items for r in beach_recs):
+                            continue
+                        beach_recs = [r for r in beach_recs if (len(r["completed"]) + len(r["loose"])) < req_items]
+                        if not beach_recs:
+                            continue
+                        # Prefer unit already holding 1 item (finishes 2-item unlock immediately!), then taric > renekton > zoe > syndra
+                        bp_order = {ck_b: i_b for i_b, ck_b in enumerate(("taric", "renekton", "zoe", "syndra"))}
+                        beach_recs.sort(
+                            key=lambda r: (
+                                len(r["completed"]) + len(r["loose"]),
+                                1 if len(r["loose"]) == 0 else 0,
+                                -bp_order.get(r["ck"], 9),
+                                r["star"],
+                            ),
+                            reverse=True,
+                        )
+                    else:
+                        bp_pref_order = ("taric", "renekton", "zoe", "syndra")
+                        ordered_elig = [c for c in bp_pref_order if c in elig_beach] + [c for c in elig_beach if c not in bp_pref_order]
+                        beach_owned = [ck_b for ck_b in ordered_elig if ck_b in owned_set]
+                        if not beach_owned:
+                            continue
+                        beach_recs = [{"ck": ck_b, "star": 1, "completed": [], "loose": [], "has_tg": False, "identity_verified": True} for ck_b in beach_owned]
+
+                    # Emit up to (req_items - cur_items) actions on the top Beach Pop carrier to unlock Ashe cleanly!
+                    for _step_u in range(req_items):
+                        if any((len(r["completed"]) + len(r["loose"])) >= req_items for r in beach_recs):
+                            break
+                        emitted_ashe = False
+                        # 1) Completed bench item (prefer Annie tank BIS on taric, Ashe AD BIS on zoe/renekton)
+                        for b_rec in beach_recs:
+                            u_ck = b_rec["ck"]
+                            if (len(b_rec["completed"]) + len(b_rec["loose"])) >= req_items:
+                                continue
+                            pref_items = annie_bis_pref if u_ck == "taric" else (ashe_bis_pref + annie_bis_pref if u_ck == "renekton" else ashe_bis_pref)
+                            best_ci: Optional[int] = None
+                            best_ci_rank = -1
+                            for ci, ik in enumerate(bench_completed):
+                                if ci in used_completed_indices or ik in TACTICIAN_ITEMS or "anvil" in ik or "tomeoftraits" in ik:
+                                    continue
+                                if _is_avoid_trap(u_ck, ik):
+                                    continue
+                                dg_u = self._debuff_group(ik)
+                                if dg_u and dg_u in active_debuffs:
+                                    continue
+                                if has_board_units and not _unit_can_hold(b_rec, ik, for_pair_craft=False):
+                                    continue
+                                base_u = self._base_bis_key(ik)
+                                rank = 100 if base_u in pref_items else 50
+                                if rank > best_ci_rank:
+                                    best_ci_rank = rank
+                                    best_ci = ci
+                            if best_ci is not None:
+                                ik = bench_completed[best_ci]
+                                used_completed_indices.add(best_ci)
+                                equipped[ik] += 1
+                                dg_u = self._debuff_group(ik)
+                                if dg_u:
+                                    active_debuffs.add(dg_u)
+                                _consume_remaining_bis_if_matched(ik, ("annie", "taric", "ashe"))
+                                _record_item_on(b_rec, ik)
+                                ch_u = self.db.champions.get(u_ck)
+                                advice.append({
+                                    "champ_key": u_ck,
+                                    "champ_name": ch_u.name if ch_u else u_ck.title(),
+                                    "item_key": ik,
+                                    "item_name": self._item_display_name(ik),
+                                    "components": [],
+                                    "tag": "MỞ KHÓA",
+                                    "priority": 96,
+                                    "unlock_mission": m_id or "ashe_2_items_beachpop",
+                                })
+                                emitted_ashe = True
+                                break
+                        if emitted_ashe:
+                            continue
+
+                        # 2) Craftable Annie/Ashe BIS pair from bench components (on a Beach Pop unit with 0 loose!)
+                        for b_rec in beach_recs:
+                            u_ck = b_rec["ck"]
+                            if (len(b_rec["completed"]) + len(b_rec["loose"])) >= req_items or len(b_rec["loose"]) > 0:
+                                continue
+                            pref_items = annie_bis_pref if u_ck == "taric" else (ashe_bis_pref + annie_bis_pref if u_ck == "renekton" else ashe_bis_pref)
+                            for pref_ik in pref_items:
+                                base_p = self._base_bis_key(pref_ik)
+                                if _is_avoid_trap(u_ck, base_p):
+                                    continue
+                                dg_p = self._debuff_group(base_p)
+                                if dg_p and dg_p in active_debuffs:
+                                    continue
+                                rec_p = ITEM_TO_RECIPE.get(base_p)
+                                if not rec_p:
+                                    continue
+                                if has_board_units and not _unit_can_hold(b_rec, base_p, for_pair_craft=True):
+                                    continue
+                                c1_p, c2_p = rec_p
+                                i1 = next((i for i, k in enumerate(bench_comps) if k == c1_p and i not in used_comp_indices), None)
+                                if i1 is None:
+                                    continue
+                                i2 = next((i for i, k in enumerate(bench_comps) if k == c2_p and i != i1 and i not in used_comp_indices), None)
+                                if i2 is None:
+                                    continue
+                                used_comp_indices.add(i1)
+                                used_comp_indices.add(i2)
+                                equipped[base_p] += 1
+                                if dg_p:
+                                    active_debuffs.add(dg_p)
+                                _consume_remaining_bis_if_matched(base_p, ("annie", "taric", "ashe"))
+                                _record_item_on(b_rec, base_p)
+                                ch_u = self.db.champions.get(u_ck)
+                                advice.append({
+                                    "champ_key": u_ck,
+                                    "champ_name": ch_u.name if ch_u else u_ck.title(),
+                                    "item_key": base_p,
+                                    "item_name": self._item_display_name(base_p),
+                                    "components": [c1_p, c2_p],
+                                    "tag": "MỞ KHÓA",
+                                    "priority": 96,
+                                    "unlock_mission": m_id or "ashe_2_items_beachpop",
+                                })
+                                emitted_ashe = True
+                                break
+                            if emitted_ashe:
+                                break
+                        if emitted_ashe:
+                            continue
+
+                        # 3) Single loose base component fallback (breaks strict_bis_crafting Stage 2 deadlock!)
+                        # Only equip onto a Beach Pop unit with len(loose) == 0 so it never triggers an unwanted trap fusion!
+                        tank_pref_comps = ("chainvest", "negatroncloak", "giantsbelt", "needlesslylargerod", "tearofthegoddess")
+                        ad_pref_comps = ("bfsword", "recurvebow", "sparringgloves")
+                        best_loose: Optional[Tuple[int, int, Dict[str, Any], str]] = None
+                        for b_rec in beach_recs:
+                            u_ck = b_rec["ck"]
+                            if (len(b_rec["completed"]) + len(b_rec["loose"])) >= req_items or len(b_rec["loose"]) > 0:
+                                continue
+                            pref_c = tank_pref_comps if u_ck == "taric" else (ad_pref_comps + tank_pref_comps if u_ck == "renekton" else ad_pref_comps)
+                            cur_cnt = len(b_rec["completed"]) + len(b_rec["loose"])
+                            for ci_b, comp_k in enumerate(bench_comps):
+                                if ci_b in used_comp_indices or comp_k in ("spatula", "fryingpan"):
+                                    continue
+                                sc_l = cur_cnt * 40 + (20 if comp_k in pref_c else 5) + (6 if u_ck == "taric" else 4)
+                                if best_loose is None or sc_l > best_loose[0]:
+                                    best_loose = (sc_l, ci_b, b_rec, comp_k)
+                        if best_loose is not None:
+                            _sc_l, ci_b, b_rec, comp_k = best_loose
+                            used_comp_indices.add(ci_b)
+                            _record_item_on(b_rec, comp_k)
+                            u_ck = b_rec["ck"]
+                            ch_u = self.db.champions.get(u_ck)
+                            advice.append({
+                                "champ_key": u_ck,
+                                "champ_name": ch_u.name if ch_u else u_ck.title(),
+                                "item_key": comp_k,
+                                "item_name": ITEM_VI_NAMES.get(comp_k, comp_k),
+                                "components": [comp_k],
+                                "tag": "MỞ KHÓA",
+                                "priority": 96,
+                                "unlock_mission": m_id or "ashe_2_items_beachpop",
+                            })
+                            emitted_ashe = True
+                        if not emitted_ashe:
+                            break
+
+                # Mission B: Kobuko unlock — equip 1 item onto verified Ziggs 2★ with 0 items (priority 94, tag 'MỞ KHÓA')
+                elif m_type == "equip_unit_star_items" or "kobuko" in m_id or "ziggs2" in m_id:
+                    target_u = normalize_champ_key(str(_sg_attr(m, "target_unit", "") or _sg_attr(m, "unit", "") or "ziggs"))
+                    req_star = max(1, int(_sg_attr(m, "min_star", None) or _sg_attr(m, "required_star", None) or 2))
+                    req_items = max(1, int(_sg_attr(m, "min_items", None) or _sg_attr(m, "required_items", None) or 1))
+                    if not has_board_units:
+                        continue
+                    z_cands = [
+                        r for r in unit_records
+                        if r["identity_verified"]
+                        and r["ck"] == target_u
+                        and r["star"] >= req_star
+                        and not r["has_tg"]
+                        and (len(r["completed"]) + len(r["loose"])) < req_items
+                    ]
+                    if not z_cands:
+                        continue
+                    z_rec = z_cands[0]
+                    ch_z = self.db.champions.get(target_u)
+                    z_name = ch_z.name if ch_z else target_u.title()
+                    emitted_k = False
+
+                    # 1) Completed bench item (prefer Lulu AP/mana BIS or any AP/spare item)
+                    best_ci_k: Optional[int] = None
+                    best_rank_k = -1
+                    for ci, ik in enumerate(bench_completed):
+                        if ci in used_completed_indices or ik in TACTICIAN_ITEMS or "anvil" in ik or "tomeoftraits" in ik:
+                            continue
+                        if _is_avoid_trap(target_u, ik):
+                            continue
+                        dg_k = self._debuff_group(ik)
+                        if dg_k and dg_k in active_debuffs:
+                            continue
+                        if not _unit_can_hold(z_rec, ik, for_pair_craft=False):
+                            continue
+                        base_k_it = self._base_bis_key(ik)
+                        rk = 100 if base_k_it in lulu_bis_pref else (70 if ITEM_ROLE_MAP.get(base_k_it) in ("ap", "flex") else 40)
+                        if rk > best_rank_k:
+                            best_rank_k = rk
+                            best_ci_k = ci
+                    if best_ci_k is not None:
+                        ik = bench_completed[best_ci_k]
+                        used_completed_indices.add(best_ci_k)
+                        equipped[ik] += 1
+                        dg_k = self._debuff_group(ik)
+                        if dg_k:
+                            active_debuffs.add(dg_k)
+                        _consume_remaining_bis_if_matched(ik, ("lulu", target_u))
+                        _record_item_on(z_rec, ik)
+                        advice.append({
+                            "champ_key": target_u,
+                            "champ_name": z_name,
+                            "item_key": ik,
+                            "item_name": self._item_display_name(ik),
+                            "components": [],
+                            "tag": "MỞ KHÓA",
+                            "priority": 94,
+                            "unlock_mission": m_id or "kobuko_ziggs2_1_item",
+                        })
+                        emitted_k = True
+
+                    # 2) Craftable Lulu BIS pair
+                    if not emitted_k:
+                        for pref_ik in lulu_bis_pref:
+                            base_p = self._base_bis_key(pref_ik)
+                            if _is_avoid_trap(target_u, base_p):
+                                continue
+                            dg_p = self._debuff_group(base_p)
+                            if dg_p and dg_p in active_debuffs:
+                                continue
+                            rec_p = ITEM_TO_RECIPE.get(base_p)
+                            if not rec_p or not _unit_can_hold(z_rec, base_p, for_pair_craft=True):
+                                continue
+                            c1_p, c2_p = rec_p
+                            i1 = next((i for i, k in enumerate(bench_comps) if k == c1_p and i not in used_comp_indices), None)
+                            if i1 is None:
+                                continue
+                            i2 = next((i for i, k in enumerate(bench_comps) if k == c2_p and i != i1 and i not in used_comp_indices), None)
+                            if i2 is None:
+                                continue
+                            used_comp_indices.add(i1)
+                            used_comp_indices.add(i2)
+                            equipped[base_p] += 1
+                            if dg_p:
+                                active_debuffs.add(dg_p)
+                            _consume_remaining_bis_if_matched(base_p, ("lulu", target_u))
+                            _record_item_on(z_rec, base_p)
+                            advice.append({
+                                "champ_key": target_u,
+                                "champ_name": z_name,
+                                "item_key": base_p,
+                                "item_name": self._item_display_name(base_p),
+                                "components": [c1_p, c2_p],
+                                "tag": "MỞ KHÓA",
+                                "priority": 94,
+                                "unlock_mission": m_id or "kobuko_ziggs2_1_item",
+                            })
+                            emitted_k = True
+                            break
+
+                    # 3) Loose Tear / Rod / Sword (or any non-Spatula/Pan loose component) onto Ziggs 2★!
+                    if not emitted_k:
+                        k_pref_order = ("tearofthegoddess", "needlesslylargerod", "bfsword")
+                        chosen_i: Optional[int] = None
+                        for pref_c in k_pref_order:
+                            chosen_i = next((i for i, k in enumerate(bench_comps) if k == pref_c and i not in used_comp_indices), None)
+                            if chosen_i is not None:
+                                break
+                        if chosen_i is None:
+                            chosen_i = next((i for i, k in enumerate(bench_comps) if i not in used_comp_indices and k not in ("spatula", "fryingpan")), None)
+                        if chosen_i is not None:
+                            comp_k = bench_comps[chosen_i]
+                            used_comp_indices.add(chosen_i)
+                            _record_item_on(z_rec, comp_k)
+                            advice.append({
+                                "champ_key": target_u,
+                                "champ_name": z_name,
+                                "item_key": comp_k,
+                                "item_name": ITEM_VI_NAMES.get(comp_k, comp_k),
+                                "components": [comp_k],
+                                "tag": "MỞ KHÓA",
+                                "priority": 94,
+                                "unlock_mission": m_id or "kobuko_ziggs2_1_item",
+                            })
+
         # 1) Already completed BIS items (ALWAYS map Radiant -> base BIS!) on bench -> consume 1-to-1 in champ_priority order
         for ci, ik in enumerate(bench_completed):
+            if ci in used_completed_indices:
+                continue
             if ik in TACTICIAN_ITEMS:
                 continue
             base_ik = self._base_bis_key(ik)
@@ -3455,11 +4508,14 @@ class ItemCraftPlanner:
             if dg and dg in active_debuffs:
                 continue
             for ck in champ_priority:
+                if _is_avoid_trap(ck, ik):
+                    continue
                 rem_bis = remaining_by_champ.get(ck, [])
                 matched_bis_key = base_ik if base_ik in rem_bis else (ik if ik in rem_bis else "")
                 if not matched_bis_key:
                     continue
-                if not _champ_available(ck, ik, for_pair_craft=False):
+                holder_ck, holder_rec = _find_explicit_holder_for(ck, ik, for_pair_craft=False)
+                if not holder_ck and not _champ_available(ck, ik, for_pair_craft=False):
                     continue
                 rem_bis.remove(matched_bis_key)
                 equipped[matched_bis_key] += 1
@@ -3468,20 +4524,35 @@ class ItemCraftPlanner:
                 if dg:
                     active_debuffs.add(dg)
                 used_completed_indices.add(ci)
-                if has_board_units:
-                    _record_item_on(_find_unit_record_for(ck, ik, for_pair_craft=False), ik)
-                ch = self.db.champions.get(ck)
-                cname = ch.name if ch else ck.title()
-                tag = "BIS" if ck in owned_set else "TẠM GIỮ"
-                advice.append({
-                    "champ_key": ck,
-                    "champ_name": cname,
-                    "item_key": ik,
-                    "item_name": self._item_display_name(ik),
-                    "components": [],
-                    "tag": tag,
-                    "priority": 100,
-                })
+                if holder_ck:
+                    if has_board_units:
+                        _record_item_on(holder_rec, ik)
+                    ch_h = self.db.champions.get(holder_ck)
+                    advice.append({
+                        "champ_key": holder_ck,
+                        "champ_name": ch_h.name if ch_h else holder_ck.title(),
+                        "item_key": ik,
+                        "item_name": self._item_display_name(ik),
+                        "components": [],
+                        "tag": "GIỮ ĐỒ",
+                        "priority": 100,
+                        "target_carry": ck,
+                    })
+                else:
+                    if has_board_units:
+                        _record_item_on(_find_unit_record_for(ck, ik, for_pair_craft=False), ik)
+                    ch = self.db.champions.get(ck)
+                    cname = ch.name if ch else ck.title()
+                    tag = "BIS" if ck in owned_set else "TẠM GIỮ"
+                    advice.append({
+                        "champ_key": ck,
+                        "champ_name": cname,
+                        "item_key": ik,
+                        "item_name": self._item_display_name(ik),
+                        "components": [],
+                        "tag": tag,
+                        "priority": 100,
+                    })
                 break
 
         # 1b) Lucky Gloves (Đo Ni Đóng Giày): prioritize crafting Thief's Gloves (sparringgloves + sparringgloves) at priority 92!
@@ -3524,6 +4595,95 @@ class ItemCraftPlanner:
                     "priority": 92,
                 })
 
+        # 1c) DA_CookingPot / Bodyguard Emblem priority: route bodyguardemblem -> ['vi', 'drmundo', 'zeri'] (NEVER 'seraphine'!)
+        bg_emblem_holders_raw = (
+            (bp.get("emblem_holders") or {}).get("bodyguardemblem")
+            if isinstance(bp, dict) and isinstance(bp.get("emblem_holders"), dict)
+            else None
+        ) or ("vi", "drmundo", "zeri")
+        bg_emblem_holders = [normalize_champ_key(c) for c in bg_emblem_holders_raw if normalize_champ_key(c)] or [
+            "vi",
+            "drmundo",
+            "zeri",
+        ]
+
+        def _pick_bg_emblem_recipient(emb_ik: str, for_pair_craft: bool = False) -> Tuple[str, Optional[Dict[str, Any]], bool]:
+            for h_bg in bg_emblem_holders:
+                if h_bg == "seraphine" or _is_avoid_trap(h_bg, emb_ik) or self._is_emblem_incompatible(h_bg, emb_ik):
+                    continue
+                if h_bg in owned_set:
+                    if has_board_units:
+                        h_r = _find_unit_record_for(h_bg, emb_ik, for_pair_craft=for_pair_craft)
+                        if h_r is not None:
+                            return h_bg, h_r, True
+                    else:
+                        return h_bg, None, True
+            if cooking_pot_active:
+                # If preferred 5-cost holders aren't on board yet under Cooking Pot, pick a verified non-Seraphine compatible unit or hold for Vi
+                if has_board_units:
+                    alt_recs = [
+                        r for r in unit_records
+                        if r["ck"] != "seraphine"
+                        and not _is_avoid_trap(r["ck"], emb_ik)
+                        and not self._is_emblem_incompatible(r["ck"], emb_ik)
+                        and _unit_can_hold(r, emb_ik, for_pair_craft=for_pair_craft)
+                        and not _bis_slot_protected(r["ck"], r)
+                    ]
+                    if alt_recs:
+                        alt_recs.sort(key=lambda r: (r["star"], int(self.db.champions[r["ck"]].cost) if r["ck"] in self.db.champions else 1), reverse=True)
+                        return alt_recs[0]["ck"], alt_recs[0], True
+                return bg_emblem_holders[0], None, False
+            return "", None, False
+
+        # Completed bodyguardemblem / bodyguard19emblem on bench
+        for ci, ik in enumerate(bench_completed):
+            if ci in used_completed_indices or _canon_item_match_key(ik) != "bodyguardemblem":
+                continue
+            recip_bg, recip_bg_rec, is_owned_bg = _pick_bg_emblem_recipient(ik, for_pair_craft=False)
+            if not recip_bg:
+                continue
+            used_completed_indices.add(ci)
+            equipped[ik] += 1
+            if has_board_units and recip_bg_rec is not None:
+                _record_item_on(recip_bg_rec, ik)
+            ch_bg = self.db.champions.get(recip_bg)
+            advice.append({
+                "champ_key": recip_bg,
+                "champ_name": ch_bg.name if ch_bg else recip_bg.title(),
+                "item_key": ik,
+                "item_name": self._item_display_name(ik),
+                "components": [],
+                "tag": "ẤN VỆ SĨ" if is_owned_bg else "GIỮ ĐỒ",
+                "priority": 93,
+            })
+
+        # Craftable Bodyguard Emblem (chainvest + fryingpan) when Cooking Pot or 431005 is active
+        if cooking_pot_active or _comp_cluster_key(target_comp, step_guide) == "431005":
+            while True:
+                idx_cv = next((i for i, k in enumerate(bench_comps) if k == "chainvest" and i not in used_comp_indices), None)
+                idx_fp = next((i for i, k in enumerate(bench_comps) if k == "fryingpan" and i not in used_comp_indices), None)
+                if idx_cv is None or idx_fp is None:
+                    break
+                bg_ik = emblem_recipes.get(("chainvest", "fryingpan"), "bodyguard19emblem")
+                recip_bg, recip_bg_rec, is_owned_bg = _pick_bg_emblem_recipient(bg_ik, for_pair_craft=True)
+                if not recip_bg:
+                    recip_bg, recip_bg_rec, is_owned_bg = bg_emblem_holders[0], None, False
+                used_comp_indices.add(idx_cv)
+                used_comp_indices.add(idx_fp)
+                equipped[bg_ik] += 1
+                if has_board_units and recip_bg_rec is not None:
+                    _record_item_on(recip_bg_rec, bg_ik)
+                ch_bg = self.db.champions.get(recip_bg)
+                advice.append({
+                    "champ_key": recip_bg,
+                    "champ_name": ch_bg.name if ch_bg else recip_bg.title(),
+                    "item_key": bg_ik,
+                    "item_name": self._item_display_name(bg_ik),
+                    "components": ["chainvest", "fryingpan"],
+                    "tag": "GHÉP ẤN" if is_owned_bg else "GIỮ ĐỒ",
+                    "priority": 93,
+                })
+
         # 2) Craftable BIS items STRICTLY in plan.champ_priority order (Primary Carry #1 first + higher-prio component reservation!)
         reserve_higher_prio = not (int(hp) <= 30 or s_num_st >= 5)
         for idx_p, ck in enumerate(champ_priority):
@@ -3539,6 +4699,8 @@ class ItemCraftPlanner:
                     continue
                 if base_ik not in remaining_by_champ.get(ck, []):
                     continue
+                if _is_avoid_trap(ck, base_ik):
+                    continue
                 dg = self._debuff_group(base_ik)
                 if dg and dg in active_debuffs:
                     continue
@@ -3553,14 +4715,20 @@ class ItemCraftPlanner:
                     k for i, k in enumerate(bench_comps) if i not in used_comp_indices
                 )
 
-                # H5: Check if verified target board unit ALREADY holds loose c1 or c2 and bench holds counterpart!
+                # H5: Check if verified target board unit (or explicit designated holder) ALREADY holds loose c1 or c2 and bench holds counterpart!
                 completed_via_loose = False
-                if has_board_units and ck in owned_set:
+                if has_board_units:
                     for c_held, c_need in ((c1, c2), (c2, c1)):
                         if idx_p >= 1 and reserve_higher_prio:
                             if (avail_bench[c_need] - 1) < higher_prio_need[c_need]:
                                 continue
-                        u_rec = _find_unit_record_for(ck, base_ik, loose_match=c_held)
+                        if ck in owned_set:
+                            u_rec = _find_unit_record_for(ck, base_ik, loose_match=c_held)
+                            target_ck_l = ck
+                            tag_l = "GHÉP BIS"
+                        else:
+                            target_ck_l, u_rec = _find_explicit_holder_for(ck, base_ik, loose_match=c_held)
+                            tag_l = "GIỮ ĐỒ"
                         if u_rec is None:
                             continue
                         idx_need = next((i for i, k in enumerate(bench_comps) if k == c_need and i not in used_comp_indices), None)
@@ -3572,24 +4740,28 @@ class ItemCraftPlanner:
                         if dg:
                             active_debuffs.add(dg)
                         _record_item_on(u_rec, base_ik, consumed_loose=c_held)
-                        ch = self.db.champions.get(ck)
-                        cname = ch.name if ch else ck.title()
-                        advice.append({
-                            "champ_key": ck,
+                        ch = self.db.champions.get(target_ck_l)
+                        cname = ch.name if ch else target_ck_l.title()
+                        adv_l: Dict[str, Any] = {
+                            "champ_key": target_ck_l,
                             "champ_name": cname,
                             "item_key": base_ik,
                             "item_name": self._item_display_name(base_ik),
                             "components": [c1, c2],
                             "on_unit_component": c_held,
-                            "tag": "GHÉP BIS",
+                            "tag": tag_l,
                             "priority": 94,
-                        })
+                        }
+                        if target_ck_l != ck:
+                            adv_l["target_carry"] = ck
+                        advice.append(adv_l)
                         completed_via_loose = True
                         break
                 if completed_via_loose:
                     continue
 
-                if not _champ_available(ck, base_ik, for_pair_craft=True):
+                holder_ck2, holder_rec2 = _find_explicit_holder_for(ck, base_ik, for_pair_craft=True)
+                if not holder_ck2 and not _champ_available(ck, base_ik, for_pair_craft=True):
                     continue
                 # Protect higher-priority carry's unfulfilled BIS components!
                 if idx_p >= 1 and reserve_higher_prio:
@@ -3612,19 +4784,177 @@ class ItemCraftPlanner:
                 equipped[base_ik] += 1
                 if dg:
                     active_debuffs.add(dg)
-                if has_board_units:
-                    _record_item_on(_find_unit_record_for(ck, base_ik, for_pair_craft=True), base_ik)
-                ch = self.db.champions.get(ck)
-                cname = ch.name if ch else ck.title()
-                advice.append({
-                    "champ_key": ck,
-                    "champ_name": cname,
-                    "item_key": base_ik,
-                    "item_name": self._item_display_name(base_ik),
-                    "components": [c1, c2],
-                    "tag": "GHÉP BIS" if ck in owned_set else "GIỮ ĐỒ",
-                    "priority": 90,
-                })
+                if holder_ck2:
+                    if has_board_units:
+                        _record_item_on(holder_rec2, base_ik)
+                    ch_h2 = self.db.champions.get(holder_ck2)
+                    advice.append({
+                        "champ_key": holder_ck2,
+                        "champ_name": ch_h2.name if ch_h2 else holder_ck2.title(),
+                        "item_key": base_ik,
+                        "item_name": self._item_display_name(base_ik),
+                        "components": [c1, c2],
+                        "tag": "GIỮ ĐỒ",
+                        "priority": 90,
+                        "target_carry": ck,
+                    })
+                else:
+                    if has_board_units:
+                        _record_item_on(_find_unit_record_for(ck, base_ik, for_pair_craft=True), base_ik)
+                    ch = self.db.champions.get(ck)
+                    cname = ch.name if ch else ck.title()
+                    advice.append({
+                        "champ_key": ck,
+                        "champ_name": cname,
+                        "item_key": base_ik,
+                        "item_name": self._item_display_name(base_ik),
+                        "components": [c1, c2],
+                        "tag": "GHÉP BIS" if ck in owned_set else "GIỮ ĐỒ",
+                        "priority": 90,
+                    })
+
+        # 2a) Alt BIS fallback ('GHÉP BIS PHỤ', priority 84) at Stage >= 3-5 or HP <= 55 for owned carries/tanks!
+        alt_builds_map = getattr(plan, "alt_builds", None) if plan is not None else None
+        alt_bis_gate = (
+            bool(alt_builds_map)
+            and ((s_num_st, r_num_st) >= (3, 5) or int(hp) <= 55)
+            and (not pandora_items or int(hp) <= PANDORA_PANIC_HP)
+        )
+        if alt_bis_gate and isinstance(alt_builds_map, dict):
+            alt_order = list(champ_priority) + [ck_a for ck_a in alt_builds_map.keys() if ck_a not in champ_priority]
+            for idx_a, ck in enumerate(alt_order):
+                if ck not in owned_set:
+                    continue
+                if not has_board_units and not remaining_by_champ.get(ck) and plan is not None and ck in plan.champ_bis:
+                    continue
+                builds_for_ck = alt_builds_map.get(ck) or []
+                if not builds_for_ck:
+                    continue
+                higher_prio_need_a: Counter[str] = (
+                    _compute_needed_comps_for_champs(champ_priority[:idx_a])
+                    if (idx_a >= 1 and idx_a <= len(champ_priority) and reserve_higher_prio)
+                    else Counter()
+                )
+                cand_alts: List[str] = []
+                for b_list in builds_for_ck:
+                    for raw_alt in b_list:
+                        ak = self._base_bis_key(str(raw_alt))
+                        if ak and ak not in BASE_COMPONENTS_VI and ak not in cand_alts:
+                            cand_alts.append(ak)
+                for alt_ik in cand_alts:
+                    if _is_avoid_trap(ck, alt_ik):
+                        continue
+                    dg_a = self._debuff_group(alt_ik)
+                    if dg_a and dg_a in active_debuffs:
+                        continue
+                    if "emblem" in alt_ik and self._is_emblem_incompatible(ck, alt_ik):
+                        continue
+                    # 1) Completed alt BIS sitting on bench
+                    ci_alt = next(
+                        (
+                            i for i, k in enumerate(bench_completed)
+                            if i not in used_completed_indices and self._base_bis_key(k) == alt_ik
+                        ),
+                        None,
+                    )
+                    if ci_alt is not None:
+                        u_rec_a = _find_unit_record_for(ck, bench_completed[ci_alt], for_pair_craft=False) if has_board_units else None
+                        if (not has_board_units) or (u_rec_a is not None):
+                            ik_done = bench_completed[ci_alt]
+                            used_completed_indices.add(ci_alt)
+                            if remaining_by_champ.get(ck):
+                                remaining_by_champ[ck].pop(0)
+                            equipped[alt_ik] += 1
+                            if dg_a:
+                                active_debuffs.add(dg_a)
+                            _record_item_on(u_rec_a, ik_done)
+                            ch_a = self.db.champions.get(ck)
+                            advice.append({
+                                "champ_key": ck,
+                                "champ_name": ch_a.name if ch_a else ck.title(),
+                                "item_key": ik_done,
+                                "item_name": self._item_display_name(ik_done),
+                                "components": [],
+                                "tag": "GHÉP BIS PHỤ",
+                                "priority": 84,
+                            })
+                            continue
+
+                    # 2) Craftable alt BIS (H5 loose completion or full pair from bench)
+                    rec_a = ITEM_TO_RECIPE.get(alt_ik) or emblem_item_to_recipe.get(alt_ik)
+                    if not rec_a:
+                        continue
+                    c1_a, c2_a = rec_a
+                    avail_a = Counter(k for i, k in enumerate(bench_comps) if i not in used_comp_indices)
+
+                    if has_board_units:
+                        done_h5_a = False
+                        for c_held, c_need in ((c1_a, c2_a), (c2_a, c1_a)):
+                            if idx_a >= 1 and reserve_higher_prio and (avail_a[c_need] - 1) < higher_prio_need_a[c_need]:
+                                continue
+                            u_rec_l = _find_unit_record_for(ck, alt_ik, loose_match=c_held)
+                            if u_rec_l is None:
+                                continue
+                            idx_n = next((i for i, k in enumerate(bench_comps) if k == c_need and i not in used_comp_indices), None)
+                            if idx_n is None:
+                                continue
+                            used_comp_indices.add(idx_n)
+                            if remaining_by_champ.get(ck):
+                                remaining_by_champ[ck].pop(0)
+                            equipped[alt_ik] += 1
+                            if dg_a:
+                                active_debuffs.add(dg_a)
+                            _record_item_on(u_rec_l, alt_ik, consumed_loose=c_held)
+                            ch_a = self.db.champions.get(ck)
+                            advice.append({
+                                "champ_key": ck,
+                                "champ_name": ch_a.name if ch_a else ck.title(),
+                                "item_key": alt_ik,
+                                "item_name": self._item_display_name(alt_ik),
+                                "components": [c1_a, c2_a],
+                                "on_unit_component": c_held,
+                                "tag": "GHÉP BIS PHỤ",
+                                "priority": 84,
+                            })
+                            done_h5_a = True
+                            break
+                        if done_h5_a:
+                            continue
+
+                    u_rec_p = _find_unit_record_for(ck, alt_ik, for_pair_craft=True) if has_board_units else None
+                    if has_board_units and u_rec_p is None:
+                        continue
+                    if idx_a >= 1 and reserve_higher_prio:
+                        if c1_a == c2_a:
+                            if (avail_a[c1_a] - 2) < higher_prio_need_a[c1_a]:
+                                continue
+                        else:
+                            if (avail_a[c1_a] - 1) < higher_prio_need_a[c1_a] or (avail_a[c2_a] - 1) < higher_prio_need_a[c2_a]:
+                                continue
+                    i1_a = next((i for i, k in enumerate(bench_comps) if k == c1_a and i not in used_comp_indices), None)
+                    if i1_a is None:
+                        continue
+                    i2_a = next((i for i, k in enumerate(bench_comps) if k == c2_a and i != i1_a and i not in used_comp_indices), None)
+                    if i2_a is None:
+                        continue
+                    used_comp_indices.add(i1_a)
+                    used_comp_indices.add(i2_a)
+                    if remaining_by_champ.get(ck):
+                        remaining_by_champ[ck].pop(0)
+                    equipped[alt_ik] += 1
+                    if dg_a:
+                        active_debuffs.add(dg_a)
+                    _record_item_on(u_rec_p, alt_ik)
+                    ch_a = self.db.champions.get(ck)
+                    advice.append({
+                        "champ_key": ck,
+                        "champ_name": ch_a.name if ch_a else ck.title(),
+                        "item_key": alt_ik,
+                        "item_name": self._item_display_name(alt_ik),
+                        "components": [c1_a, c2_a],
+                        "tag": "GHÉP BIS PHỤ",
+                        "priority": 84,
+                    })
 
         # 2b) Unmapped completed items on bench (e.g. Carousel / Anvil / Orbs)
         # Hard-enforce is_item_role_allowed_for_champ AND protect reserved BIS slots on champ_bis champions!
@@ -3676,10 +5006,13 @@ class ItemCraftPlanner:
                 pandora_approved = True
 
             base_for_role = self._base_bis_key(ik)
+            is_bg_emb = (_canon_item_match_key(ik) == "bodyguardemblem")
             role = ITEM_ROLE_MAP.get(base_for_role) or artifact_roles.get(ik) or "flex"
             best_ck = ""
             best_score = -1.0
             for ck in known_board:
+                if is_bg_emb and ck == "seraphine":
+                    continue
                 ok_role, _r_rsn = is_item_role_allowed_for_champ(
                     ck,
                     ik,
@@ -3687,6 +5020,7 @@ class ItemCraftPlanner:
                     comp_item_plan=plan,
                     target_comp=target_comp,
                     allow_emergency_bruiser_on_tank=allow_emerg_bruiser,
+                    avoid_items=eff_avoid_raw,
                 )
                 if not ok_role:
                     continue
@@ -3708,6 +5042,8 @@ class ItemCraftPlanner:
                 cost = int(ch.cost) if ch else 1
                 eff_u_role = _effective_champ_role(ck, self.db)
                 sc = float(cost * 3 + (20 if ck in comp_champ_set else 0))
+                if is_bg_emb and ck in bg_emblem_holders:
+                    sc += 60.0 - 10.0 * bg_emblem_holders.index(ck)
                 if role == "tank":
                     sc += 35.0 if eff_u_role == "tank" else 15.0
                 elif role == "ap":
@@ -3771,7 +5107,7 @@ class ItemCraftPlanner:
             step3_pool = list(rem_comps)
 
         def _find_tempo_recipient(cand_ik: str) -> str:
-            """Find a concrete, verified, role-compatible board recipient passing strict role & BIS slot guards."""
+            """Find a concrete, verified, role-compatible board recipient passing strict role, anti-trap & BIS slot guards."""
             best_u_ck = ""
             best_u_sc = -1.0
             cand_cks = [r["ck"] for r in unit_records if _unit_can_hold(r, cand_ik, for_pair_craft=True)] if has_board_units else list(known_board)
@@ -3785,6 +5121,7 @@ class ItemCraftPlanner:
                     comp_item_plan=plan,
                     target_comp=target_comp,
                     allow_emergency_bruiser_on_tank=allow_emerg_bruiser,
+                    avoid_items=eff_avoid_raw,
                 )
                 if not ok_r:
                     continue
@@ -5325,6 +6662,10 @@ class DynamicCompSelector:
                     score -= 35.0
 
             comp_augs_raw = getattr(comp, "comp_augments", None) or {}
+            if not comp_augs_raw and not (getattr(comp, "recommended_augments", None) or []):
+                bp_c = _lookup_tier_s_blueprint(comp)
+                if isinstance(bp_c, dict) and bp_c.get("fallback_augments"):
+                    comp_augs_raw = _normalize_fallback_augments(bp_c.get("fallback_augments"))
             comp_augs_tok: Dict[str, str] = {}
             if isinstance(comp_augs_raw, dict):
                 for k_ca, g_ca in comp_augs_raw.items():

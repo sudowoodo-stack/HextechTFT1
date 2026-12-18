@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter, deque
+from dataclasses import asdict, is_dataclass
 import inspect
 import math
 import threading
@@ -17,10 +18,17 @@ from ..agent import PLANNING_ONLY_ACTIONS, ActionType, AgentAction, ClosedLoopEx
 from ..config import BotConfig
 
 try:
-    from ..config import load_comp_item_plans, save_comp_item_plans
+    from ..config import CACHE_DIR, load_comp_item_plans, save_comp_item_plans
 except ImportError:
-    load_comp_item_plans = None  # type: ignore[assignment]
-    save_comp_item_plans = None  # type: ignore[assignment]
+    try:
+        from ..config import load_comp_item_plans, save_comp_item_plans
+    except ImportError:
+        load_comp_item_plans = None  # type: ignore[assignment]
+        save_comp_item_plans = None  # type: ignore[assignment]
+    try:
+        from ..config import CACHE_DIR
+    except ImportError:
+        CACHE_DIR = None  # type: ignore[assignment]
 from ..data.event_stream import TFTLogEventStream
 from ..data.game_constants import BASE_COMPONENTS_VI, CONSUMABLE_KEYS, normalize_champ_key, normalize_item_key, strip_accents
 from ..data.metatft_sync import MetaComp, MetaTFTDatabase
@@ -72,6 +80,18 @@ try:
 except ImportError:
     CarouselRingTracker = None  # type: ignore[assignment,misc]
     CarouselNavigator = None  # type: ignore[assignment,misc]
+
+try:
+    from .build_path import ActiveStepGuide, StageGuidePlanner
+except ImportError:
+    ActiveStepGuide = None  # type: ignore[assignment,misc]
+    StageGuidePlanner = None  # type: ignore[assignment,misc]
+
+try:
+    from ..data.tier_s_plans import TIER_S_BLUEPRINTS, get_tier_s_blueprint
+except ImportError:
+    TIER_S_BLUEPRINTS = {}  # type: ignore[assignment]
+    get_tier_s_blueprint = None  # type: ignore[assignment]
 
 VALID_PLAY_STYLES: Tuple[str, ...] = ("auto", "lvl 5", "lvl 6", "lvl 7", "Fast 8", "Fast 9")
 
@@ -137,6 +157,7 @@ class BotRunner(QObject):
     auto_pivot_signal = Signal(object)  # MetaComp emitted when Auto-Flex pivots uncontested S-Tier comp
     foreground_signal = Signal(bool, bool)  # (is_tft_foreground, is_app_foreground) for DND zero-disturbance gating
     s_tier_signal = Signal(object)      # [(MetaComp, score, reason), ...] top 3 1-click comps
+    step_guide_signal = Signal(dict)    # ActiveStepGuide UI dict for Live 4-Stage Build Stepper & Unlock HUD
     teamplanner_changed_signal = Signal()
     hotkey_action_signal = Signal(str)  # UI-thread hotkey actions
 
@@ -180,6 +201,14 @@ class BotRunner(QObject):
         self.scout_analyzer = Scout7Analyzer(db)
         self.comp_selector = DynamicCompSelector(db)
         self.llm_advisor = QwenLLMAdvisor(log_cb=self.emit_log)
+        try:
+            self.stage_guide_planner = StageGuidePlanner(self.db) if StageGuidePlanner is not None else None
+        except Exception:
+            self.stage_guide_planner = None
+        self._step_guide_lock = threading.RLock()
+        self._latest_step_guide: Optional[Any] = None
+        self._last_emitted_step_sig: Optional[Tuple[Any, ...]] = None
+        self._last_ghost_step_sig: Optional[Tuple[Any, ...]] = None
 
         # Computer-Use Agent Stack (26 Symbolic Ops, SoM Grounder, FSM Planner, Closed-Loop Executor)
         self.som_grounder = SetOfMarksGrounder()
@@ -289,6 +318,7 @@ class BotRunner(QObject):
         self._warned_3star: set[str] = set()
         self._combat_zero_streak: int = 0
         self._last_gold_ok_ts: float = 0.0
+        self._last_shop_stage: str = ""
         self._last_tracker_err_ts: float = 0.0
         self._last_riot_err_ts: float = 0.0
 
@@ -451,6 +481,17 @@ class BotRunner(QObject):
         self.mirror_flipped = False
         self.detected_board_hexes = []
         self._last_shop_keys = [None] * 5
+        self._last_shop_stage = ""
+        with self._step_guide_lock:
+            self._latest_step_guide = None
+            self._last_emitted_step_sig = None
+            self._last_ghost_step_sig = None
+        if self.stage_guide_planner is not None and callable(getattr(self.stage_guide_planner, "reset", None)):
+            try:
+                self.stage_guide_planner.reset()
+            except Exception:
+                pass
+        self.step_guide_signal.emit({})
         self.augment_hud_signal.emit([])
         self.armory_hud_signal.emit([])
 
@@ -493,11 +534,453 @@ class BotRunner(QObject):
             self._carousel_scorer_params = []
             self._carousel_scorer_has_varkw = True
 
+    def _lookup_tier_s_blueprint(self, comp: Optional[MetaComp]) -> Optional[Dict[str, Any]]:
+        """Lookup curated Set 19 Tier S blueprint from tier_s_plans.py (safe when absent)."""
+        if comp is None or not callable(get_tier_s_blueprint):
+            return None
+        try:
+            bp = get_tier_s_blueprint(comp)
+            return bp if isinstance(bp, dict) else None
+        except Exception:
+            return None
+
+    def _ensure_comp_details_loaded(
+        self,
+        comp: Optional[MetaComp],
+        *,
+        on_bg_done: Optional[Callable[[MetaComp], None]] = None,
+    ) -> bool:
+        """Populate comp_details immediately if cached in memory/disk (0ms freeze), else fetch on daemon thread."""
+        if comp is None:
+            return False
+        cluster_key = str(getattr(comp, "cluster_key", "") or "").strip()
+        cluster_id = str(getattr(comp, "cluster_id", "") or "").strip()
+        fetch_fn = getattr(self.db, "fetch_comp_details", None)
+        if not cluster_key or not cluster_id or not callable(fetch_fn):
+            return False
+        cache_key = f"{cluster_id}_{cluster_key}"
+        mem_cache = getattr(self.db, "_comp_details_cache", None)
+        in_mem = isinstance(mem_cache, dict) and (cache_key in mem_cache)
+        on_disk_fresh = False
+        if not in_mem and CACHE_DIR is not None:
+            try:
+                cache_file = CACHE_DIR / f"detail_{cache_key}.json"
+                if cache_file.exists() and (time.time() - cache_file.stat().st_mtime) < 3600 * 12:
+                    on_disk_fresh = True
+            except Exception:
+                on_disk_fresh = False
+
+        if in_mem or on_disk_fresh:
+            try:
+                fetch_fn(comp)
+                return True
+            except Exception:
+                return False
+
+        def _bg_fetch_details(comp_obj: MetaComp = comp) -> None:
+            try:
+                fetch_fn(comp_obj)
+            except Exception:
+                return
+            with self._targets_lock:
+                still_active = self.active_comp is comp_obj
+                cur_targets = list(self.target_champs)
+            if still_active:
+                self._refresh_active_item_plan(comp_obj, persist=True)
+                self._refresh_step_guide(comp_snap=comp_obj, targets_snap=cur_targets)
+                self.refresh_ghost_board()
+                if callable(on_bg_done):
+                    try:
+                        on_bg_done(comp_obj)
+                    except Exception:
+                        pass
+
+        threading.Thread(target=_bg_fetch_details, name="CompDetailsFetch", daemon=True).start()
+        return False
+
+    def _apply_tier_s_item_plan_enrichment(
+        self,
+        plan: Any,
+        comp: Optional[MetaComp],
+        bp: Optional[Dict[str, Any]],
+    ) -> bool:
+        """Pin curated Tier S BIS + avoid_items + alt_builds onto CompItemPlan; return True if modified."""
+        if plan is None:
+            return False
+        changed = False
+        if isinstance(bp, dict):
+            raw_bis = bp.get("bis_items")
+            if isinstance(raw_bis, dict) and raw_bis:
+                cur_bis: Dict[str, List[str]] = dict(getattr(plan, "champ_bis", None) or {})
+                curated_order: List[str] = []
+                for raw_ck, raw_items in raw_bis.items():
+                    ck = normalize_champ_key(str(raw_ck or ""))
+                    if not ck or ck == "unknown":
+                        continue
+                    clean_items = [
+                        ItemCraftPlanner._base_bis_key(normalize_item_key(str(x)))
+                        for x in (raw_items or [])
+                        if normalize_item_key(str(x))
+                        and normalize_item_key(str(x)) not in BASE_COMPONENTS_VI
+                        and normalize_item_key(str(x)) not in CONSUMABLE_KEYS
+                    ]
+                    if clean_items:
+                        if cur_bis.get(ck) != clean_items:
+                            cur_bis[ck] = clean_items
+                            changed = True
+                        if ck not in curated_order:
+                            curated_order.append(ck)
+                if curated_order:
+                    old_prio = list(getattr(plan, "champ_priority", None) or [])
+                    new_prio = curated_order + [c for c in old_prio if c in cur_bis and c not in curated_order]
+                    for ck in cur_bis.keys():
+                        if ck not in new_prio:
+                            new_prio.append(ck)
+                    plan.champ_bis = cur_bis
+                    if new_prio != old_prio:
+                        plan.champ_priority = new_prio
+                        changed = True
+
+            raw_avoid = bp.get("avoid_items")
+            norm_avoid: Dict[str, List[str]] = {}
+            if isinstance(raw_avoid, dict):
+                for raw_ck, raw_its in raw_avoid.items():
+                    ck = normalize_champ_key(str(raw_ck or ""))
+                    if not ck or ck == "unknown":
+                        continue
+                    clean_av = [
+                        ItemCraftPlanner._base_bis_key(normalize_item_key(str(x)))
+                        for x in (raw_its or [])
+                        if normalize_item_key(str(x))
+                    ]
+                    if clean_av:
+                        norm_avoid[ck] = clean_av
+            if norm_avoid and getattr(plan, "avoid_items", None) != norm_avoid:
+                setattr(plan, "avoid_items", norm_avoid)
+                changed = True
+
+        merged_alt: Dict[str, List[List[str]]] = {}
+        for src_alt in (
+            bp.get("alt_builds") if isinstance(bp, dict) else None,
+            getattr(comp, "alt_builds", None) if comp is not None else None,
+        ):
+            if not isinstance(src_alt, dict):
+                continue
+            for raw_ck, builds in src_alt.items():
+                ck = normalize_champ_key(str(raw_ck or ""))
+                if not ck or ck == "unknown" or not isinstance(builds, (list, tuple)):
+                    continue
+                dst_list = merged_alt.setdefault(ck, [])
+                for b in builds:
+                    if not isinstance(b, (list, tuple)):
+                        continue
+                    norm_b = [
+                        ItemCraftPlanner._base_bis_key(normalize_item_key(str(x)))
+                        for x in b
+                        if normalize_item_key(str(x))
+                    ]
+                    if norm_b and norm_b not in dst_list:
+                        dst_list.append(norm_b)
+        if merged_alt and getattr(plan, "alt_builds", None) != merged_alt:
+            setattr(plan, "alt_builds", merged_alt)
+            changed = True
+
+        raw_anti_heal = bp.get("built_in_anti_heal_champs") if isinstance(bp, dict) else None
+        if isinstance(raw_anti_heal, (list, tuple, set)):
+            clean_ah = [
+                normalize_champ_key(str(c or ""))
+                for c in raw_anti_heal
+                if normalize_champ_key(str(c or "")) and normalize_champ_key(str(c or "")) != "unknown"
+            ]
+            if clean_ah and getattr(plan, "built_in_anti_heal_champs", None) != clean_ah:
+                setattr(plan, "built_in_anti_heal_champs", clean_ah)
+                changed = True
+        return changed
+
+    def _format_tier_s_lock_log(
+        self,
+        comp: MetaComp,
+        bp: Dict[str, Any],
+        step_guide: Optional[Any] = None,
+    ) -> str:
+        """Build crisp Vietnamese summary log for a locked Tier S comp & its Stage 2 Unlock rule."""
+        rank = int(bp.get("tier_s_rank") or getattr(comp, "tier_s_rank", 0) or 1)
+        title = str(bp.get("title_vi") or bp.get("title") or comp.title).strip()
+        missions = bp.get("unlock_missions") or []
+        unlock_txt = ""
+        if isinstance(missions, (list, tuple)) and missions:
+            first_m = missions[0]
+            if isinstance(first_m, dict):
+                unlock_txt = str(first_m.get("desc_vi") or "").strip().rstrip("!")
+        timings = bp.get("level_timings") or getattr(comp, "level_timings", None) or {}
+
+        def _fmt_t(lvl_k: int) -> str:
+            t = timings.get(lvl_k) or timings.get(str(lvl_k))
+            if isinstance(t, (tuple, list)) and len(t) >= 2:
+                return f"{int(t[0])}-{int(t[1])}"
+            return ""
+
+        sr_lvl = int(bp.get("slow_roll_lvl") or 0)
+        if bool(bp.get("require_superstar_4x3star")):
+            t_sr = _fmt_t(sr_lvl or 6) or "3-3"
+            tempo = f"Slow-Roll Lv{sr_lvl or 6} ({t_sr}) chốt 4× 3★ Siêu Sao!"
+        elif bool(bp.get("dual_roll_split")):
+            t6 = _fmt_t(6) or "3-2"
+            t7 = _fmt_t(7) or "4-5"
+            l6_u = [self.db.champions[c].name if c in self.db.champions else c.title() for c in (bp.get("lvl6_3stars") or [])[:2]]
+            l7_u = [self.db.champions[c].name if c in self.db.champions else c.title() for c in (bp.get("lvl7_3stars") or [])[:2]]
+            u6_s = "/".join(l6_u) if l6_u else "2v"
+            u7_s = "/".join(l7_u) if l7_u else "3v"
+            tempo = f"Slow-Roll Lv6 ({t6}) chốt {u6_s} 3★ → Lv7 ({t7}) chốt {u7_s} 3★!"
+        elif sr_lvl >= 5:
+            t_sr = _fmt_t(sr_lvl) or "3-2"
+            mand = [self.db.champions[c].name if c in self.db.champions else c.title() for c in (bp.get("mandatory_3stars") or [])[:3]]
+            cnt_3 = int(bp.get("min_3star_count") or len(mand) or 3)
+            mand_s = f" ({', '.join(mand)})" if mand else ""
+            tempo = f"Slow-Roll Lv{sr_lvl} ({t_sr}) chốt {cnt_3}× 3★{mand_s}!"
+        else:
+            ps = str(bp.get("play_style") or comp.play_style or "Fast 8")
+            tempo = f"Lối chơi {ps}"
+
+        if unlock_txt:
+            return f"⭐ [Tier S #{rank}] {title}: {unlock_txt} → {tempo}"
+        sg_sum = str(
+            (step_guide.get("summary_vi") if isinstance(step_guide, dict) else getattr(step_guide, "summary_vi", ""))
+            or ""
+        ).strip()
+        if sg_sum:
+            return f"⭐ [Tier S #{rank}] {title}: {sg_sum}"
+        return f"⭐ [Tier S #{rank}] {title}: {tempo}"
+
+    @staticmethod
+    def _normalize_step_positioning_for_ghost(
+        raw_pos: Any,
+        *,
+        mirror_side: bool = False,
+    ) -> Dict[Tuple[int, int], str]:
+        """Normalize ActiveStepGuide.step_positioning into {(row, col): champ_key} honoring mirror_side."""
+        if not isinstance(raw_pos, dict) or not raw_pos:
+            return {}
+        out: Dict[Tuple[int, int], str] = {}
+        for k, v in raw_pos.items():
+            rc_k: Optional[Tuple[int, int]] = None
+            if isinstance(k, (tuple, list)) and len(k) == 2:
+                try:
+                    rc_k = (int(k[0]), int(k[1]))
+                except (TypeError, ValueError):
+                    rc_k = None
+            elif isinstance(k, str) and "," in k:
+                parts = k.split(",")
+                if len(parts) == 2:
+                    try:
+                        rc_k = (int(parts[0].strip()), int(parts[1].strip()))
+                    except (TypeError, ValueError):
+                        rc_k = None
+            if rc_k is not None:
+                ck = normalize_champ_key(str(v or ""))
+                if 0 <= rc_k[0] <= 3 and 0 <= rc_k[1] <= 6 and ck and ck != "unknown":
+                    col_f = (6 - rc_k[1]) if mirror_side else rc_k[1]
+                    out[(rc_k[0], col_f)] = ck
+                continue
+            ck_k = normalize_champ_key(str(k or ""))
+            if not ck_k or ck_k == "unknown":
+                continue
+            if isinstance(v, (tuple, list)) and len(v) == 2 and all(isinstance(x, (int, float)) for x in v):
+                r_v, c_v = int(v[0]), int(v[1])
+                if 0 <= r_v <= 3 and 0 <= c_v <= 6:
+                    col_f = (6 - c_v) if mirror_side else c_v
+                    out.setdefault((r_v, col_f), ck_k)
+        return out
+
+    def _serialize_step_guide_for_ui(self, guide: Any) -> Dict[str, Any]:
+        """Serialize ActiveStepGuide to a UI-ready dict with alias fields for MainWindow & HUD overlays."""
+        if guide is None:
+            return {}
+        if isinstance(guide, dict):
+            payload = dict(guide)
+        elif callable(getattr(guide, "to_ui_dict", None)):
+            payload = dict(guide.to_ui_dict())
+        elif callable(getattr(guide, "to_dict", None)):
+            payload = dict(guide.to_dict())
+        elif is_dataclass(guide):
+            payload = asdict(guide)
+        else:
+            payload = {k: v for k, v in vars(guide).items() if not k.startswith("_")}
+
+        # Populate UI-friendly alias keys expected by MainWindow, FloatingLiquidOverlay & PoolWinOverlay
+        summary_vi = str(payload.get("summary_vi") or payload.get("step_summary_vi") or "").strip()
+        phase_lbl = str(payload.get("phase_label_vi") or payload.get("phase_badge") or payload.get("phase") or "").strip()
+        timing_lbl = str(payload.get("target_level_timing") or payload.get("next_level_timing") or "").strip()
+        payload.setdefault("step_summary_vi", summary_vi)
+        payload.setdefault("phase_badge", phase_lbl)
+        payload.setdefault("phase_label", phase_lbl)
+        payload.setdefault("next_level_timing", timing_lbl)
+        cur_lvl_val = int(payload.get("current_level") or 0)
+        payload.setdefault(
+            "next_level",
+            min(10, cur_lvl_val + 1) if cur_lvl_val > 0 else int(payload.get("target_level") or 0),
+        )
+        payload.setdefault("current_champs", list(payload.get("active_board_targets") or []))
+        payload.setdefault("add_champs", list(payload.get("next_level_adds") or []))
+
+        missions_raw = payload.get("active_unlock_missions") or []
+        missions_dicts: List[Dict[str, Any]] = []
+        for m in missions_raw:
+            if isinstance(m, dict):
+                missions_dicts.append(m)
+            elif callable(getattr(m, "to_ui_dict", None)):
+                missions_dicts.append(m.to_ui_dict())
+            elif is_dataclass(m):
+                missions_dicts.append(asdict(m))
+        pending_m = [m for m in missions_dicts if not bool(m.get("completed", False))]
+        all_done = bool(missions_dicts) and not pending_m
+        unlock_badge = str(payload.get("unlock_badge_vi") or "").strip()
+        if all_done:
+            unlock_badge = ""
+        elif not unlock_badge and pending_m:
+            pick_m = next((m for m in pending_m if bool(m.get("urgent"))), None) or pending_m[0]
+            m_desc = str(pick_m.get("desc_vi") or "").strip()
+            m_prog = str(pick_m.get("progress_text") or "").strip()
+            if m_desc and m_prog and m_prog not in m_desc:
+                unlock_badge = f"{m_desc} ({m_prog})"
+            else:
+                unlock_badge = m_desc or m_prog
+        payload["unlock_badge_vi"] = unlock_badge
+        payload["unlock_done"] = all_done
+        payload["unlock_pending"] = bool(pending_m)
+        return payload
+
+    @staticmethod
+    def _step_guide_signature(payload: Dict[str, Any]) -> Tuple[Any, ...]:
+        """Compute an immutable, hashable signature for step_guide_signal deduplication."""
+        if not payload:
+            return ()
+        missions_sig = tuple(
+            (
+                str(m.get("mission_id") or m.get("champ_key") or ""),
+                bool(m.get("completed", False)),
+                str(m.get("progress_text") or ""),
+                bool(m.get("urgent", False)),
+            )
+            for m in (payload.get("active_unlock_missions") or [])
+            if isinstance(m, dict)
+        )
+        raw_sp = payload.get("step_positioning") or {}
+        sp_sig = tuple(sorted((str(k), str(v)) for k, v in raw_sp.items())) if isinstance(raw_sp, dict) else ()
+        return (
+            str(payload.get("comp_id") or ""),
+            str(payload.get("comp_title") or ""),
+            str(payload.get("phase") or ""),
+            str(payload.get("phase_label_vi") or ""),
+            int(payload.get("current_level") or 0),
+            int(payload.get("target_level") or 0),
+            str(payload.get("target_level_timing") or ""),
+            tuple(str(x) for x in (payload.get("active_board_targets") or ())),
+            tuple(str(x) for x in (payload.get("bench_hold_targets") or ())),
+            tuple(str(x) for x in (payload.get("unlock_bridge_champs") or ())),
+            tuple(str(x) for x in (payload.get("cap_targets") or ())),
+            tuple(str(x) for x in (payload.get("retire_units") or ())),
+            tuple(str(x) for x in (payload.get("next_level_adds") or ())),
+            tuple(str(x) for x in (payload.get("mandatory_3stars") or ())),
+            tuple(str(x) for x in (payload.get("optional_3stars") or ())),
+            int(payload.get("pending_unlock_rolls") or 0),
+            int(payload.get("hold_gold_target") or 0),
+            missions_sig,
+            sp_sig,
+            str(payload.get("summary_vi") or ""),
+            str(payload.get("unlock_badge_vi") or ""),
+            bool(payload.get("unlock_done", False)),
+        )
+
+    def _refresh_step_guide(
+        self,
+        comp_snap: Optional[MetaComp] = None,
+        targets_snap: Optional[List[str]] = None,
+        *,
+        refresh_ghost_if_changed: bool = True,
+    ) -> Optional[Any]:
+        """Compute ActiveStepGuide via StageGuidePlanner and emit deduplicated step_guide_signal."""
+        if self.stage_guide_planner is None:
+            return None
+        cur_targets, cur_comp = self._get_targets_snapshot()
+        eff_comp = comp_snap if comp_snap is not None else cur_comp
+        eff_targets = list(targets_snap) if targets_snap is not None else cur_targets
+        if eff_comp is None:
+            emit_empty = False
+            with self._step_guide_lock:
+                self._latest_step_guide = None
+                if self._last_emitted_step_sig is not None:
+                    self._last_emitted_step_sig = None
+                    emit_empty = True
+                self._last_ghost_step_sig = None
+            if emit_empty:
+                self.step_guide_signal.emit({})
+            return None
+
+        try:
+            st_dict = self.state.to_dict()
+            players_snap = self.live_pool.get_players_snapshot()
+            guide = _call_compat(
+                self.stage_guide_planner.build_step_guide,
+                (eff_comp, st_dict),
+                {},
+                {
+                    "target_champs": eff_targets,
+                    "live_players": players_snap,
+                },
+            )
+        except Exception:
+            return self._latest_step_guide
+
+        payload = self._serialize_step_guide_for_ui(guide)
+        sig = self._step_guide_signature(payload)
+        cur_lvl = max(1, int(st_dict.get("level") or self.current_level or 1))
+        raw_sp = payload.get("step_positioning") or {}
+        sp_sig = tuple(sorted((str(k), str(v)) for k, v in raw_sp.items())) if isinstance(raw_sp, dict) else ()
+        ghost_sig = (str(payload.get("comp_id") or ""), str(payload.get("phase") or ""), cur_lvl < 8, sp_sig)
+
+        should_emit = False
+        should_refresh_ghost = False
+        with self._step_guide_lock:
+            self._latest_step_guide = guide
+            if sig != self._last_emitted_step_sig:
+                self._last_emitted_step_sig = sig
+                should_emit = True
+            if refresh_ghost_if_changed and self._last_ghost_step_sig is not None and ghost_sig != self._last_ghost_step_sig:
+                self._last_ghost_step_sig = ghost_sig
+                should_refresh_ghost = True
+            elif self._last_ghost_step_sig is None:
+                self._last_ghost_step_sig = ghost_sig
+
+        if should_emit:
+            self.step_guide_signal.emit(payload)
+        if should_refresh_ghost:
+            self.refresh_ghost_board()
+        return guide
+
+    def get_step_guide(self) -> Dict[str, Any]:
+        """Return latest serialized ActiveStepGuide dict (used by FloatingLiquidOverlay on init)."""
+        with self._step_guide_lock:
+            guide = self._latest_step_guide
+        return self._serialize_step_guide_for_ui(guide) if guide is not None else {}
+
+    def _record_stage2_reroll_if_applicable(self) -> None:
+        """Record a verified shop roll in Stage 2-1..2-3 for Set 19 Seraphine unlock tracking."""
+        st_pair = parse_stage(self.state.stage)
+        if st_pair is not None and (2, 1) <= st_pair <= (2, 3):
+            rec_fn = getattr(self.state, "record_stage2_reroll", None)
+            if callable(rec_fn):
+                try:
+                    rec_fn()
+                except Exception:
+                    pass
+
     def _resolve_comp_item_plan(self, comp: Optional[MetaComp], persist: bool = True) -> Optional[Any]:
         """Load persisted CompItemPlan for `comp` (reusing pinned non-empty champ_bis) or build & save a fresh one."""
         if comp is None or CompItemPlan is None:
             return None
         strict_bis = bool(getattr(self.cfg, "strict_bis_crafting", True))
+        bp = self._lookup_tier_s_blueprint(comp)
         make_id_fn = getattr(CompItemPlan, "make_comp_id", None) or getattr(CompItemPlan, "comp_id_for", None)
         cid_candidates: List[str] = []
         if callable(make_id_fn):
@@ -545,6 +1028,16 @@ class BotRunner(QObject):
             if loaded_plan is not None and bool(getattr(loaded_plan, "champ_bis", None)):
                 if hasattr(loaded_plan, "strict_bis_only"):
                     loaded_plan.strict_bis_only = strict_bis
+                enriched = self._apply_tier_s_item_plan_enrichment(loaded_plan, comp, bp)
+                if enriched and persist and callable(save_comp_item_plans):
+                    save_cid_l = str(getattr(loaded_plan, "comp_id", "") or cand_id or primary_cid).strip()
+                    if save_cid_l:
+                        try:
+                            to_dict_fn = getattr(loaded_plan, "to_dict", None)
+                            saved_plans[save_cid_l] = to_dict_fn() if callable(to_dict_fn) else loaded_plan
+                            save_comp_item_plans(saved_plans)
+                        except Exception:
+                            pass
                 return loaded_plan
 
         from_meta_fn = getattr(CompItemPlan, "from_meta_comp", None)
@@ -560,6 +1053,7 @@ class BotRunner(QObject):
         except Exception:
             return None
 
+        self._apply_tier_s_item_plan_enrichment(built, comp, bp)
         save_cid = str(getattr(built, "comp_id", "") or primary_cid).strip()
         if persist and save_cid and bool(getattr(built, "champ_bis", None)) and callable(save_comp_item_plans):
             try:
@@ -602,6 +1096,8 @@ class BotRunner(QObject):
 
     def set_targets(self, champs: List[str], comp: Optional[MetaComp] = None) -> None:
         clean = [normalize_champ_key(c) for c in champs if c]
+        if comp is not None:
+            self._ensure_comp_details_loaded(comp)
         item_plan = self._resolve_comp_item_plan(comp, persist=True) if comp is not None else None
         had_meta_items = bool(comp is not None and getattr(comp, "items", None))
         with self._targets_lock:
@@ -612,7 +1108,15 @@ class BotRunner(QObject):
         with self.state._lock:
             self.state.target_champs = list(clean)
             self.state.target_comp_title = comp.title if comp else "Đội hình tự chọn"
+        with self._step_guide_lock:
+            self._last_emitted_step_sig = None
+            self._last_ghost_step_sig = None
         self._clear_llm_plan()
+        step_guide = self._refresh_step_guide(comp_snap=comp, targets_snap=clean, refresh_ghost_if_changed=False)
+        if comp is not None:
+            bp = self._lookup_tier_s_blueprint(comp)
+            if bp is not None:
+                self.emit_log(self._format_tier_s_lock_log(comp, bp, step_guide=step_guide))
         self.refresh_ghost_board()
 
     def _get_llm_plan_snapshot(self) -> Optional[Dict[str, Any]]:
@@ -728,19 +1232,12 @@ class BotRunner(QObject):
                 self.cfg.save()
             except Exception:
                 pass
-        if not getattr(new_comp, "positioning", None) or not getattr(new_comp, "items", None):
-            def _bg_fetch_details(comp_obj: MetaComp = new_comp) -> None:
-                try:
-                    self.db.fetch_comp_details(comp_obj)
-                except Exception:
-                    return
-                with self._targets_lock:
-                    still_active = self.active_comp is comp_obj
-                if still_active:
-                    self._refresh_active_item_plan(comp_obj, persist=True)
-                    self.refresh_ghost_board()
-
-            threading.Thread(target=_bg_fetch_details, daemon=True).start()
+        with self._step_guide_lock:
+            self._last_emitted_step_sig = None
+            self._last_ghost_step_sig = None
+        if self._ensure_comp_details_loaded(new_comp):
+            self._refresh_active_item_plan(new_comp, persist=True)
+        self._refresh_step_guide(comp_snap=new_comp, targets_snap=clean_champs, refresh_ghost_if_changed=False)
         self.refresh_ghost_board()
         self.auto_pivot_signal.emit(new_comp)
         self._emit_status()
@@ -811,6 +1308,23 @@ class BotRunner(QObject):
             self.ghost_board_signal.emit({})
             return
         st_dict = self.state.to_dict()
+        cur_level = max(1, int(st_dict.get("level") or self.current_level or 1))
+        with self._step_guide_lock:
+            sg = self._latest_step_guide
+        sg_pos_raw = (
+            (sg.get("step_positioning") if isinstance(sg, dict) else getattr(sg, "step_positioning", None))
+            if sg is not None
+            else None
+        )
+        if cur_level < 8 and sg_pos_raw:
+            step_layout = self._normalize_step_positioning_for_ghost(sg_pos_raw, mirror_side=self.mirror_flipped)
+            if step_layout:
+                display_map = {
+                    rc: (self.db.champions[ck].name if ck in self.db.champions else ck.title())
+                    for rc, ck in step_layout.items()
+                }
+                self.ghost_board_signal.emit(display_map)
+                return
         directives = self._build_augment_directives(st_dict)
         live_players = self.live_pool.get_players_snapshot()
         layout = _call_compat(
@@ -1024,7 +1538,15 @@ class BotRunner(QObject):
 
     def _ensure_autoplay_targets(self) -> None:
         """Auto-pick the closest MetaTFT comp matching current board (or top S-Tier) if user hasn't picked a comp yet."""
-        if self.target_champs or not self.db.comps:
+        if self.target_champs:
+            cur_targets, cur_comp = self._get_targets_snapshot()
+            if cur_comp is not None:
+                self._ensure_comp_details_loaded(cur_comp)
+                if self._latest_step_guide is None:
+                    self._refresh_step_guide(comp_snap=cur_comp, targets_snap=cur_targets, refresh_ghost_if_changed=False)
+                    self.refresh_ghost_board()
+            return
+        if not self.db.comps:
             return
         own_keys = self.live_pool.get_own_board_keys()
         matched = self.db.match_closest_meta_comp(own_keys) if own_keys else None
@@ -1670,6 +2192,7 @@ class BotRunner(QObject):
                                 self.state.unlocked_champs.append(ck)
                         disp = self.db.champions[ck].name if ck in self.db.champions else ck.title()
                         self.emit_log(f"🔓 [Mở khóa Mùa 19] Đã mở khóa tướng đặc biệt: {disp}")
+                        self._refresh_step_guide()
                 elif k == "player_afk":
                     self.live_pool.apply_afk_event(str(d.get("player") or ""), bool(d.get("is_afk")))
                 elif k == "item_obtain":
@@ -2961,6 +3484,11 @@ class BotRunner(QObject):
             unit_bars_snap = list(self._latest_unit_bars)
             orb_fail_counts_snap = dict(self._orb_fail_counts)
         item_plan_snap = self._get_active_item_plan_snapshot(comp_snap)
+        if phase == "carousel":
+            with self._step_guide_lock:
+                step_guide_snap = self._latest_step_guide
+        else:
+            step_guide_snap = self._refresh_step_guide(comp_snap=comp_snap, targets_snap=targets_snap)
         item_cd_locs_fn = getattr(self.agent_executor, "get_item_cooldown_locs", None)
         item_cd_locs = item_cd_locs_fn() if callable(item_cd_locs_fn) else set()
         aug_cards = list(aug_scan.get("cards") or [])[:3] or None
@@ -3008,6 +3536,7 @@ class BotRunner(QObject):
             unit_bars_xy=unit_bars_snap,
             orb_fail_counts=orb_fail_counts_snap,
             comp_item_plan=item_plan_snap,
+            step_guide=step_guide_snap,
             item_cooldown_locs=item_cd_locs,
             swap_cooldown_champs=swap_cd_champs,
             swap_cooldowns=swap_cd_pairs,
@@ -3709,10 +4238,12 @@ class BotRunner(QObject):
                                             self._last_aug_scan_ts = 0.0
                                         self._clear_augment_state(force_emit=True)
                                     elif at == ActionType.ROLL_SHOP:
+                                        self._record_stage2_reroll_if_applicable()
                                         if chosen.params.get("free_roll"):
                                             cur_st_roll = str(self.state.stage or "").strip()
                                             if cur_st_roll:
                                                 self._free_roll_used_stage = cur_st_roll
+                                        self._refresh_step_guide(comp_snap=comp_snap, targets_snap=_targets_s)
                                     elif at == ActionType.SCOUT_NEXT_BOARD:
                                         scouted_side = getattr(self.agent_executor, "last_scout_side", None)
                                         if scouted_side in ("left", "right", "center"):
@@ -3954,10 +4485,17 @@ class BotRunner(QObject):
                                                                 self._stop_xa_cleanly("🛑 Tự dừng Xả Vàng (Shop không đổi sau 3 lần Roll — hết vàng hoặc bị khóa).")
                                                         else:
                                                             xa_fail_streak = 0
+                                                            self._record_stage2_reroll_if_applicable()
+                                                            self._refresh_step_guide()
+                                                    else:
+                                                        self._record_stage2_reroll_if_applicable()
+                                                        self._refresh_step_guide()
                                         elif self.auto_roll and self.current_gold is not None:
                                             if self.current_gold > self.cfg.eco_threshold and self.controller.can_act():
                                                 if self.controller.press_roll(win.get("roll_btn_pt")):
                                                     last_roll_ts = now
+                                                    self._record_stage2_reroll_if_applicable()
+                                                    self._refresh_step_guide()
 
                     # Async Qwen3 Strategic Advisor (rate limited 6s)
                     if self.llm_advisor.enabled and not self.state.in_combat:
@@ -4074,7 +4612,23 @@ class BotRunner(QObject):
                                 use_nameplate_ocr=True,
                             )
                             curr_keys = [h[0] if h else None for h in hits]
+                            cur_stage_shop = str(self.state.stage or "")
                             if not self.auto_running:
+                                # Detect manual Stage 2-1..2-3 shop rerolls in Safe Co-Pilot mode (e.g. Seraphine 4-roll unlock)
+                                if (
+                                    cur_phase_lt == "planning"
+                                    and cur_stage_shop
+                                    and self._last_shop_stage == cur_stage_shop
+                                    and (2, 1) <= self.state.stage_tuple() < (2, 4)
+                                ):
+                                    prev_k = self._last_shop_keys or [None] * 5
+                                    replaced_non_empty = sum(
+                                        1
+                                        for old_k, new_k in zip(prev_k, curr_keys)
+                                        if old_k is not None and new_k is not None and old_k != new_k
+                                    )
+                                    if replaced_non_empty >= 3:
+                                        self._record_stage2_reroll_if_applicable()
                                 manual_buys = ShopTemplateScanner.detect_midround_shop_purchase(self._last_shop_keys, curr_keys)
                                 for bought_ck in manual_buys:
                                     buy_ts = time.time()
@@ -4092,6 +4646,7 @@ class BotRunner(QObject):
                                         self.live_pool.record_midround_buy(bought_ck)
                                         self.state.record_buy(bought_ck)
                             self._last_shop_keys = curr_keys
+                            self._last_shop_stage = cur_stage_shop
                             self.state.update_hud(shop=curr_keys, capture_ts=cap_ts_shop)
 
                     # Scan item bench, HUD OCR, board/bench units & Armory when TFT window is foreground
@@ -4264,6 +4819,7 @@ class BotRunner(QObject):
                                     eff_pandora = bool(directives_now.pandora_items or self._pandora_items_detected)
                                     live_board_keys_hud = self._get_board_keys_snapshot()
                                     item_plan_hud = self._get_active_item_plan_snapshot(comp_snap)
+                                    step_guide_hud = self._refresh_step_guide(comp_snap=comp_snap, targets_snap=targets_snap)
                                     advice = _call_compat(
                                         self.item_planner.get_item_craft_advice,
                                         (items, comp_snap),
@@ -4279,6 +4835,8 @@ class BotRunner(QObject):
                                             "thief_gloves_priority": bool(getattr(directives_now, "thief_gloves_priority", False)),
                                             "slam_all_items": bool(getattr(directives_now, "slam_all_items", False)),
                                             "comp_item_plan": item_plan_hud,
+                                            "step_guide": step_guide_hud,
+                                            "directives": directives_now,
                                         },
                                     )
                                     self.item_hud_signal.emit(advice)

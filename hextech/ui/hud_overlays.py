@@ -293,6 +293,31 @@ class PoolWinOverlay(_ClickThroughLayer):
         self._data: Dict[str, Any] = {}
         self._dpr: float = 1.0
         self._last_render_sig: Optional[Tuple] = None
+        self._step_summary_vi: str = ""
+        self._unlock_badge_vi: str = ""
+
+    def update_step_guide(self, guide_dict: Optional[Dict[str, Any]]) -> None:
+        """Update live Safe Co-Pilot step summary & Set 19 unlock badge (deduplicated via _last_render_sig)."""
+        if isinstance(guide_dict, dict):
+            step_s = str(guide_dict.get("step_summary_vi") or guide_dict.get("summary_vi") or "").strip()
+            unlock_done = bool(guide_dict.get("unlock_done", False))
+            raw_unlock = str(
+                guide_dict.get("unlock_badge_vi")
+                or guide_dict.get("unlock_mission_vi")
+                or ""
+            ).strip()
+            unlock_s = "" if unlock_done else raw_unlock
+        else:
+            step_s, unlock_s = "", ""
+
+        if step_s == self._step_summary_vi and unlock_s == self._unlock_badge_vi:
+            return
+        self._step_summary_vi = step_s
+        self._unlock_badge_vi = unlock_s
+        if self._last_render_sig is not None and len(self._last_render_sig) >= 2:
+            self._last_render_sig = self._last_render_sig[:-2] + (step_s, unlock_s)
+        if self.isVisible() and self._data:
+            self.update()
 
     def update_snapshot(self, summary: Dict[str, Any]) -> None:
         self._data = summary
@@ -338,6 +363,8 @@ class PoolWinOverlay(_ClickThroughLayer):
             players_sig,
             shop_slots_sig,
             badges_sig,
+            self._step_summary_vi,
+            self._unlock_badge_vi,
         )
         was_vis = self.isVisible()
         if not was_vis:
@@ -404,6 +431,85 @@ class PoolWinOverlay(_ClickThroughLayer):
                 Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap,
                 coach_txt,
             )
+
+        # 1b) Sleek translucent Safe Co-Pilot Active Step & Set 19 Unlock Pill (directly below win-chance card)
+        step_txt = self._step_summary_vi
+        unlock_txt = self._unlock_badge_vi
+        if card_x > 10 and (unlock_txt or step_txt):
+            pill_h = 24 * sc
+            pill_y = card_y + card_h + 4 * sc
+            pill_rect = QRectF(card_x, pill_y, card_w, pill_h)
+            pill_bg = QColor(12, 20, 38, 212)
+            pill_bd = QColor(251, 191, 36, 185) if unlock_txt else QColor(56, 189, 248, 145)
+            p.setBrush(pill_bg)
+            p.setPen(QPen(pill_bd, 1.0))
+            p.drawRoundedRect(pill_rect, 8 * sc, 8 * sc)
+
+            pad_x = 8 * sc
+            inner_l = card_x + pad_x
+            inner_r = card_x + card_w - pad_x
+            inner_w = max(40.0, inner_r - inner_l)
+
+            # Avoid duplicating the same unlock sentence when step_summary_vi already embeds unlock_badge_vi
+            step_render = step_txt
+            if unlock_txt and step_render:
+                u_norm = unlock_txt.lstrip("🔓✅ ").strip().lower()
+                if u_norm and u_norm in step_render.lower():
+                    # Keep only non-overlapping segment(s) after '|' if present, else render single unlock line
+                    parts_pipe = [seg.strip() for seg in step_render.split("|") if seg.strip() and u_norm not in seg.lower()]
+                    step_render = " • ".join(parts_pipe)
+
+            if unlock_txt and step_render:
+                u_disp = unlock_txt if unlock_txt.startswith(("🔓", "✅")) else f"🔓 {unlock_txt}"
+                f_u = QFont("Segoe UI", max(7, int(round(7.8 * sc))), QFont.Weight.Black)
+                p.setFont(f_u)
+                fm_u = QFontMetrics(f_u)
+                u_max_w = inner_w * 0.56
+                u_elided = fm_u.elidedText(u_disp, Qt.TextElideMode.ElideRight, int(max(30.0, u_max_w - 10 * sc)))
+                u_w = min(u_max_w, fm_u.horizontalAdvance(u_elided) + 12 * sc)
+                u_rect = QRectF(inner_l, pill_y + 3 * sc, u_w, pill_h - 6 * sc)
+                p.setBrush(QColor(245, 158, 11, 56))
+                p.setPen(QPen(QColor(251, 191, 36, 185), 0.9))
+                p.drawRoundedRect(u_rect, 5 * sc, 5 * sc)
+                p.setPen(QColor("#FDE68A"))
+                p.drawText(u_rect, Qt.AlignmentFlag.AlignCenter, u_elided)
+
+                s_x = u_rect.right() + 7 * sc
+                s_w = max(20.0, inner_r - s_x)
+                f_s = QFont("Segoe UI", max(7, int(round(7.8 * sc))), QFont.Weight.DemiBold)
+                p.setFont(f_s)
+                fm_s = QFontMetrics(f_s)
+                s_elided = fm_s.elidedText(step_render, Qt.TextElideMode.ElideRight, int(s_w))
+                p.setPen(QColor("#E0F2FE"))
+                p.drawText(
+                    QRectF(s_x, pill_y, s_w, pill_h),
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                    s_elided,
+                )
+            elif unlock_txt:
+                u_disp = unlock_txt if unlock_txt.startswith(("🔓", "✅")) else f"🔓 {unlock_txt}"
+                f_u = QFont("Segoe UI", max(7, int(round(8.0 * sc))), QFont.Weight.Black)
+                p.setFont(f_u)
+                fm_u = QFontMetrics(f_u)
+                u_elided = fm_u.elidedText(u_disp, Qt.TextElideMode.ElideRight, int(inner_w))
+                p.setPen(QColor("#FDE68A"))
+                p.drawText(
+                    QRectF(inner_l, pill_y, inner_w, pill_h),
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                    u_elided,
+                )
+            else:
+                s_disp = step_render if step_render.startswith(("📋", "▶", "⭐", "🔓")) else f"📋 {step_render}"
+                f_s = QFont("Segoe UI", max(7, int(round(8.0 * sc))), QFont.Weight.DemiBold)
+                p.setFont(f_s)
+                fm_s = QFontMetrics(f_s)
+                s_elided = fm_s.elidedText(s_disp, Qt.TextElideMode.ElideRight, int(inner_w))
+                p.setPen(QColor("#E0F2FE"))
+                p.drawText(
+                    QRectF(inner_l, pill_y, inner_w, pill_h),
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                    s_elided,
+                )
 
         # 2) Right opponent HP column pills: [AFK] [TRANH] [WIN XX%] [⚔ 33%]
         # Aligned to live-verified TFT Standalone UE 5.7 right player cards (y0=284*sc, step=82.8*sc)
@@ -1415,6 +1521,7 @@ class HUDManager:
         self._ghost_map: Dict[Tuple[int, int], str] = {}
         self._last_aug_payload: Any = None
         self._last_armory_tags: list = []
+        self._last_step_guide: Dict[str, Any] = {}
         self._is_tft_fg: bool = False
         self._dnd_mode: bool = bool(cfg.dnd_mode)
         self._fg_pending_hide: bool = False
@@ -1441,6 +1548,8 @@ class HUDManager:
             self.runner.armory_hud_signal.connect(self._on_armory_tags)
         self.runner.scout_toast_signal.connect(self._on_scout_report)
         self.runner.shadow_plan_signal.connect(self._on_shadow_plan)
+        if hasattr(self.runner, "step_guide_signal"):
+            self.runner.step_guide_signal.connect(self._on_step_guide)
 
     def _all_overlays(self) -> Tuple[QWidget, ...]:
         return (
@@ -1516,6 +1625,8 @@ class HUDManager:
             self.item_hud.hide()
             self.augment_overlay.hide()
             self.armory_overlay.hide()
+        elif self._last_step_guide:
+            self.pool_overlay.update_step_guide(self._last_step_guide)
 
     def _is_tft_fg_live(self) -> bool:
         return bool(self._is_tft_fg and self.runner.roi.is_tft_foreground())
@@ -1548,6 +1659,17 @@ class HUDManager:
                 self.board_overlay.show()
         else:
             self.board_overlay.hide()
+
+    def _on_step_guide(self, guide: Any) -> None:
+        payload = dict(guide) if isinstance(guide, dict) else {}
+        filtered = {
+            "step_summary_vi": str(payload.get("step_summary_vi") or payload.get("summary_vi") or "").strip(),
+            "unlock_badge_vi": str(payload.get("unlock_badge_vi") or payload.get("unlock_mission_vi") or "").strip(),
+            "unlock_done": bool(payload.get("unlock_done", False)),
+        }
+        self._last_step_guide = filtered
+        if self.pool_enabled:
+            self.pool_overlay.update_step_guide(filtered)
 
     def _on_pool_update(self, summary: Dict[str, Any]) -> None:
         is_fg = bool(summary.get("foreground", True) and (summary.get("window") or {}).get("found"))

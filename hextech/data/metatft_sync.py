@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import json
+import math
 import re
 import time
 from dataclasses import dataclass, field
@@ -24,6 +25,7 @@ from .game_constants import (
     normalize_item_key,
     strip_accents,
 )
+from .tier_s_plans import TIER_S_BLUEPRINTS, TIER_S_CLUSTER_ORDER, get_tier_s_blueprint
 
 HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) HextechTFT/2.1.7"}
 METATFT_COMPS_URL = "https://api-hc.metatft.com/tft-comps-api/comps_data"
@@ -65,6 +67,7 @@ class ChampionInfo:
     icon_path: Optional[Path] = None
     raw_role: str = ""
     pos_archetype: str = ""
+    unlock_rule: str = ""
 
 
 @dataclass
@@ -92,10 +95,21 @@ class MetaComp:
     comp_augment_distance: float = 1.0
     recommended_augments: List[CompAugmentRec] = field(default_factory=list)
     comp_augment_stats: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    level_timings: Dict[int, Tuple[int, int]] = field(default_factory=dict)
+    reroll_curve: Dict[int, float] = field(default_factory=dict)
+    cap_options: Dict[int, List[Dict[str, Any]]] = field(default_factory=dict)
+    pro_variations: List[Dict[str, Any]] = field(default_factory=list)
+    pro_notes: List[str] = field(default_factory=list)
+    unit_stats: Dict[str, Dict[str, float]] = field(default_factory=dict)
+    alt_builds: Dict[str, List[List[str]]] = field(default_factory=dict)
+    is_tier_s_pinned: bool = False
+    tier_s_rank: int = 0
+    top4_pct: float = 0.0
+    win_pct: float = 0.0
 
     @property
     def tier(self) -> str:
-        if self.avg_num <= 4.18:
+        if self.is_tier_s_pinned or self.avg_num <= 4.21:
             return "S"
         if self.avg_num <= 4.35:
             return "A"
@@ -381,6 +395,429 @@ def _clean_desc(desc: str) -> str:
     return s
 
 
+def _extract_unlock_rule(raw_unlock: Any) -> str:
+    """Extract a clean human-readable unlock rule string from MetaTFT lookup unit['unlock']."""
+    if not raw_unlock:
+        return ""
+    if isinstance(raw_unlock, str):
+        return _clean_desc(raw_unlock)
+    if not isinstance(raw_unlock, dict):
+        return ""
+    text = _clean_desc(str(raw_unlock.get("manual_conditions") or ""))
+    if not text:
+        parts: List[str] = []
+        for cond in raw_unlock.get("conditions") or []:
+            if not isinstance(cond, dict):
+                continue
+            ct = _clean_desc(str(cond.get("text") or cond.get("description") or cond.get("en_description") or ""))
+            if ct and ct not in parts:
+                parts.append(ct)
+        text = " / ".join(parts)
+    lvl_req = raw_unlock.get("levelRequired")
+    if lvl_req is not None:
+        try:
+            lvl_i = int(lvl_req)
+            if lvl_i > 1 and text:
+                low = text.lower()
+                if f"lv{lvl_i}" not in low and f"level {lvl_i}" not in low and f"cấp {lvl_i}" not in low:
+                    text = f"[Lv{lvl_i}+] {text}"
+            elif lvl_i > 1:
+                text = f"Lv{lvl_i}+"
+        except (TypeError, ValueError):
+            pass
+    return text
+
+
+def _normalize_levelling_style(raw_levelling: Any) -> str:
+    """Map authoritative MetaTFT entry['levelling'] to canonical play_style (returns '' if missing/unknown)."""
+    s = str(raw_levelling or "").strip()
+    if not s:
+        return ""
+    low = re.sub(r"\s+", " ", s).lower()
+    if low in ("standard", "fast 8", "fast8"):
+        return "Fast 8"
+    if low in ("fast 9", "fast9"):
+        return "Fast 9"
+    if low in ("lvl 5", "lvl5", "level 5"):
+        return "lvl 5"
+    if low in ("lvl 6", "lvl6", "level 6"):
+        return "lvl 6"
+    if low in ("lvl 7", "lvl7", "level 7"):
+        return "lvl 7"
+    return ""
+
+
+def parse_level_timings(levels_raw: Any) -> Dict[int, Tuple[int, int]]:
+    """Parse MetaTFT comp_details['levels'] into {level: (stage, round)}."""
+    out: Dict[int, Tuple[int, int]] = {}
+    if isinstance(levels_raw, list):
+        entries = levels_raw
+    elif isinstance(levels_raw, dict):
+        entries = [
+            {"level": k, **(v if isinstance(v, dict) else {})}
+            for k, v in levels_raw.items()
+        ]
+    else:
+        return out
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        raw_lvl = entry.get("level")
+        raw_st = entry.get("stage")
+        raw_rd = entry.get("round")
+        if raw_lvl is None or raw_st in (None, "") or raw_rd in (None, ""):
+            continue
+        try:
+            lvl = int(raw_lvl)
+            st = int(raw_st)
+            rd = int(raw_rd)
+        except (TypeError, ValueError):
+            continue
+        if 2 <= lvl <= 10 and st >= 1 and rd >= 1:
+            out[lvl] = (st, rd)
+    return out
+
+
+def parse_reroll_curve(rerolls_raw: Any) -> Dict[int, float]:
+    """Parse MetaTFT comp_details['rerolls'] into {level: rerolls_per_match}."""
+    out: Dict[int, float] = {}
+    if not isinstance(rerolls_raw, dict):
+        return out
+    for lvl_k, val in rerolls_raw.items():
+        try:
+            lvl = int(str(lvl_k).strip())
+        except (TypeError, ValueError):
+            continue
+        if not (1 <= lvl <= 10) or not isinstance(val, dict):
+            continue
+        try:
+            rerolls = float(val.get("rerolls") or 0.0)
+            matches = float(val.get("matches") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if matches <= 0.0:
+            continue
+        rpm = max(0.0, rerolls / matches)
+        out[lvl] = round(rpm, 2)
+    return out
+
+
+def parse_cap_options(options_raw: Any) -> Dict[int, List[Dict[str, Any]]]:
+    """Parse MetaTFT comp_details['options']['7'..'10'] into top 5 distinct cap boards per level."""
+    out: Dict[int, List[Dict[str, Any]]] = {}
+    if not isinstance(options_raw, dict):
+        return out
+    for lvl in (7, 8, 9, 10):
+        raw_list = options_raw.get(str(lvl)) or options_raw.get(lvl) or []
+        if not isinstance(raw_list, list) or not raw_list:
+            continue
+        ranked = sorted(
+            [o for o in raw_list if isinstance(o, dict)],
+            key=lambda o: (
+                -float(o.get("score") or 0.0),
+                float(o.get("avg") or 5.0),
+                -int(o.get("count") or 0),
+            ),
+        )
+        seen: Set[Tuple[str, ...]] = set()
+        boards: List[Dict[str, Any]] = []
+        for o in ranked:
+            raw_units = str(o.get("units_list") or o.get("unit_list") or "")
+            champs: List[str] = []
+            for part in raw_units.split("&"):
+                ck = normalize_champ_key(part.strip())
+                if ck and ck not in champs:
+                    champs.append(ck)
+            if not champs:
+                continue
+            sig = tuple(sorted(champs))
+            if sig in seen:
+                continue
+            seen.add(sig)
+            boards.append({
+                "champs": champs,
+                "avg": float(o.get("avg") or 4.5),
+                "count": int(o.get("count") or 0),
+            })
+            if len(boards) >= 5:
+                break
+        if boards:
+            out[lvl] = boards
+    return out
+
+
+def _parse_variation_board(
+    raw_unit_positions: Any,
+    title: str,
+    explicit_level: Any = None,
+    season: str = "19",
+) -> Optional[Dict[str, Any]]:
+    if not isinstance(raw_unit_positions, dict) or not raw_unit_positions:
+        return None
+    unit_positions: Dict[Tuple[int, int], str] = {}
+    unit_items: Dict[str, List[str]] = {}
+    unit_tiers: Dict[str, int] = {}
+
+    for idx_k, val in raw_unit_positions.items():
+        try:
+            idx = int(idx_k)
+        except (TypeError, ValueError):
+            continue
+        if not (0 <= idx <= 27):
+            continue
+        if isinstance(val, dict):
+            vtype = str(val.get("type") or "").strip().lower()
+            if vtype and vtype != "unit":
+                continue
+            raw_api = str(val.get("apiName") or val.get("character_id") or val.get("unit") or "").strip()
+            if _is_legacy_set18_api(raw_api, season=season):
+                continue
+            ck = normalize_champ_key(raw_api)
+            if not ck:
+                continue
+            unit_positions[(idx // 7, idx % 7)] = ck
+            raw_items = val.get("items") or []
+            if isinstance(raw_items, list) and raw_items:
+                parsed_items: List[str] = []
+                for it in raw_items:
+                    if isinstance(it, dict):
+                        it_raw = str(it.get("apiName") or it.get("id") or it.get("name") or "").strip()
+                    else:
+                        it_raw = str(it or "").strip()
+                    ik = normalize_item_key(it_raw)
+                    if ik:
+                        parsed_items.append(ik)
+                if parsed_items:
+                    unit_items[ck] = parsed_items[:3]
+            if val.get("tier") is not None:
+                try:
+                    t_val = int(val["tier"])
+                    if t_val >= 1:
+                        unit_tiers[ck] = max(unit_tiers.get(ck, 0), t_val)
+                except (TypeError, ValueError):
+                    pass
+        else:
+            raw_api = str(val or "").strip()
+            if _is_legacy_set18_api(raw_api, season=season):
+                continue
+            ck = normalize_champ_key(raw_api)
+            if ck:
+                unit_positions[(idx // 7, idx % 7)] = ck
+
+    if not unit_positions:
+        return None
+
+    level: Optional[int] = None
+    if explicit_level is not None:
+        try:
+            level = int(explicit_level)
+        except (TypeError, ValueError):
+            level = None
+    if level is None and title:
+        m = re.search(r"\b(?:lvl|level|lv)\.?\s*(\d{1,2})\b", title, flags=re.I)
+        if m:
+            level = int(m.group(1))
+    if level is None or level <= 0:
+        level = len(unit_positions)
+
+    return {
+        "title": title.strip() if title else f"Lvl {level}",
+        "level": level,
+        "unit_positions": unit_positions,
+        "unit_items": unit_items,
+        "unit_tiers": unit_tiers,
+    }
+
+
+def parse_pro_comp_variations_and_notes(
+    pro_comps: Any,
+    season: str = "19",
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Parse MetaTFT proComps variations (boards with positions/items/tiers) and deduplicated pro notes."""
+    variations: List[Dict[str, Any]] = []
+    notes: List[str] = []
+    if not isinstance(pro_comps, list):
+        return variations, notes
+
+    seen_vars: Set[Tuple[str, int, Tuple[Tuple[Tuple[int, int], str], ...]]] = set()
+    seen_notes: Set[str] = set()
+
+    def _add_notes(raw_notes: Any) -> None:
+        if not raw_notes:
+            return
+        chunks = raw_notes if isinstance(raw_notes, list) else [raw_notes]
+        for chunk in chunks:
+            if not isinstance(chunk, str):
+                continue
+            for line in chunk.splitlines():
+                cleaned = re.sub(r"^[\s\-•*]+", "", line).strip()
+                if cleaned and cleaned not in seen_notes:
+                    seen_notes.add(cleaned)
+                    notes.append(cleaned)
+
+    def _add_variation(vdict: Optional[Dict[str, Any]]) -> None:
+        if not vdict:
+            return
+        sig = (
+            vdict["title"],
+            int(vdict["level"]),
+            tuple(sorted(vdict["unit_positions"].items())),
+        )
+        if sig in seen_vars:
+            return
+        seen_vars.add(sig)
+        variations.append(vdict)
+
+    for pc in pro_comps:
+        if not isinstance(pc, dict):
+            continue
+        outer = pc.get("content") if isinstance(pc.get("content"), dict) else pc
+        inner = outer.get("content") if isinstance(outer.get("content"), dict) else outer
+        if not isinstance(inner, dict):
+            continue
+        _add_notes(outer.get("notes"))
+        _add_notes(inner.get("notes"))
+
+        default_title = str(inner.get("default_variation_name") or "").strip()
+        if isinstance(inner.get("unit_positions"), dict):
+            _add_variation(
+                _parse_variation_board(
+                    inner.get("unit_positions"),
+                    title=default_title,
+                    explicit_level=inner.get("level"),
+                    season=season,
+                )
+            )
+
+        for var in inner.get("variations") or []:
+            if not isinstance(var, dict):
+                continue
+            _add_notes(var.get("notes"))
+            vtype = str(var.get("type") or "").strip().lower()
+            if vtype == "tierlist":
+                continue
+            v_up = var.get("unit_positions")
+            if not isinstance(v_up, dict) or not v_up:
+                continue
+            _add_variation(
+                _parse_variation_board(
+                    v_up,
+                    title=str(var.get("title") or "").strip(),
+                    explicit_level=var.get("level"),
+                    season=season,
+                )
+            )
+
+    return variations, notes
+
+
+def parse_unit_stats(unit_stats_raw: Any, season: str = "19") -> Dict[str, Dict[str, float]]:
+    """Parse MetaTFT comp_details['unit_stats'] into {champ_key: {'star3_rate', 'star2_rate', 'item3_rate'}}."""
+    out: Dict[str, Dict[str, float]] = {}
+    best_counts: Dict[str, int] = {}
+    if isinstance(unit_stats_raw, list):
+        entries = unit_stats_raw
+    elif isinstance(unit_stats_raw, dict):
+        entries = [
+            {"unit": k, **(v if isinstance(v, dict) else {})}
+            for k, v in unit_stats_raw.items()
+        ]
+    else:
+        return out
+
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        raw_unit = str(entry.get("unit") or entry.get("apiName") or "").strip()
+        if not raw_unit or _is_legacy_set18_api(raw_unit, season=season):
+            continue
+        ck = normalize_champ_key(raw_unit)
+        if not ck:
+            continue
+        cnt = int(entry.get("count") or 0)
+        if ck in best_counts and cnt <= best_counts[ck]:
+            continue
+
+        star3_rate = 0.0
+        star2_rate = 0.0
+        for t_row in entry.get("tiers") or []:
+            if not isinstance(t_row, dict):
+                continue
+            try:
+                tier_num = int(t_row.get("tier") or 0)
+                pcnt = float(t_row.get("pcnt") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if tier_num >= 3:
+                star3_rate += pcnt
+            elif tier_num == 2:
+                star2_rate += pcnt
+
+        item3_rate = 0.0
+        for i_row in entry.get("num_items") or []:
+            if not isinstance(i_row, dict):
+                continue
+            try:
+                n_items = int(i_row.get("num_items") or 0)
+                pcnt = float(i_row.get("pcnt") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if n_items >= 3:
+                item3_rate += pcnt
+
+        best_counts[ck] = cnt
+        out[ck] = {
+            "star3_rate": round(min(1.0, max(0.0, star3_rate)), 5),
+            "star2_rate": round(min(1.0, max(0.0, star2_rate)), 5),
+            "item3_rate": round(min(1.0, max(0.0, item3_rate)), 5),
+        }
+    return out
+
+
+def parse_alt_builds(builds_raw: Any, season: str = "19") -> Dict[str, List[List[str]]]:
+    """Parse MetaTFT comp_details['builds'] into top 3 three-item builds per champion."""
+    grouped: Dict[str, List[Tuple[float, int, float, List[str]]]] = {}
+    if not isinstance(builds_raw, list):
+        return {}
+    for b in builds_raw:
+        if not isinstance(b, dict):
+            continue
+        raw_unit = str(b.get("unit") or "").strip()
+        if not raw_unit or _is_legacy_set18_api(raw_unit, season=season):
+            continue
+        uk = normalize_champ_key(raw_unit)
+        if not uk:
+            continue
+        bnames = [normalize_item_key(x) for x in (b.get("buildName") or []) if x]
+        bnames = [x for x in bnames if x]
+        if len(bnames) != 3:
+            continue
+        score_raw = b.get("adjusted_score")
+        if score_raw is None:
+            score_raw = b.get("score")
+        score = float(score_raw or 0.0)
+        cnt = int(b.get("count") or 0)
+        avg = float(b.get("avg") or 5.0)
+        grouped.setdefault(uk, []).append((score, cnt, avg, bnames))
+
+    out: Dict[str, List[List[str]]] = {}
+    for uk, rows in grouped.items():
+        rows.sort(key=lambda r: (-r[0], -r[1], r[2]))
+        seen: Set[Tuple[str, ...]] = set()
+        top_builds: List[List[str]] = []
+        for _, _, _, bnames in rows:
+            sig = tuple(sorted(bnames))
+            if sig in seen:
+                continue
+            seen.add(sig)
+            top_builds.append(bnames)
+            if len(top_builds) >= 3:
+                break
+        if top_builds:
+            out[uk] = top_builds
+    return out
+
+
 class MetaTFTDatabase:
     """Manages Set 19 champions, traits, items, augments, meta comps, and icon cache."""
 
@@ -533,6 +970,7 @@ class MetaTFTDatabase:
                     )
                     if mapped_api and mapped_api not in raw_trait_apis:
                         raw_trait_apis.append(mapped_api)
+            unlock_rule = _extract_unlock_rule(u.get("unlock"))
             prev = new_champs.get(ck)
             if prev is not None:
                 # Dual-form champions (e.g. DA_AkaliKDA19 + DA_Akali_TrueDamage19 sharing key 'akali'):
@@ -545,14 +983,22 @@ class MetaTFTDatabase:
                 for ta in raw_trait_apis:
                     if ta and ta not in merged_trait_apis:
                         merged_trait_apis.append(ta)
+                merged_unlock = prev.unlock_rule
+                if unlock_rule:
+                    if not merged_unlock:
+                        merged_unlock = unlock_rule
+                    elif unlock_rule not in merged_unlock:
+                        merged_unlock = f"{merged_unlock} / {unlock_rule}"
                 if not u.get("shopUnit", False):
                     prev.traits = merged_traits
                     prev.trait_api_names = merged_trait_apis
+                    prev.unlock_rule = merged_unlock
                     if code:
                         new_code_to_champ[code] = ck
                     continue
                 traits = merged_traits
                 raw_trait_apis = merged_trait_apis
+                unlock_rule = merged_unlock
             stats = u.get("stats") or {}
             atk_range = int(stats.get("range") or 1)
             raw_role = str(u.get("role") or "")
@@ -575,6 +1021,7 @@ class MetaTFTDatabase:
                 icon_path=icon_p if icon_p.exists() else (prev.icon_path if prev is not None else None),
                 raw_role=raw_role,
                 pos_archetype=pos_archetype,
+                unlock_rule=unlock_rule,
             )
             new_champs[ck] = info
             if code:
@@ -829,6 +1276,97 @@ class MetaTFTDatabase:
             recipes[pair] = ik
         return recipes
 
+    def _enrich_tier_s_comp(self, comp: MetaComp, bp: Dict[str, Any]) -> None:
+        """Apply curated Patch 19.2 Tier S metadata & safe fallbacks onto a MetaComp."""
+        comp.is_tier_s_pinned = True
+        comp.tier_s_rank = int(bp.get("tier_s_rank") or 0)
+        if not comp.top4_pct:
+            comp.top4_pct = float(bp.get("top4_pct") or 0.0)
+        if not comp.win_pct:
+            comp.win_pct = float(bp.get("win_pct") or 0.0)
+        if not comp.level_timings and bp.get("level_timings"):
+            comp.level_timings = dict(bp["level_timings"])
+        if not comp.alt_builds and bp.get("alt_builds"):
+            comp.alt_builds = {
+                ck: [list(build) for build in builds]
+                for ck, builds in bp["alt_builds"].items()
+            }
+        if not comp.comp_augments and bp.get("fallback_augments"):
+            aug_map: Dict[str, str] = {}
+            for tier_lbl, aug_ids in bp["fallback_augments"].items():
+                for raw_id in aug_ids or []:
+                    resolved = self.augment_catalog.resolve(raw_id)
+                    canon_id = resolved.api_name if resolved else str(raw_id).strip()
+                    _merge_comp_augment_tier(aug_map, canon_id, str(tier_lbl))
+            comp.comp_augments = aug_map
+
+    def _synthesize_tier_s_comp(
+        self,
+        ckey: str,
+        bp: Dict[str, Any],
+        cluster_id: str = "",
+        tft_set: str = "",
+    ) -> MetaComp:
+        """Synthesize a clean MetaComp from TIER_S_BLUEPRINTS when offline or missing from cache."""
+        title = str(bp.get("title_vi") if self.lang == "vi" else bp.get("title_en") or bp.get("title") or f"Comp {ckey}")
+        champs = list(bp.get("champs_core") or [])
+        avg_num = float(bp.get("web_avg") or 4.15)
+        stars: List[str] = []
+        for ck in list(bp.get("mandatory_3stars") or []) + list(bp.get("optional_3stars") or []):
+            if ck and ck not in stars:
+                stars.append(ck)
+        # Derive localized traits from loaded champions if available, else curated fallback
+        trait_counts: Dict[str, int] = {}
+        for ck in champs:
+            ch = self.champions.get(ck)
+            if ch:
+                for tr in ch.traits:
+                    trait_counts[tr] = trait_counts.get(tr, 0) + 1
+        if trait_counts:
+            comp_traits = [t for t, _ in sorted(trait_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:6]]
+        else:
+            comp_traits = list(bp.get("traits_vi") or [])
+
+        early_opts: Dict[str, List[Dict[str, Any]]] = {}
+        stage_boards = bp.get("stage_boards") or {}
+        for lvl in (4, 5, 6, 7):
+            board = stage_boards.get(lvl)
+            if board:
+                early_opts[str(lvl)] = [{
+                    "champs": list(board),
+                    "avg": avg_num,
+                    "win": float(bp.get("win_pct") or 0.0) / 100.0,
+                    "count": 1000,
+                }]
+
+        pro_hints: Dict[Tuple[int, int], str] = dict(bp.get("pro_hex_hints") or {})
+        pos_fallback: Dict[str, List[Tuple[int, int]]] = {}
+        for rc, ck in pro_hints.items():
+            pos_fallback.setdefault(ck, []).append(rc)
+
+        comp = MetaComp(
+            title=title,
+            champs=champs,
+            play_style=str(bp.get("play_style") or "lvl 6"),
+            avg_place=f"#{avg_num:.2f}",
+            avg_num=avg_num,
+            count=0,
+            is_trending=True,
+            pick_change=0.0,
+            items={k: list(v) for k, v in (bp.get("bis_items") or {}).items()},
+            cluster_id=cluster_id or self.cluster_id or "431",
+            cluster_key=str(ckey),
+            tft_set=tft_set or self.tft_set or f"TFTSet{self.season}",
+            source="metatft",
+            stars=stars[:5],
+            traits=comp_traits,
+            early_options=early_opts,
+            positioning=pos_fallback,
+            pro_positioning=pro_hints,
+        )
+        self._enrich_tier_s_comp(comp, bp)
+        return comp
+
     def _load_comps(self, force_online: bool = False) -> bool:
         cache_p = self._comps_cache_path()
         raw: Optional[Dict[str, Any]] = None
@@ -851,8 +1389,13 @@ class MetaTFTDatabase:
                     try:
                         raw = json.loads(cache_p.read_text(encoding="utf-8"))
                     except Exception:
-                        return False
-                else:
+                        raw = None
+                if raw is None:
+                    if str(self.season) == "19" and not self.comps:
+                        self.comps = [
+                            self._synthesize_tier_s_comp(ckey, TIER_S_BLUEPRINTS[ckey])
+                            for ckey in TIER_S_CLUSTER_ORDER
+                        ]
                     return False
 
         self._parse_comps(raw)
@@ -893,21 +1436,29 @@ class MetaTFTDatabase:
             avg_num = float(overall.get("avg") or 4.5)
             count = int(overall.get("count") or 0)
 
-            # Determine play style from stars / unit costs
-            stars_keys = [normalize_champ_key(s) for s in (entry.get("stars") or []) if normalize_champ_key(s)]
-            costs = [champions[c].cost for c in champs if c in champions]
-            high_cost = sum(1 for c in costs if c >= 4)
-            star_costs = [champions[c].cost for c in stars_keys[:3] if c in champions]
-            if any(c == 1 for c in star_costs[:2]):
-                play_style = "lvl 5"
-            elif any(c == 2 for c in star_costs[:2]):
-                play_style = "lvl 6"
-            elif any(c == 3 for c in star_costs[:2]) and high_cost <= 2:
-                play_style = "lvl 7"
-            elif sum(1 for c in costs if c >= 5) >= 3:
-                play_style = "Fast 9"
-            else:
-                play_style = "Fast 8"
+            # Deduplicated star-priority targets (keep top 5 so 4-5 unit rerolls like 431005 never truncate kennen)
+            stars_keys: List[str] = []
+            for s in entry.get("stars") or []:
+                sk = normalize_champ_key(s)
+                if sk and sk not in stars_keys:
+                    stars_keys.append(sk)
+
+            # Prefer authoritative MetaTFT entry['levelling']; fallback to star/cost heuristic ONLY if missing
+            play_style = _normalize_levelling_style(entry.get("levelling"))
+            if not play_style:
+                costs = [champions[c].cost for c in champs if c in champions]
+                high_cost = sum(1 for c in costs if c >= 4)
+                star_costs = [champions[c].cost for c in stars_keys[:3] if c in champions]
+                if any(c == 1 for c in star_costs[:2]):
+                    play_style = "lvl 5"
+                elif any(c == 2 for c in star_costs[:2]):
+                    play_style = "lvl 6"
+                elif any(c == 3 for c in star_costs[:2]) and high_cost <= 2:
+                    play_style = "lvl 7"
+                elif sum(1 for c in costs if c >= 5) >= 3:
+                    play_style = "Fast 9"
+                else:
+                    play_style = "Fast 8"
 
             # BIS items per carry
             items_map: Dict[str, List[str]] = {}
@@ -926,7 +1477,10 @@ class MetaTFTDatabase:
                 if t_name and t_name not in comp_traits:
                     comp_traits.append(t_name)
 
-            pick_change = float(entry.get("pick_change") or 0.0)
+            raw_pick = entry.get("diff_pick")
+            if raw_pick is None:
+                raw_pick = entry.get("pick_change")
+            pick_change = float(raw_pick or 0.0)
             parsed_comps.append(
                 MetaComp(
                     title=title,
@@ -935,25 +1489,61 @@ class MetaTFTDatabase:
                     avg_place=f"#{avg_num:.2f}",
                     avg_num=avg_num,
                     count=count,
-                    is_trending=pick_change >= 0.008 or (count >= 25000 and avg_num <= 4.18),
+                    is_trending=pick_change >= 0.008 or (count >= 25000 and avg_num <= 4.21),
                     pick_change=pick_change,
                     items=items_map,
                     cluster_id=new_cluster_id,
                     cluster_key=str(ckey),
                     tft_set=new_tft_set,
                     source="metatft",
-                    stars=stars_keys[:4],
+                    stars=stars_keys[:5],
                     traits=comp_traits,
                 )
             )
 
-        parsed_comps.sort(key=lambda c: (c.avg_num, -c.count))
+        # Pin & enrich the 3 curated Set 19 Patch 19.2 Tier S comps at indices 0, 1, 2
+        if str(self.season) == "19":
+            matched_bp_keys: Set[str] = set()
+            # 1) Exact cluster_key matches first
+            for comp in parsed_comps:
+                if comp.cluster_key in TIER_S_BLUEPRINTS and comp.cluster_key not in matched_bp_keys:
+                    self._enrich_tier_s_comp(comp, TIER_S_BLUEPRINTS[comp.cluster_key])
+                    matched_bp_keys.add(comp.cluster_key)
+            # 2) Fallback title-keyword match if MetaTFT rotated cluster_id
+            if len(matched_bp_keys) < len(TIER_S_CLUSTER_ORDER):
+                for comp in sorted(parsed_comps, key=lambda c: (c.avg_num, -c.count)):
+                    if comp.is_tier_s_pinned:
+                        continue
+                    bp = get_tier_s_blueprint(comp)
+                    if bp is not None and bp["cluster_key"] not in matched_bp_keys:
+                        self._enrich_tier_s_comp(comp, bp)
+                        matched_bp_keys.add(bp["cluster_key"])
+            # 3) Offline/missing Tier S comp synthesis so all 3 ALWAYS appear on the selector bar
+            for ckey in TIER_S_CLUSTER_ORDER:
+                if ckey not in matched_bp_keys:
+                    parsed_comps.append(
+                        self._synthesize_tier_s_comp(
+                            ckey,
+                            TIER_S_BLUEPRINTS[ckey],
+                            cluster_id=new_cluster_id,
+                            tft_set=new_tft_set,
+                        )
+                    )
+
+        parsed_comps.sort(
+            key=lambda c: (
+                0 if (c.is_tier_s_pinned and c.tier_s_rank > 0) else 1,
+                c.tier_s_rank if (c.is_tier_s_pinned and c.tier_s_rank > 0) else 999,
+                c.avg_num,
+                -c.count,
+            )
+        )
         self.cluster_id = new_cluster_id
         self.tft_set = new_tft_set
         self.comps = parsed_comps
 
     def fetch_comp_details(self, comp: MetaComp) -> Tuple[Dict[str, List[Tuple[int, int]]], Dict[str, List[Dict[str, Any]]]]:
-        """Fetch live MetaTFT positioning & early-game lines (Lv 4/5/6/7) for a comp."""
+        """Fetch live MetaTFT build guide (positioning, early lines, timings, rerolls, cap boards, pro variations, unit stats, alt builds)."""
         if not comp.cluster_key or not comp.cluster_id:
             return comp.positioning, comp.early_options
         cache_key = f"{comp.cluster_id}_{comp.cluster_key}"
@@ -975,7 +1565,13 @@ class MetaTFTDatabase:
                     res = (r.json() or {}).get("results") or {}
                     cache_file.write_text(json.dumps(res, ensure_ascii=False), encoding="utf-8")
                 except Exception:
-                    return comp.positioning, comp.early_options
+                    if cache_file.exists():
+                        try:
+                            res = json.loads(cache_file.read_text(encoding="utf-8"))
+                        except Exception:
+                            return comp.positioning, comp.early_options
+                    else:
+                        return comp.positioning, comp.early_options
             self._comp_details_cache[cache_key] = res
 
         pos_weights = parse_metatft_positioning_weights(res.get("positioning") or {}, season=self.season)
@@ -984,22 +1580,42 @@ class MetaTFTDatabase:
             for ck, w_map in pos_weights.items()
         }
         pro_pos = parse_pro_comp_positioning(res.get("proComps") or [], season=self.season)
+        if not pro_pos and not comp.pro_positioning:
+            bp = get_tier_s_blueprint(comp)
+            if bp and bp.get("pro_hex_hints"):
+                pro_pos = dict(bp["pro_hex_hints"])
+
         early_raw = res.get("early_options") or {}
         early_clean: Dict[str, List[Dict[str, Any]]] = {}
         for lvl_str in ("4", "5", "6", "7"):
             opts = early_raw.get(lvl_str) or []
             filtered = [o for o in opts if int(o.get("count") or 0) >= 80] or opts[:3]
-            filtered.sort(key=lambda o: float(o.get("avg") or 5.0))
-            lvl_lines = []
-            for o in filtered[:3]:
-                ulist = [normalize_champ_key(x) for x in str(o.get("unit_list") or "").split("&") if x]
-                if ulist:
-                    lvl_lines.append({
-                        "champs": ulist,
-                        "avg": float(o.get("avg") or 4.5),
-                        "win": float(o.get("win") or 0.0),
-                        "count": int(o.get("count") or 0),
-                    })
+            filtered.sort(
+                key=lambda o: float(o.get("avg") or 5.0)
+                - 0.18 * math.log1p(max(0, int(o.get("count") or 0)) / 500.0)
+            )
+            lvl_lines: List[Dict[str, Any]] = []
+            seen_early: Set[Tuple[str, ...]] = set()
+            for o in filtered:
+                ulist: List[str] = []
+                for x in str(o.get("unit_list") or "").split("&"):
+                    uk = normalize_champ_key(x)
+                    if uk and uk not in ulist:
+                        ulist.append(uk)
+                if not ulist:
+                    continue
+                sig = tuple(sorted(ulist))
+                if sig in seen_early:
+                    continue
+                seen_early.add(sig)
+                lvl_lines.append({
+                    "champs": ulist,
+                    "avg": float(o.get("avg") or 4.5),
+                    "win": float(o.get("win") or 0.0),
+                    "count": int(o.get("count") or 0),
+                })
+                if len(lvl_lines) >= 3:
+                    break
             if lvl_lines:
                 early_clean[lvl_str] = lvl_lines
 
@@ -1007,6 +1623,40 @@ class MetaTFTDatabase:
         comp.positioning_weights = pos_weights
         comp.pro_positioning = pro_pos
         comp.early_options = early_clean
+
+        # Parse full MetaTFT build-guide fields
+        parsed_timings = parse_level_timings(res.get("levels"))
+        if parsed_timings:
+            merged_timings = dict(comp.level_timings)
+            merged_timings.update(parsed_timings)
+            comp.level_timings = merged_timings
+
+        parsed_rerolls = parse_reroll_curve(res.get("rerolls"))
+        if parsed_rerolls:
+            comp.reroll_curve = parsed_rerolls
+
+        parsed_caps = parse_cap_options(res.get("options"))
+        if parsed_caps:
+            comp.cap_options = parsed_caps
+
+        pro_vars, pro_notes = parse_pro_comp_variations_and_notes(
+            res.get("proComps") or [],
+            season=self.season,
+        )
+        if pro_vars:
+            comp.pro_variations = pro_vars
+        if pro_notes:
+            comp.pro_notes = pro_notes
+
+        parsed_unit_stats = parse_unit_stats(res.get("unit_stats"), season=self.season)
+        if parsed_unit_stats:
+            comp.unit_stats = parsed_unit_stats
+
+        parsed_alt_builds = parse_alt_builds(res.get("builds"), season=self.season)
+        if parsed_alt_builds:
+            merged_alt = dict(comp.alt_builds)
+            merged_alt.update(parsed_alt_builds)
+            comp.alt_builds = merged_alt
 
         # Parse proComps recommended augments (top-level augments/augments2, variations[*].augments/augments2, & tierlist variations)
         pro_best: Dict[str, str] = {}

@@ -2909,6 +2909,349 @@ def test_live_playtest_7_issues_regression_suite(db: MetaTFTDatabase) -> None:
     )
 
 
+def test_tier_s_metatft_build_path_and_ui_suite(db: MetaTFTDatabase) -> None:
+    """Section 15: Patch 19.2 MetaTFT Tier S Comps, 4-Stage Build Path, Set 19 Unlocks & Comp Selector UI."""
+    from PySide6.QtWidgets import QApplication
+    from hextech.data.metatft_sync import MetaComp
+    from hextech.data.tier_s_plans import TIER_S_CLUSTER_ORDER, get_tier_s_blueprint
+    from hextech.engine.build_path import StageGuidePlanner
+    from hextech.engine.game_state import TrackedUnit, TFTGameStateTracker
+    from hextech.engine.planners import (
+        AugmentAdvisor,
+        AugmentContext,
+        AugmentDirectives,
+        CompItemPlan,
+        ItemCraftPlanner,
+        LevelingPlanner,
+        RollPlanner,
+        is_board_stabilized,
+        is_item_role_allowed_for_champ,
+    )
+    from hextech.engine.positioning import PositioningEngine, hex_distance
+    from hextech.agent.fsm_planner import TacticalFSMPlanner
+    from hextech.agent.actions import ActionType
+    from hextech.engine.bot_runner import BotRunner
+    from hextech.ui.main_window import HextechMainWindow
+    from hextech.ui.floating_overlay import FloatingLiquidOverlay
+    from hextech.ui.hud_overlays import HUDManager
+    from hextech.ui.dialogs import MetaCompPickerDialog
+    from hextech.vision.auto_roi import TFTAutoROI
+
+    # 0) Safety defaults intact
+    cfg_def = BotConfig()
+    assert cfg_def.safe_copilot_mode is True and cfg_def.dnd_mode is True
+
+    # 1) Pinned Tier S registry at top of db.comps[:3]
+    assert len(db.comps) >= 3
+    top3 = db.comps[:3]
+    assert tuple(str(c.cluster_key) for c in top3) == TIER_S_CLUSTER_ORDER, f"Top 3 not pinned Tier S: {[c.cluster_key for c in top3]}"
+    for idx, c in enumerate(top3, start=1):
+        assert c.is_tier_s_pinned is True and c.tier == "S" and c.tier_s_rank == idx
+        assert c.play_style == "lvl 6", f"{c.cluster_key} play_style expected 'lvl 6', got {c.play_style!r}"
+        db.fetch_comp_details(c)
+    c_ashe, c_jax, c_qiyana = top3
+    assert "kennen" in [normalize_champ_key(x) for x in c_jax.stars], f"kennen missing from 431005.stars: {c_jax.stars}"
+    for unlock_ck in ("ashe", "kobuko", "lulu", "seraphine", "evelynn", "pyke"):
+        ch_u = db.champions.get(unlock_ck)
+        assert ch_u is not None and bool(getattr(ch_u, "unlock_rule", "")), f"Missing unlock_rule for {unlock_ck}"
+
+    sgp = StageGuidePlanner(db)
+    ip = ItemCraftPlanner(db)
+    adv_aug = AugmentAdvisor(db)
+    pos_eng = PositioningEngine(db)
+    fsm = TacticalFSMPlanner(db, ip, adv_aug)
+
+    # 2) Tier S #1 (431000 Dũng Sĩ Ashe): Idle Lv4 preview (M3), Ashe Beach Pop (M1/M2), Kobuko Ziggs 2★ (C1),
+    #    3× 3★ stabilization incl. Lulu, hard traps, Annie solo-front Gargoyle, fallback augments
+    g_idle = sgp.build_step_guide(c_ashe, {"stage": "1-1", "level": 1, "hp": 100, "gold": 0, "board": {}, "bench": {}})
+    assert g_idle is not None and len(g_idle.active_board_targets) >= 4, f"Idle preview truncated: {g_idle.active_board_targets if g_idle else None}"
+
+    # M2: 1 item on Taric + 1 item on Zoe is 1/2 (NOT 2/2) for Ashe single-unit 2-item unlock
+    st_ashe_split = {
+        "stage": "2-2",
+        "level": 4,
+        "hp": 96,
+        "gold": 12,
+        "board": {
+            "0,3": {"key": "taric", "star": 1, "items": ["chainvest"], "identity_verified": True},
+            "3,0": {"key": "zoe", "star": 1, "items": ["bfsword"], "identity_verified": True},
+            "3,6": {"key": "ziggs", "star": 1, "items": [], "identity_verified": True},
+            "0,4": {"key": "annie", "star": 1, "items": [], "identity_verified": True},
+        },
+        "bench": {},
+        "item_bench": [{"slot": 0, "key": "recurvebow"}],
+    }
+    g_ashe_22 = sgp.build_step_guide(c_ashe, st_ashe_split)
+    assert g_ashe_22 is not None
+    m_ashe = next(m for m in g_ashe_22.active_unlock_missions if m.champ_key == "ashe")
+    assert m_ashe.progress_text.startswith("1/2"), f"M2 regression: expected 1/2 max-on-one-unit, got {m_ashe.progress_text}"
+    assert m_ashe.urgent is True
+
+    # M1: Syndra eligible for Ashe Beach Pop unlock; breaks strict_bis_only deadlock with prio 96 MỞ KHÓA
+    st_syndra = {
+        "stage": "2-2",
+        "level": 4,
+        "hp": 95,
+        "gold": 10,
+        "board": {
+            "3,0": {"key": "syndra", "star": 1, "items": [], "identity_verified": True},
+            "0,3": {"key": "annie", "star": 1, "items": [], "identity_verified": True},
+        },
+        "bench": {},
+        "item_bench": [{"slot": 0, "key": "bfsword"}, {"slot": 1, "key": "recurvebow"}],
+    }
+    g_syn = sgp.build_step_guide(c_ashe, st_syndra)
+    adv_syn = ip.get_item_craft_advice(
+        [{"slot": 0, "key": "bfsword"}, {"slot": 1, "key": "recurvebow"}],
+        target_comp=c_ashe,
+        owned_board_champs=["syndra", "annie"],
+        board_units=st_syndra["board"],
+        stage="2-2",
+        step_guide=g_syn,
+        strict_bis_mode=True,
+    )
+    assert any(a.get("tag") == "MỞ KHÓA" and a.get("champ_key") == "syndra" and a.get("priority", 0) >= 95 for a in adv_syn), (
+        f"M1 regression: Syndra Beach Pop unlock missing: {adv_syn}"
+    )
+
+    # C1: Kobuko unlock MUST target ziggs 2★ (NOT locked champ_key='kobuko')
+    st_kob = {
+        "stage": "2-5",
+        "level": 5,
+        "hp": 90,
+        "gold": 20,
+        "unlocked_champs": ["ashe"],
+        "board": {
+            "0,3": {"key": "annie", "star": 2, "items": ["gargoylestoneplate"], "identity_verified": True},
+            "3,0": {"key": "ashe", "star": 1, "items": ["infinityedge", "lastwhisper"], "identity_verified": True},
+            "3,6": {"key": "ziggs", "star": 2, "items": [], "identity_verified": True},
+        },
+        "bench": {},
+        "item_bench": [{"slot": 0, "key": "tearofthegoddess"}],
+    }
+    g_kob = sgp.build_step_guide(c_ashe, st_kob)
+    adv_kob = ip.get_item_craft_advice(
+        [{"slot": 0, "key": "tearofthegoddess"}],
+        target_comp=c_ashe,
+        owned_board_champs=["annie", "ashe", "ziggs"],
+        board_units=st_kob["board"],
+        stage="2-5",
+        step_guide=g_kob,
+        strict_bis_mode=True,
+    )
+    assert any(a.get("tag") == "MỞ KHÓA" and a.get("champ_key") == "ziggs" and a.get("priority", 0) >= 94 for a in adv_kob), (
+        f"C1 regression: Kobuko unlock failed to target Ziggs 2★: {adv_kob}"
+    )
+
+    # 431000 stabilization requires all 3 mandatory 3★ (ashe, annie, lulu)
+    b_ashe_2lulu = {
+        "0,3": {"key": "annie", "star": 3},
+        "3,0": {"key": "ashe", "star": 3},
+        "3,1": {"key": "lulu", "star": 2},
+    }
+    assert is_board_stabilized({"board": b_ashe_2lulu, "bench": {}, "stage": "4-2", "level": 6, "hp": 60}, c_ashe, db) is False
+    b_ashe_3lulu = dict(b_ashe_2lulu, **{"3,1": {"key": "lulu", "star": 3}})
+    assert is_board_stabilized({"board": b_ashe_3lulu, "bench": {}, "stage": "4-2", "level": 6, "hp": 60}, c_ashe, db) is True
+
+    # Anti-trap + Annie solo-front Gargoyle resilience + fallback augments
+    plan_ashe = CompItemPlan.from_meta_comp(c_ashe)
+    assert is_item_role_allowed_for_champ("ashe", "guinsoosrageblade", db, comp_item_plan=plan_ashe)[0] is False
+    assert is_item_role_allowed_for_champ("ashe", "redbuff", db, comp_item_plan=plan_ashe)[0] is False
+    assert is_item_role_allowed_for_champ("annie", "sunfirecape", db, comp_item_plan=plan_ashe)[0] is False
+    assert is_item_role_allowed_for_champ("annie", "spectralgauntlet", db, comp_item_plan=plan_ashe)[0] is False
+    b_duo_garg = {
+        "0,1": {"key": "annie", "star": 3, "items": ["gargoylestoneplate", "warmogsarmor"], "identity_verified": True},
+        "0,5": {"key": "taric", "star": 2, "items": ["gargoylestoneplate"], "identity_verified": True},
+        "3,0": {"key": "ashe", "star": 3, "items": ["infinityedge"], "identity_verified": True},
+        "3,6": {"key": "lulu", "star": 3, "items": ["spearofshojin"], "identity_verified": True},
+    }
+    res_annie = pos_eng.solve_board(b_duo_garg, target_comp=c_ashe)
+    annie_pos = next(rc for rc, u in res_annie.assignments.items() if u == "annie")
+    taric_pos = next(rc for rc, u in res_annie.assignments.items() if u == "taric")
+    assert annie_pos == (0, 3) and taric_pos[0] >= 1, f"Annie lost solo-front with dual Gargoyle: annie={annie_pos}, taric={taric_pos}"
+
+    c_ashe_no_aug = MetaComp(title=c_ashe.title, cluster_key="431000", champs=list(c_ashe.champs), comp_augments=[])
+    aug_pt = next((a for a in db.augments if "prismaticticket" in normalize_item_key(a.api_name)), None)
+    assert aug_pt is not None
+    sc_fb = adv_aug.score_single(aug_pt, c_ashe_no_aug, AugmentContext(stage="2-1"), [], AugmentDirectives())
+    assert "Lõi tủ Tier S" in str(sc_fb.get("reason", "")) and float(sc_fb.get("score", 0.0)) >= 85.0, (
+        f"431000 fallback augment not boosted: {sc_fb}"
+    )
+
+    # 3) Tier S #2 (431005 Vệ Sĩ Jax): Seraphine 4-roll unlock + Stage 2 XP suppression, 4× 3★ Superstar,
+    #    C2 missed-Seraphine Renata escape, Jax (1,0) pocket, CookingPot adjacency & Bodyguard Emblem -> Vi
+    st_jax_22 = TFTGameStateTracker()
+    st_jax_22.update_hud(stage="2-2", level=4, gold=14, hp=94, in_combat=False)
+    st_jax_22.board[(0, 3)] = TrackedUnit(key="nasus", star=1, identity_verified=True)
+    st_jax_22.board[(0, 2)] = TrackedUnit(key="lillia", star=1, identity_verified=True)
+    st_jax_22.board[(1, 0)] = TrackedUnit(key="jax", star=1, identity_verified=True)
+    assert st_jax_22.record_stage2_reroll() == 1
+    g_jax_22 = sgp.build_step_guide(c_jax, st_jax_22.to_dict())
+    assert g_jax_22 is not None and g_jax_22.pending_unlock_rolls == 3 and g_jax_22.suppress_stage2_xp is True
+    assert LevelingPlanner.should_buy_xp("2-2", 4, 14, 94, "lvl 6", AugmentDirectives(), step_guide=g_jax_22, target_comp=c_jax)[0] is False
+    assert RollPlanner.should_roll("2-2", 4, 14, 94, "lvl 6", False, AugmentDirectives(), step_guide=g_jax_22, target_comp=c_jax)[0] is True
+    win_1080 = TFTAutoROI().compute_rois(0, 0, 1920, 1080)
+    win_1080.update({"found": True, "left": 0, "top": 0, "width": 1920, "height": 1080})
+    acts_jax = fsm.plan(
+        st_jax_22,
+        win=win_1080,
+        target_champs=c_jax.champs,
+        target_comp=c_jax,
+        phase="planning",
+        step_guide=g_jax_22,
+    )
+    roll_acts = [a for a in acts_jax if a.action_type == ActionType.ROLL_SHOP]
+    assert roll_acts and roll_acts[0].priority >= 82, f"Seraphine Stage 2 unlock roll missing/low prio: {acts_jax}"
+
+    # 4× 3★ Superstar stabilization vs C2 missed-Seraphine Renata escape
+    b_jax_3x = {"1,0": {"key": "jax", "star": 3}, "3,0": {"key": "seraphine", "star": 3}, "0,3": {"key": "nasus", "star": 3}, "0,2": {"key": "lillia", "star": 2}}
+    assert is_board_stabilized({"board": b_jax_3x, "bench": {}, "stage": "4-2", "level": 6, "hp": 65}, c_jax, db) is False
+    b_jax_4x = dict(b_jax_3x, **{"0,2": {"key": "lillia", "star": 3}})
+    assert is_board_stabilized({"board": b_jax_4x, "bench": {}, "stage": "4-2", "level": 6, "hp": 65}, c_jax, db) is True
+
+    # C2: Missed Seraphine before 2-4 -> Renata escape stabilizes at 3× 3★ (jax, nasus, lillia)
+    st_jax_esc = {
+        "stage": "4-5",
+        "level": 6,
+        "hp": 65,
+        "gold": 50,
+        "stage2_rerolls": 1,
+        "board": {
+            "1,0": {"key": "jax", "star": 3, "identity_verified": True},
+            "0,3": {"key": "nasus", "star": 3, "identity_verified": True},
+            "0,2": {"key": "lillia", "star": 3, "identity_verified": True},
+            "0,4": {"key": "kennen", "star": 2, "identity_verified": True},
+            "0,5": {"key": "ksante", "star": 2, "identity_verified": True},
+            "3,0": {"key": "renata", "star": 2, "identity_verified": True},
+        },
+        "bench": {},
+    }
+    g_esc = sgp.build_step_guide(c_jax, st_jax_esc)
+    assert g_esc is not None and "seraphine" not in g_esc.mandatory_3stars and g_esc.min_3star_count == 3
+    assert is_board_stabilized(st_jax_esc, c_jax, db, step_guide=g_esc) is True, (
+        "C2 regression: missed-Seraphine Renata escape deadlocked at Lv6!"
+    )
+
+    # Jax (1,0) pocket + CookingPot has_positioning_override (L1) + adjacency + Bodyguard Emblem -> Vi (NOT Seraphine)
+    dir_cp = AugmentDirectives.from_augments(["Nồi Nấu Ăn (Cooking Pot)"])
+    assert dir_cp.cooking_pot is True and dir_cp.has_positioning_override is True, "L1 regression: cooking_pot missing from has_positioning_override"
+    b_jax_pos = {
+        "0,0": {"key": "jax", "star": 3, "items": ["titansresolve", "bloodthirster"], "identity_verified": True},
+        "0,1": {"key": "nasus", "star": 3, "items": ["gargoylestoneplate", "warmogsarmor"], "identity_verified": True},
+        "0,2": {"key": "lillia", "star": 3, "items": [], "identity_verified": True},
+        "0,4": {"key": "kennen", "star": 2, "items": [], "identity_verified": True},
+        "0,5": {"key": "leona", "star": 2, "items": [], "identity_verified": True},
+        "0,6": {"key": "vi", "star": 2, "items": ["bodyguard19emblem"], "identity_verified": True},
+        "3,6": {"key": "seraphine", "star": 3, "items": ["spearofshojin"], "identity_verified": True},
+    }
+    res_jax = pos_eng.solve_board(b_jax_pos, target_comp=c_jax, directives=dir_cp)
+    jax_rc = next(rc for rc, u in res_jax.assignments.items() if u == "jax")
+    nasus_rc = next(rc for rc, u in res_jax.assignments.items() if u == "nasus")
+    vi_rc = next(rc for rc, u in res_jax.assignments.items() if u == "vi")
+    assert jax_rc[0] == 1, f"Jax not placed in 2nd-row pocket with 4+ Bodyguards: {jax_rc}"
+    assert hex_distance(vi_rc, nasus_rc) == 1, f"CookingPot emblem holder Vi {vi_rc} not adjacent to tank {nasus_rc}"
+    adv_emb = ip.get_item_craft_advice(
+        [{"slot": 0, "key": "bodyguard19emblem"}],
+        target_comp=c_jax,
+        owned_board_champs=["jax", "nasus", "seraphine", "vi"],
+        board_units={
+            "0,3": {"key": "nasus", "star": 3, "items": [], "identity_verified": True},
+            "0,4": {"key": "vi", "star": 2, "items": [], "identity_verified": True},
+            "3,6": {"key": "seraphine", "star": 3, "items": [], "identity_verified": True},
+        },
+        stage="4-2",
+        directives=dir_cp,
+    )
+    assert adv_emb and adv_emb[0]["champ_key"] == "vi", f"CookingPot Bodyguard Emblem routed wrong: {adv_emb}"
+    plan_jax = CompItemPlan.from_meta_comp(c_jax)
+    assert is_item_role_allowed_for_champ("seraphine", "bodyguard19emblem", db, comp_item_plan=plan_jax)[0] is False
+
+    # 4) Tier S #3 (431010 Ngoại Đạo Qiyana): Dual-Level Lv6->Lv7 split, Ekko debuff hoarding fix, Lv8 Aurora & Lv9 Pyke 85g hold
+    b_q6 = {"0,0": {"key": "qiyana", "star": 3}, "0,3": {"key": "gragas", "star": 3}, "1,2": {"key": "evelynn", "star": 2}}
+    assert is_board_stabilized({"board": b_q6, "bench": {}, "stage": "4-2", "level": 6, "hp": 70}, c_qiyana, db) is True
+    assert is_board_stabilized({"board": b_q6, "bench": {}, "stage": "4-5", "level": 7, "hp": 70}, c_qiyana, db) is False
+    g_q7 = sgp.build_step_guide(c_qiyana, {"stage": "4-5", "level": 7, "hp": 70, "gold": 56, "board": b_q6, "bench": {}, "unlocked_champs": ["evelynn"]})
+    assert g_q7 is not None and 7 in g_q7.dual_roll_levels
+    assert RollPlanner.should_roll("4-5", 7, 56, 70, "lvl 6", False, AugmentDirectives(), board_stabilized=False, step_guide=g_q7, target_comp=c_qiyana)[0] is True
+
+    # Ekko debuff hoarding fix: once Gragas equips Evenshroud + Ionic Spark + Sunfire, Ekko must NOT reserve duplicate debuffs
+    plan_q = CompItemPlan.from_meta_comp(c_qiyana)
+    rem_q = plan_q.compute_remaining(
+        board_units={
+            "0,3": {"key": "gragas", "star": 3, "items": ["spectralgauntlet", "ionicspark", "sunfirecape"]},
+            "0,2": {"key": "ekko", "star": 2, "items": []},
+        },
+        active_debuffs={"burn", "shred", "sunder"},
+    )
+    ekko_rem = (rem_q.get("remaining_by_champ") or {}).get("ekko") or []
+    assert not any(k in {"spectralgauntlet", "ionicspark", "sunfirecape"} for k in ekko_rem), (
+        f"Ekko still hoarding duplicate debuffs when Gragas holds all 3: {ekko_rem}"
+    )
+
+    # Lv8 includes Aurora & Pyke 85g hold at Lv8 safe HP
+    st_q8 = {
+        "stage": "5-2",
+        "level": 8,
+        "hp": 65,
+        "gold": 62,
+        "unlocked_champs": ["evelynn"],
+        "board": {"0,0": {"key": "qiyana", "star": 3}, "0,3": {"key": "gragas", "star": 3}, "1,2": {"key": "evelynn", "star": 3}},
+        "bench": {},
+    }
+    g_q8 = sgp.build_step_guide(c_qiyana, st_q8)
+    assert g_q8 is not None and "aurora" in g_q8.active_board_targets and g_q8.hold_gold_target == 85
+    assert LevelingPlanner.should_buy_xp("5-2", 8, 62, 65, "lvl 6", AugmentDirectives(), board_stabilized=True, step_guide=g_q8, target_comp=c_qiyana)[0] is False
+    assert RollPlanner.should_roll("5-2", 8, 62, 65, "lvl 6", False, AugmentDirectives(), board_stabilized=True, step_guide=g_q8, target_comp=c_qiyana)[0] is False
+
+    # 5) UI Comp Selector Bar (HextechMainWindow 3 Tier S pills + live plan banner), FloatingOverlay (M3/M4), PoolWinOverlay (M5), CompPickerDialog
+    app = QApplication.instance() or QApplication([])
+    cfg_ui = BotConfig(safe_copilot_mode=True, dnd_mode=True)
+    cfg_ui.save = lambda *_a, **_kw: None  # type: ignore[method-assign]
+    runner_ui = BotRunner(cfg_ui, db)
+    mw = HextechMainWindow(cfg_ui, db, runner_ui)
+    hud_ui = HUDManager(cfg_ui, runner_ui)
+    fl = FloatingLiquidOverlay(cfg_ui, db, runner_ui, mw.open_board_panel, mw.open_artifact_advisor, mw.open_quick_settings)
+    mw.attach_overlays(fl, hud_ui)
+    mw._on_sync_done(True, f"MetaTFT Mùa 19: {len(db.champions)} tướng, {len(db.comps)} đội hình.")
+    app.processEvents()
+
+    assert len(getattr(mw, "_tier_s_pills", [])) == 3, "HextechMainWindow missing 3 1-click Tier S pills!"
+    assert "S#1" in mw.comp_cb.itemText(1) and "S#2" in mw.comp_cb.itemText(2) and "S#3" in mw.comp_cb.itemText(3)
+    # Click pill #2 (S#2 Vệ Sĩ Jax)
+    entry1 = mw._tier_s_pills[1]
+    pill1 = next((x for x in entry1 if hasattr(x, "click")), entry1) if isinstance(entry1, tuple) else entry1
+    pill1.click()
+    app.processEvents()
+    assert mw.active_comp is not None and mw.active_comp.cluster_key == "431005"
+    assert "Vệ Sĩ Jax" in mw.plan_banner_lbl.text()
+    g_ui_jax = runner_ui.get_step_guide()
+    assert g_ui_jax and g_ui_jax.get("next_level") == 5 and len(g_ui_jax.get("current_champs") or []) >= 4, (
+        f"M3/M4 UI preview mismatch: {g_ui_jax}"
+    )
+    assert "+Add Lv5" in fl.early_lbl.text() and "Seraphine" in fl.unlock_pill_lbl.text(), (
+        f"FloatingOverlay stepper mismatch: early={fl.early_lbl.text()!r}, unlock={fl.unlock_pill_lbl.text()!r}"
+    )
+
+    # M5: PoolWinOverlay clears amber unlock badge once unlock_done=True & deduplicates unchanged updates
+    pwo = hud_ui.pool_overlay
+    pwo.update_step_guide({"step_summary_vi": "S2 Mở Bài", "unlock_badge_vi": "Mở Seraphine (1/4)", "unlock_done": False})
+    assert pwo._unlock_badge_vi == "Mở Seraphine (1/4)"
+    pwo.update_step_guide({"step_summary_vi": "S4 Roll Lv6", "unlock_badge_vi": "Mở Seraphine (4/4)", "unlock_done": True})
+    assert pwo._unlock_badge_vi == "", f"M5 regression: stale unlock badge remained when unlock_done=True: {pwo._unlock_badge_vi!r}"
+
+    dlg = MetaCompPickerDialog(db, db.comps, active_comp=c_jax, parent=mw)
+    assert len(dlg.all_comps) >= 3 and dlg.all_comps[0].is_tier_s_pinned is True
+    dlg.close()
+    fl.close()
+    mw.close()
+    pwo.close()
+
+    print(
+        "[PASS] Section 15 Patch 19.2 Tier S Comps, 4-Stage Build Path, Set 19 Unlocks & Comp Selector UI "
+        "(pinned 431000/431005/431010, C1/C2/M1-M6/L1-L5 verified, 1-click Tier S pills + 4-Stage Stepper + HUD)"
+    )
+
+
 if __name__ == "__main__":
     if os.environ.get("QT_QPA_PLATFORM") == "offscreen" and Path(r"C:\Windows\Fonts").exists():
         os.environ.setdefault("QT_QPA_FONTDIR", r"C:\Windows\Fonts")
@@ -2928,5 +3271,6 @@ if __name__ == "__main__":
     test_zero_teleport_human_mouse_motion()
     test_challenger_positioning_carousel_and_lag_mouse_suite(database)
     test_live_playtest_7_issues_regression_suite(database)
+    test_tier_s_metatft_build_path_and_ui_suite(database)
     render_ui_snapshots(database)
     print("\nALL TESTS PASSED SUCCESSFULLY!")

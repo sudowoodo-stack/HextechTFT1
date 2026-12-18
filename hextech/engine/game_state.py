@@ -143,6 +143,7 @@ class TFTGameStateTracker:
         self._augment_token_map: Dict[str, set[str]] = {}
         self.opening_encounter: str = ""
         self.unlocked_champs: List[str] = []
+        self.stage2_rerolls: int = 0
         self.equipped_counts: Dict[str, int] = {}
         # Per-domain mutation timestamps so stale passive vision frames never clobber fresher executor state
         self._domain_ts: Dict[str, float] = {
@@ -195,6 +196,13 @@ class TFTGameStateTracker:
         with self._lock:
             return _parse_stage_tuple(self.stage) or (2, 1)
 
+    def record_stage2_reroll(self) -> int:
+        """Thread-safely increment stage2_rerolls when rolling before Stage 2-4 Carousel (e.g. Seraphine unlock)."""
+        with self._lock:
+            if self.stage_tuple() < (2, 4):
+                self.stage2_rerolls += 1
+            return self.stage2_rerolls
+
     def reset(self) -> None:
         with self._lock:
             self.stage = "1-1"
@@ -213,6 +221,7 @@ class TFTGameStateTracker:
             self._augment_token_map.clear()
             self.opening_encounter = ""
             self.unlocked_champs.clear()
+            self.stage2_rerolls = 0
             self.equipped_counts.clear()
             for k in self._domain_ts:
                 self._domain_ts[k] = 0.0
@@ -1411,6 +1420,7 @@ class TFTGameStateTracker:
                 "augments": list(self.augments_picked),
                 "opening_encounter": self.opening_encounter,
                 "unlocked_champs": list(self.unlocked_champs),
+                "stage2_rerolls": self.stage2_rerolls,
             }
 
     def build_vietnamese_round_prompt(self) -> str:

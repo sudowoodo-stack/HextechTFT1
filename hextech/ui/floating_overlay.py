@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import ctypes
+import html
 import sys
 import time
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from PySide6.QtCore import QPoint, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QCursor, QGuiApplication, QLinearGradient, QPainter, QPen, QPixmap
@@ -22,6 +23,11 @@ from PySide6.QtWidgets import (
 
 from ..config import BotConfig
 from ..data.metatft_sync import MetaComp, MetaTFTDatabase
+try:
+    from ..data.tier_s_plans import get_tier_s_blueprint
+except ImportError:
+    def get_tier_s_blueprint(_comp_or_key: Any) -> Optional[Dict[str, Any]]:
+        return None
 from ..engine.bot_runner import BotRunner
 from ..theme import COST_COLORS, apply_win32_acrylic_blur, make_svg_icon, set_win32_click_through
 
@@ -34,6 +40,165 @@ def _is_alt_held() -> bool:
         return bool(ctypes.windll.user32.GetAsyncKeyState(0x12) & 0x8000)
     except Exception:
         return False
+
+
+_OVERLAY_TIER_S_INACTIVE_QSS = (
+    "QPushButton { background: rgba(245,158,11,0.16); color: #FDE68A;"
+    " border: 1px solid rgba(251,191,36,0.48); border-radius: 9px;"
+    " font-weight: 800; font-size: 10px; padding: 1px 8px; }"
+    "QPushButton:hover { background: rgba(245,158,11,0.34); color: #FFFFFF; border-color: #FDE047; }"
+)
+
+_OVERLAY_TIER_S_ACTIVE_QSS = (
+    "QPushButton { background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 rgba(56,189,248,0.34), stop:1 rgba(245,158,11,0.38));"
+    " color: #FEF9C3; border: 1.4px solid #FDE047; border-radius: 9px;"
+    " font-weight: 900; font-size: 10px; padding: 1px 8px; }"
+    "QPushButton:hover { background: rgba(56,189,248,0.42); color: #FFFFFF; border-color: #FFFFFF; }"
+)
+
+_UNLOCK_PILL_PENDING_QSS = (
+    "background: rgba(245,158,11,0.24); color: #FDE68A;"
+    " border: 1px solid rgba(251,191,36,0.75); border-radius: 9px;"
+    " padding: 1px 8px; font-size: 10px; font-weight: 800;"
+)
+
+_UNLOCK_PILL_DONE_QSS = (
+    "background: rgba(16,185,129,0.22); color: #6EE7B7;"
+    " border: 1px solid rgba(52,211,153,0.68); border-radius: 9px;"
+    " padding: 1px 8px; font-size: 10px; font-weight: 800;"
+)
+
+
+def _is_tier_s_comp(comp: Optional[MetaComp]) -> bool:
+    if comp is None:
+        return False
+    return bool(getattr(comp, "is_tier_s_pinned", False) or getattr(comp, "tier", "") == "S")
+
+
+def _get_tier_s_rank(comp: MetaComp, fallback_rank: int) -> int:
+    bp = getattr(comp, "build_path", None) or getattr(comp, "build_plan", None)
+    for src in (comp, bp):
+        if src is None:
+            continue
+        for attr in ("tier_s_rank", "pin_rank", "s_rank", "rank"):
+            raw = src.get(attr) if isinstance(src, dict) else getattr(src, attr, None)
+            if raw is not None and not isinstance(raw, bool):
+                try:
+                    val = int(raw)
+                    if val > 0:
+                        return val
+                except (TypeError, ValueError):
+                    pass
+    return max(1, int(fallback_rank))
+
+
+def _order_teams_tier_s_first(teams: List[MetaComp]) -> List[MetaComp]:
+    pinned: List[Tuple[int, int, MetaComp]] = []
+    tier_s_meta: List[Tuple[int, MetaComp]] = []
+    rest: List[MetaComp] = []
+    for idx, comp in enumerate(teams):
+        if getattr(comp, "is_tier_s_pinned", False):
+            pinned.append((_get_tier_s_rank(comp, 90 + idx), idx, comp))
+        elif getattr(comp, "tier", "") == "S" and getattr(comp, "source", "") not in ("riot_ingame", "yaml", "code"):
+            tier_s_meta.append((idx, comp))
+        else:
+            rest.append(comp)
+    pinned.sort(key=lambda item: (item[0], item[1]))
+    return [c for _, _, c in pinned] + [c for _, c in tier_s_meta] + rest
+
+
+def _comps_equal(a: Optional[MetaComp], b: Optional[MetaComp]) -> bool:
+    if a is None or b is None:
+        return False
+    if a is b:
+        return True
+    ack = str(getattr(a, "cluster_key", "") or "").strip()
+    bck = str(getattr(b, "cluster_key", "") or "").strip()
+    if ack and bck:
+        return ack == bck and getattr(a, "source", "") == getattr(b, "source", "")
+    return str(getattr(a, "title", "")) == str(getattr(b, "title", ""))
+
+
+def _extract_unlock_text(comp: Optional[MetaComp], compact: bool = False) -> str:
+    if comp is None:
+        return ""
+    bp = (
+        getattr(comp, "build_path", None)
+        or getattr(comp, "build_plan", None)
+        or getattr(comp, "comp_build_path", None)
+    )
+    tier_bp = get_tier_s_blueprint(comp)
+    for src in (comp, bp, tier_bp):
+        if src is None:
+            continue
+        for attr in ("unlock_badge_vi", "unlock_rule_vi", "unlock_rule", "unlock_summary", "unlock_mission_vi", "unlock_mission", "unlock_vi", "unlock_tip"):
+            raw = src.get(attr) if isinstance(src, dict) else getattr(src, attr, None)
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+        missions = src.get("unlock_missions") if isinstance(src, dict) else getattr(src, "unlock_missions", None)
+        if isinstance(missions, (list, tuple)) and missions:
+            for m in missions[:1]:
+                if isinstance(m, str) and m.strip():
+                    return m.strip()
+                if isinstance(m, dict):
+                    ch = str(m.get("champ_name") or m.get("champ") or "").strip().title()
+                    if compact:
+                        m_type = str(m.get("type") or "")
+                        if m_type == "stage2_rerolls":
+                            req = int(m.get("required_rolls") or 4)
+                            return f"{ch}: 0/{req} roll <2-4" if ch else f"0/{req} roll <2-4"
+                        if m_type == "equip_trait_items":
+                            mi = int(m.get("min_items") or 2)
+                            return f"{ch}: {mi} đồ Beach Pop" if ch else f"{mi} đồ Beach Pop"
+                        if m_type == "field_trait_count":
+                            mu = int(m.get("min_unique") or 3)
+                            return f"{ch}: {mu} K/DA·Ngoại Đạo" if ch else f"{mu} K/DA·Ngoại Đạo"
+                    txt = str(
+                        m.get("badge_vi")
+                        or m.get("desc_vi")
+                        or m.get("summary_vi")
+                        or m.get("rule_vi")
+                        or m.get("condition_vi")
+                        or m.get("text")
+                        or ""
+                    ).strip()
+                    if txt:
+                        return f"{ch}: {txt}" if ch and ch.lower() not in txt.lower() else txt
+                else:
+                    txt = str(
+                        getattr(m, "badge_vi", "")
+                        or getattr(m, "desc_vi", "")
+                        or getattr(m, "summary_vi", "")
+                        or getattr(m, "rule_vi", "")
+                        or getattr(m, "condition_vi", "")
+                        or ""
+                    ).strip()
+                    ch = str(getattr(m, "champ_name", "") or getattr(m, "champ", "") or "").strip().title()
+                    if txt:
+                        return f"{ch}: {txt}" if ch and ch.lower() not in txt.lower() else txt
+    return ""
+
+
+def _normalize_stage_badge(raw_phase: Any, raw_idx: Any = None) -> str:
+    txt = str(raw_phase or "").strip()
+    low = txt.lower()
+    if low in ("s2", "s2_opener", "stage2", "early", "open", "opener", "mở bài", "mo bai"):
+        return "S2 Mở bài"
+    if low in ("s3", "s3_bridge", "stage3", "mid", "bridge", "cầu nối", "cau noi"):
+        return "S3 Cầu nối"
+    if low in ("s4", "s4_rolldown", "stage4", "roll", "slowroll", "slow_roll", "rolldown", "roll_down"):
+        return "S4 Roll"
+    if low in ("s5", "s5_capout", "stage5", "cap", "capout", "late", "endgame", "final"):
+        return "S5 Cap"
+    if txt:
+        return txt
+    if raw_idx is not None and not isinstance(raw_idx, bool):
+        try:
+            idx = int(raw_idx)
+            return {0: "S2 Mở bài", 1: "S3 Cầu nối", 2: "S4 Roll", 3: "S5 Cap"}.get(idx, f"S{idx + 2}")
+        except (TypeError, ValueError):
+            pass
+    return ""
 
 
 class FloatingLiquidOverlay(QWidget):
@@ -72,6 +237,12 @@ class FloatingLiquidOverlay(QWidget):
         self._last_ps_visual: Optional[str] = None
         self._last_status_sig: Optional[Tuple] = None
         self._last_aug_ind_sig: Optional[Tuple[bool, str]] = None
+        self._last_step_sig: Optional[Tuple] = None
+        self._last_s_tier_sig: Optional[Tuple] = None
+        self._last_s_tier_active_idx: int = -2
+        self._last_unlock_badge_sig: Optional[Tuple[bool, str, bool]] = None
+        self._latest_step_guide: Optional[Dict[str, Any]] = None
+        self._s_tier_buttons: List[Tuple[MetaComp, QPushButton]] = []
         self._icon_cache: Dict[str, QPixmap] = {}
         self.all_teams: List[MetaComp] = []
         self.target_champs: List[str] = []
@@ -135,6 +306,10 @@ class FloatingLiquidOverlay(QWidget):
         self._anim_timer.timeout.connect(self._step_slide_animation)
 
         self.runner.s_tier_signal.connect(self._on_s_tier_suggestions)
+        if hasattr(self.runner, "step_guide_signal"):
+            self.runner.step_guide_signal.connect(self.update_step_guide)
+        if getattr(self.db, "comps", None):
+            self.set_teams_list(list(self.db.comps))
 
     def showEvent(self, ev) -> None:
         super().showEvent(ev)
@@ -198,8 +373,8 @@ class FloatingLiquidOverlay(QWidget):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(14, 10, 14, 16)
-        root.setSpacing(6)
+        root.setContentsMargins(14, 8, 14, 14)
+        root.setSpacing(5)
 
         # Row 1: Quick action buttons
         r1 = QHBoxLayout()
@@ -310,8 +485,9 @@ class FloatingLiquidOverlay(QWidget):
         r2.addWidget(btn_prev)
 
         self.comp_cb = QComboBox()
-        self.comp_cb.setFixedHeight(25)
-        self.comp_cb.setMinimumWidth(190)
+        self.comp_cb.setFixedHeight(26)
+        self.comp_cb.setMinimumWidth(205)
+        self.comp_cb.setStyleSheet("QComboBox { padding: 1px 8px; font-size: 11px; }")
         self.comp_cb.addItem("Chọn đội hình...")
         self.comp_cb.currentIndexChanged.connect(self._on_combo_pick)
         r2.addWidget(self.comp_cb)
@@ -337,21 +513,29 @@ class FloatingLiquidOverlay(QWidget):
         r2.addWidget(self.odds_lbl, 1)
         root.addLayout(r2)
 
-        # Row 3: Early-Game GIỮ MÁU Line (Lv4-7) + S-Tier 1-Click Suggestions
+        # Row 3: Live 4-Stage Build Stepper (GIỮ MÁU L4-7 button + Active Stage/Lineup/+Add + Set 19 Unlock Pill)
         r3 = QHBoxLayout()
         r3.setSpacing(6)
         self.btn_early_lvl = self._pill_btn(f"GIỮ MÁU L{self.early_lvl}", "#6EE7B7")
+        self.btn_early_lvl.setToolTip("Bấm để xem nhanh line giữ máu Lv4 → Lv5 → Lv6 → Lv7 của MetaTFT")
         self.btn_early_lvl.clicked.connect(self._cycle_early_level)
         r3.addWidget(self.btn_early_lvl)
 
-        self.early_lbl = QLabel("Chọn bài để tải line giữ máu MetaTFT")
+        self.early_lbl = QLabel("Chọn bài để mở lộ trình 4 giai đoạn & line giữ máu")
         self.early_lbl.setStyleSheet("font-size: 10px; color: #CBD5E1; font-weight: 600;")
         r3.addWidget(self.early_lbl, 1)
 
-        self.s_tier_wrap = QHBoxLayout()
-        self.s_tier_wrap.setSpacing(4)
-        r3.addLayout(self.s_tier_wrap)
+        self.unlock_pill_lbl = QLabel("")
+        self.unlock_pill_lbl.setStyleSheet(_UNLOCK_PILL_PENDING_QSS)
+        self.unlock_pill_lbl.setMaximumWidth(270)
+        self.unlock_pill_lbl.setVisible(False)
+        r3.addWidget(self.unlock_pill_lbl)
         root.addLayout(r3)
+
+        # Row 3b: 1-Click Tier S Quick-Select Pills (populated by default with top 3 Tier S comps)
+        self.s_tier_wrap = QHBoxLayout()
+        self.s_tier_wrap.setSpacing(5)
+        root.addLayout(self.s_tier_wrap)
 
         # Row 4: Target Champions Avatar Strip (scrollable horizontal)
         strip_scroll = QScrollArea()
@@ -539,21 +723,52 @@ class FloatingLiquidOverlay(QWidget):
 
     # ---- Data Updates ----
     def set_teams_list(self, teams: List[MetaComp]) -> None:
-        self.all_teams = teams
+        self.all_teams = _order_teams_tier_s_first(list(teams or []))
         self.comp_cb.blockSignals(True)
         self.comp_cb.clear()
-        self.comp_cb.addItem("Chọn đội hình...")
-        for c in teams:
-            self.comp_cb.addItem(f"[{c.tier}] {c.title} ({c.avg_place})")
+        self.comp_cb.addItem("Chọn đội hình...", None)
+        s_rank_counter = 0
+        matched_idx = -1
+        for idx, c in enumerate(self.all_teams):
+            if _is_tier_s_comp(c):
+                s_rank_counter += 1
+                rank = _get_tier_s_rank(c, s_rank_counter)
+                label = f"⭐ [S#{rank}] {c.title} ({c.avg_place}) • {c.play_style}"
+            else:
+                label = f"[{c.tier}] {c.title} ({c.avg_place})"
+            self.comp_cb.addItem(label, c)
+            if matched_idx < 0 and _comps_equal(self.active_comp, c):
+                matched_idx = idx
+        if matched_idx >= 0:
+            self.comp_cb.setCurrentIndex(matched_idx + 1)
         self.comp_cb.blockSignals(False)
+        self._render_default_tier_s_pills()
 
     def _on_combo_pick(self, idx: int) -> None:
-        if idx > 0 and idx - 1 < len(self.all_teams):
+        if idx <= 0:
+            return
+        comp = self.comp_cb.itemData(idx)
+        if isinstance(comp, MetaComp):
+            self.comp_selected_signal.emit(comp)
+        elif idx - 1 < len(self.all_teams):
             self.comp_selected_signal.emit(self.all_teams[idx - 1])
 
     def update_targets(self, targets: List[str], comp: Optional[MetaComp]) -> None:
+        comp_changed = not _comps_equal(self.active_comp, comp)
         self.target_champs = list(targets)
         self.active_comp = comp
+        if comp_changed:
+            # Preserve fresh step_guide already emitted by runner.set_targets() for this exact comp
+            lg = self._latest_step_guide if isinstance(self._latest_step_guide, dict) else None
+            lg_matches = False
+            if lg and comp is not None:
+                comp_ck_l = str(getattr(comp, "cluster_key", "") or "").strip()
+                lg_id = str(lg.get("comp_id") or "").strip()
+                lg_title = str(lg.get("comp_title") or "").strip()
+                lg_matches = (bool(comp_ck_l) and lg_id == comp_ck_l) or (bool(lg_title) and lg_title == comp.title)
+            if not lg_matches:
+                self._latest_step_guide = None
+                self._last_step_sig = None
         if comp:
             self.meta_lbl.setText(f"META • {comp.title} • {comp.play_style} • {comp.avg_place}")
             comp_ck = str(getattr(comp, "cluster_key", "") or "").strip()
@@ -582,10 +797,13 @@ class FloatingLiquidOverlay(QWidget):
                 self.comp_cb.blockSignals(True)
                 self.comp_cb.setCurrentIndex(match_idx + 1)
                 self.comp_cb.blockSignals(False)
-            self._render_early_line()
+            if self._latest_step_guide is None:
+                self._render_comp_default_stepper(comp)
         else:
             self.meta_lbl.setText("META • Đội hình tự chọn")
-            self.early_lbl.setText("Chọn bài MetaTFT để xem line giữ máu Lv4-7")
+            self.early_lbl.setText("Chọn bài MetaTFT để xem lộ trình 4 giai đoạn & line giữ máu Lv4-7")
+            self._set_unlock_pill("", pending=False, done=False)
+        self._refresh_s_tier_active_highlight()
         odds = self.runner.live_pool.calc_targets_roll_odds(max(6, self.runner.current_level), self.target_champs)
         if self.target_champs:
             self.odds_lbl.setText(f"Tỉ lệ Roll 5 ô (Lv{max(6, self.runner.current_level)}): {odds['hit_any_pct']:.1f}% ra mục tiêu")
@@ -593,7 +811,9 @@ class FloatingLiquidOverlay(QWidget):
 
     def update_active_comp(self, comp: MetaComp) -> None:
         self.active_comp = comp
-        self._render_early_line()
+        self._refresh_s_tier_active_highlight()
+        if self._latest_step_guide is None:
+            self._render_comp_default_stepper(comp)
 
     def _cycle_early_level(self) -> None:
         self.early_lvl = {4: 5, 5: 6, 6: 7, 7: 4}.get(self.early_lvl, 5)
@@ -612,21 +832,331 @@ class FloatingLiquidOverlay(QWidget):
         names = [self.db.champions[c].name if c in self.db.champions else c.title() for c in best["champs"]]
         self.early_lbl.setText(f"Lv{self.early_lvl} (Avg #{best['avg']:.2f}): {' + '.join(names)}")
 
-    def _on_s_tier_suggestions(self, top3: list) -> None:
+    def _set_unlock_pill(self, text: str, pending: bool = True, done: bool = False, tooltip: str = "") -> None:
+        clean = str(text or "").strip()
+        visible = bool(clean)
+        sig = (visible, clean, bool(done and not pending))
+        if sig == self._last_unlock_badge_sig:
+            return
+        self._last_unlock_badge_sig = sig
+        if not visible:
+            self.unlock_pill_lbl.setVisible(False)
+            self.unlock_pill_lbl.setText("")
+            return
+        full_tip = str(tooltip or clean).strip()
+        if done and not pending:
+            disp = clean if clean.startswith("✅") else f"✅ {clean.lstrip('🔓 ').strip()}"
+            self.unlock_pill_lbl.setStyleSheet(_UNLOCK_PILL_DONE_QSS)
+        else:
+            disp = clean if clean.startswith("🔓") else f"🔓 {clean}"
+            self.unlock_pill_lbl.setStyleSheet(_UNLOCK_PILL_PENDING_QSS)
+        compact_disp = disp if len(disp) <= 36 else (disp[:35] + "…")
+        self.unlock_pill_lbl.setText(compact_disp)
+        self.unlock_pill_lbl.setToolTip(f"Nhiệm vụ Mở Khóa Mùa 19: {full_tip}")
+        self.unlock_pill_lbl.setVisible(True)
+
+    def _champ_disp(self, ck: str) -> str:
+        s = str(ck or "").strip()
+        if not s:
+            return ""
+        ch = self.db.champions.get(s) or self.db.champions.get(s.lower())
+        return ch.name if ch is not None else s.title()
+
+    def _render_comp_default_stepper(self, comp: MetaComp) -> None:
+        """Render an initial 4-stage build stepper preview before live step_guide_signal fires."""
+        for getter in ("get_step_guide", "get_active_step_guide"):
+            fn = getattr(self.runner, getter, None)
+            if callable(fn):
+                try:
+                    res = fn()
+                    if isinstance(res, dict) and res:
+                        self.update_step_guide(res)
+                        return
+                except Exception:
+                    pass
+
+        unlock_s = _extract_unlock_text(comp, compact=True)
+        tier_bp = get_tier_s_blueprint(comp)
+        if isinstance(tier_bp, dict) and tier_bp.get("stage_boards"):
+            sb = tier_bp["stage_boards"]
+            base_board = sb.get(4) or sb.get(5) or []
+            next_board = sb.get(5) or sb.get(6) or []
+            lineup = [self._champ_disp(c) for c in list(base_board)[:5]]
+            add_cands = [self._champ_disp(c) for c in next_board if self._champ_disp(c) not in lineup][:2]
+            lt = tier_bp.get("level_timings") or getattr(comp, "level_timings", None) or {}
+            t6 = lt.get(6)
+            timing = (
+                f"Lv6 @ {int(t6[0])}-{int(t6[1])}"
+                if isinstance(t6, (tuple, list)) and len(t6) >= 2
+                else "Lv6 @ 3-2"
+            )
+            next_lvl = 5
+        else:
+            opts = (comp.early_options or {}).get(str(self.early_lvl)) or (comp.early_options or {}).get("5") or (comp.early_options or {}).get("4")
+            if opts:
+                lineup = [self._champ_disp(c) for c in (opts[0].get("champs") or [])[:5]]
+            else:
+                by_cost = sorted(
+                    list(comp.champs or []),
+                    key=lambda k: (self.db.champions[k].cost if k in self.db.champions else 3, k),
+                )
+                lineup = [self._champ_disp(c) for c in by_cost[:4]]
+            ps_low = str(comp.play_style or "Fast 8").lower()
+            timing = (
+                "Lv5 @ 3-1" if ("lvl 5" in ps_low or "lv5" in ps_low)
+                else ("Lv6 @ 3-2" if ("lvl 6" in ps_low or "lv6" in ps_low)
+                      else ("Lv7 @ 4-1" if ("lvl 7" in ps_low or "lv7" in ps_low)
+                            else ("Lv9 @ 5-1" if ("fast 9" in ps_low or "fast9" in ps_low) else "Lv8 @ 4-2")))
+            )
+            by_cost_desc = sorted(
+                list(comp.champs or []),
+                key=lambda k: (-(self.db.champions[k].cost if k in self.db.champions else 1), k),
+            )
+            add_cands = [self._champ_disp(c) for c in by_cost_desc if self._champ_disp(c) not in lineup][:2]
+            next_lvl = 0
+        self.update_step_guide(
+            {
+                "phase_badge": "S2 Mở bài",
+                "next_level_timing": timing,
+                "current_champs": lineup,
+                "add_champs": add_cands,
+                "next_level": next_lvl,
+                "unlock_badge_vi": unlock_s,
+                "unlock_pending": bool(unlock_s),
+                "unlock_done": False,
+                "_synthetic_preview": True,
+            }
+        )
+        # Keep _latest_step_guide None for synthetic previews so comp_details arrival can refine early lineup
+        self._latest_step_guide = None
+
+    def update_step_guide(self, guide: dict) -> None:
+        """Update Live 4-Stage Build Stepper + Set 19 Unlock Pill from runner.step_guide_signal (deduplicated)."""
+        if not isinstance(guide, dict) or not guide:
+            self._latest_step_guide = None
+            self._last_step_sig = None
+            self._set_unlock_pill("", pending=False, done=False)
+            if self.active_comp is None:
+                self.early_lbl.setText("Chọn bài MetaTFT để xem lộ trình 4 giai đoạn & line giữ máu Lv4-7")
+            return
+        if not guide.get("_synthetic_preview"):
+            self._latest_step_guide = dict(guide)
+
+        stage_badge = _normalize_stage_badge(
+            guide.get("phase_badge")
+            or guide.get("phase_label_vi")
+            or guide.get("stage_badge")
+            or guide.get("phase_label")
+            or guide.get("active_stage_label")
+            or guide.get("phase_name")
+            or guide.get("phase"),
+            guide.get("stage_idx") if "stage_idx" in guide else guide.get("step_index"),
+        )
+        timing_str = str(
+            guide.get("next_level_timing")
+            or guide.get("target_level_timing")
+            or guide.get("level_timing")
+            or guide.get("target_timing")
+            or guide.get("timing_vi")
+            or guide.get("target_level_label")
+            or ""
+        ).strip()
+        if not timing_str and guide.get("target_level"):
+            t_lvl = guide.get("target_level")
+            t_st = str(guide.get("target_stage") or "").strip()
+            timing_str = f"Lv{t_lvl} @ {t_st}" if t_st else f"Lv{t_lvl}"
+
+        raw_lineup = (
+            guide.get("current_champs")
+            or guide.get("active_board_targets")
+            or guide.get("step_champs")
+            or guide.get("lineup")
+            or guide.get("board_champs")
+            or guide.get("champs")
+            or []
+        )
+        lineup_names = [self._champ_disp(c) for c in list(raw_lineup)[:6] if str(c or "").strip()]
+        lineup_str = " + ".join(lineup_names)
+
+        add_hint = str(
+            guide.get("next_level_hint")
+            or guide.get("add_hint")
+            or guide.get("next_add_vi")
+            or ""
+        ).strip()
+        if not add_hint:
+            raw_add = guide.get("add_champs") or guide.get("next_level_adds") or guide.get("next_champs") or []
+            add_names = [self._champ_disp(c) for c in list(raw_add)[:2] if str(c or "").strip()]
+            if add_names:
+                nl = guide.get("next_level") or guide.get("target_level")
+                cur_l = int(guide.get("current_level") or 0)
+                show_nl = int(nl) if nl and int(nl) > cur_l else (cur_l + 1 if cur_l > 0 else 0)
+                prefix = f"+Add Lv{show_nl}: " if show_nl else "+Add: "
+                add_hint = prefix + ", ".join(add_names)
+        elif not add_hint.startswith("+"):
+            add_hint = f"+Add {add_hint}"
+
+        fallback_summary = str(guide.get("step_summary_vi") or guide.get("summary_vi") or "").strip()
+
+        unlock_raw = str(
+            guide.get("unlock_badge_vi")
+            or guide.get("unlock_mission_vi")
+            or guide.get("unlock_rule_vi")
+            or guide.get("unlock_text")
+            or guide.get("unlock_vi")
+            or ""
+        ).strip()
+        unlock_txt = unlock_raw
+        missions_list = guide.get("active_unlock_missions") or []
+        if isinstance(missions_list, (list, tuple)) and missions_list and len(unlock_raw) > 34:
+            pend = [m for m in missions_list if isinstance(m, dict) and not m.get("completed")]
+            pick = next((m for m in pend if m.get("urgent")), None) or (pend[0] if pend else (missions_list[0] if isinstance(missions_list[0], dict) else None))
+            if isinstance(pick, dict):
+                ch_n = self._champ_disp(str(pick.get("champ_key") or pick.get("champ") or ""))
+                prog = str(pick.get("progress_text") or "").strip()
+                m_type = str(pick.get("mission_type") or "")
+                if ch_n and prog:
+                    unlock_txt = f"{ch_n}: {prog}"
+                elif ch_n and m_type == "stage2_rerolls":
+                    unlock_txt = f"{ch_n}: {int(pick.get('required_rolls') or 4)} roll <2-4"
+                elif ch_n and m_type == "equip_trait_items":
+                    unlock_txt = f"{ch_n}: {int(pick.get('min_items') or 2)} đồ Beach Pop"
+        unlock_done = bool(guide.get("unlock_done", False))
+        unlock_pending = bool(guide.get("unlock_pending", guide.get("unlock_active", bool(unlock_txt) and not unlock_done)))
+
+        step_sig = (
+            stage_badge,
+            timing_str,
+            lineup_str,
+            add_hint,
+            fallback_summary,
+            unlock_txt,
+            unlock_pending,
+            unlock_done,
+        )
+        if step_sig == self._last_step_sig:
+            return
+        self._last_step_sig = step_sig
+
+        # Render styled Live 4-Stage Build Stepper into self.early_lbl
+        badge_parts = [p for p in (stage_badge, timing_str) if p]
+        html_chunks: List[str] = []
+        if badge_parts:
+            badge_col = (
+                "#6EE7B7" if stage_badge.startswith("S2")
+                else ("#38BDF8" if stage_badge.startswith("S3")
+                      else ("#FDE047" if stage_badge.startswith("S4") else "#C084FC"))
+            )
+            html_chunks.append(
+                f"<span style='color:{badge_col}; font-weight:900;'>[{html.escape(' • '.join(badge_parts))}]</span>"
+            )
+        if lineup_str:
+            html_chunks.append(f"<span style='color:#E2E8F0;'>{html.escape(lineup_str)}</span>")
+        elif fallback_summary:
+            html_chunks.append(f"<span style='color:#E2E8F0;'>{html.escape(fallback_summary)}</span>")
+        if add_hint:
+            html_chunks.append(f"<span style='color:#7DD3FC; font-weight:800;'>{html.escape(add_hint)}</span>")
+
+        if html_chunks:
+            self.early_lbl.setText("  ".join(html_chunks))
+        elif fallback_summary:
+            self.early_lbl.setText(fallback_summary)
+
+        if unlock_txt and (unlock_pending or unlock_done):
+            self._set_unlock_pill(unlock_txt, pending=unlock_pending, done=unlock_done, tooltip=unlock_raw or unlock_txt)
+        else:
+            self._set_unlock_pill("", pending=False, done=False)
+
+    def _populate_s_tier_bar(self, entries: List[Tuple[MetaComp, str, str]], header_text: str) -> None:
+        sig = (
+            header_text,
+            tuple((c.title, str(getattr(c, "cluster_key", "")), lbl) for c, lbl, _tt in entries),
+        )
+        if sig == self._last_s_tier_sig:
+            self._refresh_s_tier_active_highlight()
+            return
+        self._last_s_tier_sig = sig
+        self._last_s_tier_active_idx = -2
+
         while self.s_tier_wrap.count():
             it = self.s_tier_wrap.takeAt(0)
             if it.widget():
                 it.widget().deleteLater()
-        if not top3:
+        self._s_tier_buttons.clear()
+
+        if not entries:
             return
-        lbl = QLabel("S-Tier:")
-        lbl.setStyleSheet("font-size: 9px; font-weight: 800; color: #FDE68A;")
+
+        lbl = QLabel(header_text)
+        lbl.setStyleSheet("font-size: 9px; font-weight: 900; color: #FDE68A; letter-spacing: 0.3px;")
         self.s_tier_wrap.addWidget(lbl)
-        for comp, _sc, reason in top3[:2]:
-            b = self._pill_btn(comp.title[:16], "#FDE68A")
-            b.setToolTip(f"Bấm 1 click để chuyển sang bài S-Tier: {comp.title} ({reason})")
+
+        for comp, btn_label, tip in entries[:3]:
+            b = QPushButton(btn_label)
+            b.setFixedHeight(22)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setStyleSheet(_OVERLAY_TIER_S_INACTIVE_QSS)
+            b.setToolTip(tip)
             b.clicked.connect(lambda _c, cp=comp: self.comp_selected_signal.emit(cp))
             self.s_tier_wrap.addWidget(b)
+            self._s_tier_buttons.append((comp, b))
+
+        self.s_tier_wrap.addStretch()
+        self._refresh_s_tier_active_highlight()
+
+    def _refresh_s_tier_active_highlight(self) -> None:
+        active_idx = -1
+        for i, (comp, _btn) in enumerate(self._s_tier_buttons):
+            if _comps_equal(self.active_comp, comp):
+                active_idx = i
+                break
+        if active_idx == self._last_s_tier_active_idx:
+            return
+        self._last_s_tier_active_idx = active_idx
+        for i, (_comp, btn) in enumerate(self._s_tier_buttons):
+            btn.setStyleSheet(_OVERLAY_TIER_S_ACTIVE_QSS if i == active_idx else _OVERLAY_TIER_S_INACTIVE_QSS)
+
+    def _render_default_tier_s_pills(self) -> None:
+        tier_s = [c for c in self.all_teams if _is_tier_s_comp(c)][:3]
+        entries: List[Tuple[MetaComp, str, str]] = []
+        for idx, comp in enumerate(tier_s, start=1):
+            rank = _get_tier_s_rank(comp, idx)
+            avg_clean = str(getattr(comp, "avg_place", "") or f"{getattr(comp, 'avg_num', 4.20):.2f}").lstrip("#").strip()
+            short_title = comp.title if len(comp.title) <= 18 else (comp.title[:17] + "…")
+            btn_lbl = f"⭐ S#{rank} {short_title} • {avg_clean}"
+            unlock_s = _extract_unlock_text(comp)
+            tip = f"Bấm 1 click chuyển bài Tier S#{rank}: {comp.title} ({comp.play_style} • Avg {comp.avg_place})"
+            if unlock_s:
+                tip += f"\n🔓 Mở khóa Mùa 19: {unlock_s}"
+            entries.append((comp, btn_lbl, tip))
+        self._populate_s_tier_bar(entries, "⭐ TIER S:")
+
+    def _on_s_tier_suggestions(self, top3: list) -> None:
+        if not top3:
+            self._render_default_tier_s_pills()
+            return
+        entries: List[Tuple[MetaComp, str, str]] = []
+        for idx, item in enumerate(top3[:3], start=1):
+            try:
+                comp, _sc, reason = item
+            except (TypeError, ValueError):
+                continue
+            avg_clean = str(getattr(comp, "avg_place", "") or f"{getattr(comp, 'avg_num', 4.20):.2f}").lstrip("#").strip()
+            short_title = comp.title if len(comp.title) <= 18 else (comp.title[:17] + "…")
+            if _is_tier_s_comp(comp):
+                rank = _get_tier_s_rank(comp, idx)
+                btn_lbl = f"⭐ S#{rank} {short_title} • {avg_clean}"
+            else:
+                btn_lbl = f"⭐ {short_title} • {avg_clean}"
+            tip = f"Bấm 1 click chuyển sang bài gợi ý: {comp.title} ({reason})"
+            unlock_s = _extract_unlock_text(comp)
+            if unlock_s:
+                tip += f"\n🔓 Mở khóa Mùa 19: {unlock_s}"
+            entries.append((comp, btn_lbl, tip))
+        if entries:
+            self._populate_s_tier_bar(entries, "⭐ S-TIER:")
+        else:
+            self._render_default_tier_s_pills()
 
     def refresh_target_strip(self, force: bool = False) -> None:
         if not self.isVisible():

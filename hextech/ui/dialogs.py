@@ -44,6 +44,11 @@ from PySide6.QtWidgets import (
 from ..config import CUSTOM_TEMPLATES_DIR, BotConfig, ensure_dirs
 from ..data.game_constants import ITEM_VI_NAMES, normalize_item_key, strip_accents
 from ..data.metatft_sync import MetaComp, MetaTFTDatabase
+try:
+    from ..data.tier_s_plans import get_tier_s_blueprint
+except ImportError:
+    def get_tier_s_blueprint(_comp_or_key: Any) -> Optional[Dict[str, Any]]:
+        return None
 from ..theme import COST_COLORS, TIER_COLORS
 from ..vision.capture import grab_region_bgr
 
@@ -68,6 +73,213 @@ def _make_avatar_pixmap(db: MetaTFTDatabase, champ_key: str, size: int = 38) -> 
 # ---------------------------------------------------------------------------
 # 1. Meta Comp Picker Dialog
 # ---------------------------------------------------------------------------
+def _picker_is_tier_s(comp: MetaComp) -> bool:
+    return bool(getattr(comp, "is_tier_s_pinned", False) or getattr(comp, "tier", "") == "S")
+
+
+def _picker_tier_s_rank(comp: MetaComp, fallback_rank: int) -> int:
+    bp = getattr(comp, "build_path", None) or getattr(comp, "build_plan", None)
+    for src in (comp, bp):
+        if src is None:
+            continue
+        for attr in ("tier_s_rank", "pin_rank", "s_rank", "rank"):
+            raw = src.get(attr) if isinstance(src, dict) else getattr(src, attr, None)
+            if raw is not None and not isinstance(raw, bool):
+                try:
+                    val = int(raw)
+                    if val > 0:
+                        return val
+                except (TypeError, ValueError):
+                    pass
+    return max(1, int(fallback_rank))
+
+
+def _picker_order_tier_s_first(comps: List[MetaComp]) -> List[MetaComp]:
+    pinned: List[Tuple[int, int, MetaComp]] = []
+    tier_s_meta: List[Tuple[int, MetaComp]] = []
+    rest: List[MetaComp] = []
+    for idx, c in enumerate(comps):
+        if getattr(c, "is_tier_s_pinned", False):
+            pinned.append((_picker_tier_s_rank(c, 90 + idx), idx, c))
+        elif getattr(c, "tier", "") == "S" and getattr(c, "source", "") not in ("riot_ingame", "yaml", "code"):
+            tier_s_meta.append((idx, c))
+        else:
+            rest.append(c)
+    pinned.sort(key=lambda it: (it[0], it[1]))
+    return [c for _, _, c in pinned] + [c for _, c in tier_s_meta] + rest
+
+
+def _picker_fmt_pct(val: Any) -> str:
+    if val is None or val == "" or isinstance(val, bool):
+        return ""
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return ""
+        if s.endswith("%"):
+            return s
+        try:
+            val = float(s)
+        except ValueError:
+            return s
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return ""
+    if f <= 0.0:
+        return ""
+    if f <= 1.0:
+        f *= 100.0
+    return f"{f:.1f}%"
+
+
+def _picker_extract_stats_unlock(comp: MetaComp) -> Tuple[str, str, str]:
+    bp = getattr(comp, "build_path", None) or getattr(comp, "build_plan", None) or getattr(comp, "comp_build_path", None)
+    tier_bp = get_tier_s_blueprint(comp)
+    top4_s = ""
+    win_s = ""
+    unlock_s = ""
+    for src in (comp, bp, tier_bp):
+        if src is None:
+            continue
+        if not top4_s:
+            for attr in ("top4_rate", "top4_pct", "top4", "top_4_rate"):
+                raw = src.get(attr) if isinstance(src, dict) else getattr(src, attr, None)
+                top4_s = _picker_fmt_pct(raw)
+                if top4_s:
+                    break
+        if not win_s:
+            for attr in ("win_rate", "win_pct", "win", "first_rate"):
+                raw = src.get(attr) if isinstance(src, dict) else getattr(src, attr, None)
+                win_s = _picker_fmt_pct(raw)
+                if win_s:
+                    break
+        if not unlock_s:
+            for attr in ("unlock_badge_vi", "unlock_rule_vi", "unlock_rule", "unlock_summary", "unlock_mission_vi", "unlock_mission", "unlock_vi", "unlock_tip"):
+                raw = src.get(attr) if isinstance(src, dict) else getattr(src, attr, None)
+                if isinstance(raw, str) and raw.strip():
+                    unlock_s = raw.strip()
+                    break
+        if not unlock_s:
+            missions = src.get("unlock_missions") if isinstance(src, dict) else getattr(src, "unlock_missions", None)
+            if isinstance(missions, (list, tuple)) and missions:
+                for m in missions[:1]:
+                    if isinstance(m, str) and m.strip():
+                        unlock_s = m.strip()
+                    elif isinstance(m, dict):
+                        txt = str(
+                            m.get("desc_vi")
+                            or m.get("summary_vi")
+                            or m.get("rule_vi")
+                            or m.get("condition_vi")
+                            or m.get("text")
+                            or ""
+                        ).strip()
+                        ch = str(m.get("champ_name") or m.get("champ") or "").strip().title()
+                        if txt:
+                            unlock_s = f"{ch}: {txt}" if ch and ch.lower() not in txt.lower() else txt
+                    else:
+                        txt = str(
+                            getattr(m, "desc_vi", "")
+                            or getattr(m, "summary_vi", "")
+                            or getattr(m, "rule_vi", "")
+                            or getattr(m, "condition_vi", "")
+                            or ""
+                        ).strip()
+                        ch = str(getattr(m, "champ_name", "") or getattr(m, "champ", "") or "").strip().title()
+                        if txt:
+                            unlock_s = f"{ch}: {txt}" if ch and ch.lower() not in txt.lower() else txt
+                    if unlock_s:
+                        break
+    return top4_s, win_s, unlock_s
+
+
+def _picker_plan_preview(comp: MetaComp, db: MetaTFTDatabase, is_tier_s: bool, unlock_s: str) -> str:
+    bp = getattr(comp, "build_path", None) or getattr(comp, "build_plan", None) or getattr(comp, "comp_build_path", None)
+    tier_bp = get_tier_s_blueprint(comp)
+    plan_s = ""
+    if bp is not None:
+        for attr in ("plan_preview_vi", "summary_vi", "roadmap_vi", "banner_vi"):
+            raw = bp.get(attr) if isinstance(bp, dict) else getattr(bp, attr, None)
+            if isinstance(raw, str) and raw.strip():
+                plan_s = raw.strip()
+                break
+        if not plan_s:
+            stages = bp.get("stages") or bp.get("steps") if isinstance(bp, dict) else (getattr(bp, "stages", None) or getattr(bp, "steps", None))
+            if isinstance(stages, (list, tuple)) and stages:
+                segs: List[str] = []
+                for st in stages[:4]:
+                    if isinstance(st, str) and st.strip():
+                        segs.append(st.strip())
+                    elif isinstance(st, dict):
+                        lbl = str(st.get("badge") or st.get("label") or st.get("timing") or "").strip()
+                        note = str(st.get("summary_vi") or st.get("note_vi") or "").strip()
+                        segs.append(f"{lbl}: {note}" if (lbl and note and len(note) <= 26) else (lbl or note))
+                    else:
+                        lbl = str(getattr(st, "badge", "") or getattr(st, "label", "") or getattr(st, "timing", "") or "").strip()
+                        note = str(getattr(st, "summary_vi", "") or getattr(st, "note_vi", "") or "").strip()
+                        segs.append(f"{lbl}: {note}" if (lbl and note and len(note) <= 26) else (lbl or note))
+                plan_s = " → ".join(s for s in segs if s)
+
+    if not plan_s and isinstance(tier_bp, dict) and tier_bp:
+        lt = tier_bp.get("level_timings") or getattr(comp, "level_timings", None) or {}
+        t6 = lt.get(6)
+        t6_s = f"Lv6 @ {int(t6[0])}-{int(t6[1])}" if isinstance(t6, (tuple, list)) and len(t6) >= 2 else "Lv6 @ 3-2"
+        t7 = lt.get(7)
+        t7_s = f"Lv7 @ {int(t7[0])}-{int(t7[1])}" if isinstance(t7, (tuple, list)) and len(t7) >= 2 else "Lv7 @ 4-5"
+        cap_add = tier_bp.get("cap_additions") or {}
+        cap_names = [
+            (db.champions[cap_add[lv][0]].name if cap_add[lv][0] in db.champions else cap_add[lv][0].title())
+            for lv in (7, 8, 9)
+            if cap_add.get(lv)
+        ]
+        if tier_bp.get("dual_roll_split"):
+            r6 = "/".join((db.champions[c].name if c in db.champions else c.title()) for c in (tier_bp.get("lvl6_3stars") or [])[:2])
+            r7 = "/".join((db.champions[c].name if c in db.champions else c.title()) for c in (tier_bp.get("lvl7_3stars") or [])[:2])
+            plan_s = f"{t6_s} Roll {r6} → {t7_s} Roll {r7}" + (f" → Cap {'/'.join(cap_names[:2])}" if cap_names else "")
+        elif tier_bp.get("require_superstar_4x3star"):
+            plan_s = f"{t6_s} Slow-Roll 4×3★ Siêu Sao" + (f" → {' → '.join(cap_names[:3])}" if cap_names else "")
+        else:
+            mand = "/".join((db.champions[c].name if c in db.champions else c.title()) for c in (tier_bp.get("mandatory_3stars") or [])[:3])
+            plan_s = f"{t6_s} Slow-Roll 3★ ({mand})" + (f" → {' → '.join(cap_names[:2])}" if cap_names else "")
+
+    if not plan_s and is_tier_s:
+        ps_low = str(comp.play_style or "Fast 8").lower()
+        stars = list(getattr(comp, "stars", None) or [])
+        star_names = ", ".join(
+            (db.champions[k].name if k in db.champions else k.title()) for k in stars[:3]
+        )
+        high_c = [
+            db.champions[k].name for k in (comp.champs or [])
+            if k in db.champions and db.champions[k].cost >= 4
+        ][:2]
+        cap_s = ", ".join(high_c)
+        if "lvl 5" in ps_low or "lv5" in ps_low:
+            plan_s = f"S2 Mở bài → Lv5 @ 3-1 Slow-Roll 3★ ({star_names or comp.title}) → Cap ({cap_s or 'Lv8'})"
+        elif "lvl 6" in ps_low or "lv6" in ps_low:
+            plan_s = f"S2 Mở bài → Lv6 @ 3-2 Slow-Roll 3★ ({star_names or comp.title}) → Cap ({cap_s or 'Lv8-9'})"
+        elif "lvl 7" in ps_low or "lv7" in ps_low:
+            plan_s = f"S2 Mở bài → Lv7 @ 4-1 Slow-Roll 3★ ({star_names or comp.title}) → Cap ({cap_s or 'Lv8-9'})"
+        elif "fast 9" in ps_low or "fast9" in ps_low:
+            plan_s = f"S2 Giữ chuỗi → Lv8 @ 4-2 Ổn định → Lv9 @ 5-1 Cap ({cap_s or '5v'})"
+        else:
+            plan_s = f"S2 Mở bài → Lv6 @ 3-2 Cầu nối → Lv8 @ 4-2 Roll ({cap_s or comp.title})"
+
+    if unlock_s and plan_s:
+        short_u = unlock_s if len(unlock_s) <= 48 else (unlock_s[:47] + "…")
+        u_txt = short_u if short_u.startswith("🔓") else f"🔓 {short_u}"
+        if unlock_s.lower() in plan_s.lower():
+            return plan_s if plan_s.startswith(("📋", "🔓")) else f"📋 {plan_s}"
+        return f"{u_txt}  •  📋 {plan_s}"
+    if unlock_s:
+        short_u = unlock_s if len(unlock_s) <= 88 else (unlock_s[:87] + "…")
+        return short_u if short_u.startswith("🔓") else f"🔓 Mở khóa Mùa 19: {short_u}"
+    if plan_s:
+        short_p = plan_s if len(plan_s) <= 92 else (plan_s[:91] + "…")
+        return short_p if short_p.startswith("📋") else f"📋 {short_p}"
+    return ""
+
+
 class MetaCompPickerDialog(QDialog):
     comp_selected = Signal(object)  # MetaComp
 
@@ -119,7 +331,7 @@ class MetaCompPickerDialog(QDialog):
         bar.addWidget(self.search_edit, 1)
 
         self._pill_btns: Dict[str, QPushButton] = {}
-        for key, label in [("all", "Tất cả"), ("S", "S-Tier"), ("trending", "🔥 Thịnh hành"), ("fast", "Fast 8/9"), ("reroll", "Reroll")]:
+        for key, label in [("all", "Tất cả"), ("S", "⭐ S-Tier"), ("trending", "🔥 Thịnh hành"), ("fast", "Fast 8/9"), ("reroll", "Reroll")]:
             b = QPushButton(label)
             b.setCheckable(True)
             b.setChecked(key == "all")
@@ -135,6 +347,7 @@ class MetaCompPickerDialog(QDialog):
         # Scroll area for comp cards
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll.viewport().setObjectName("scroll_vp")
         self.scroll.viewport().setStyleSheet("QWidget#scroll_vp { background: transparent; }")
@@ -187,7 +400,7 @@ class MetaCompPickerDialog(QDialog):
         q = strip_accents(self.search_edit.text().strip()).lower()
         filtered: List[MetaComp] = []
         for c in self.all_comps:
-            if self._filter_mode == "S" and c.tier != "S":
+            if self._filter_mode == "S" and not _picker_is_tier_s(c):
                 continue
             if self._filter_mode == "trending" and not c.is_trending:
                 continue
@@ -203,6 +416,7 @@ class MetaCompPickerDialog(QDialog):
                     continue
             filtered.append(c)
 
+        filtered = _picker_order_tier_s_first(filtered)
         self.count_lbl.setText(f"Hiển thị {len(filtered)} / {len(self.all_comps)} đội hình")
 
         if not filtered:
@@ -213,12 +427,18 @@ class MetaCompPickerDialog(QDialog):
             self.list_layout.addStretch()
             return
 
+        s_rank_counter = 0
         for comp in filtered[:80]:
-            card = self._build_comp_card(comp)
+            s_rank = 0
+            if _picker_is_tier_s(comp):
+                s_rank_counter += 1
+                s_rank = _picker_tier_s_rank(comp, s_rank_counter)
+            card = self._build_comp_card(comp, tier_s_rank=s_rank)
             self.list_layout.addWidget(card)
         self.list_layout.addStretch()
 
-    def _build_comp_card(self, comp: MetaComp) -> QFrame:
+    def _build_comp_card(self, comp: MetaComp, tier_s_rank: int = 0) -> QFrame:
+        is_tier_s = _picker_is_tier_s(comp)
         is_sel = False
         if self.active_comp is not None:
             act_ck = str(getattr(self.active_comp, "cluster_key", "") or "").strip()
@@ -234,7 +454,16 @@ class MetaCompPickerDialog(QDialog):
         if is_sel:
             card.setStyleSheet(
                 "QFrame#comp_card { background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 rgba(16,185,129,0.28), stop:1 rgba(56,189,248,0.20));"
-                " border: 1px solid rgba(52,211,153,0.82); border-radius: 12px; }"
+                " border: 1.5px solid rgba(52,211,153,0.88); border-radius: 12px; }"
+            )
+        elif is_tier_s:
+            card.setStyleSheet(
+                "QFrame#comp_card { background: qlineargradient(x1:0,y1:0,x2:1,y2:0,"
+                " stop:0 rgba(245,158,11,0.18), stop:0.55 rgba(251,191,36,0.08), stop:1 rgba(15,23,42,0.58));"
+                " border: 1.5px solid rgba(251,191,36,0.68); border-top: 1.5px solid rgba(253,224,71,0.86);"
+                " border-radius: 12px; }"
+                "QFrame#comp_card:hover { background: qlineargradient(x1:0,y1:0,x2:1,y2:0,"
+                " stop:0 rgba(245,158,11,0.28), stop:1 rgba(56,189,248,0.16)); border-color: #FDE047; }"
             )
         else:
             card.setStyleSheet(
@@ -247,23 +476,45 @@ class MetaCompPickerDialog(QDialog):
         lay.setSpacing(12)
 
         # Tier badge
-        t_color = TIER_COLORS.get(comp.tier, "#94A3B8")
-        tier_lbl = QLabel(comp.tier)
+        disp_tier = "S" if is_tier_s else comp.tier
+        t_color = "#FDE047" if is_tier_s else TIER_COLORS.get(comp.tier, "#94A3B8")
+        tier_lbl = QLabel(disp_tier)
         tier_lbl.setFixedSize(34, 34)
         tier_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        tier_lbl.setStyleSheet(
-            f"background: rgba(15,23,42,0.85); color: {t_color}; border: 1.5px solid {t_color};"
-            " border-radius: 10px; font-size: 15px; font-weight: 900;"
-        )
+        if is_tier_s:
+            tier_lbl.setStyleSheet(
+                "background: rgba(245,158,11,0.24); color: #FDE047; border: 2px solid #FDE047;"
+                " border-radius: 10px; font-size: 16px; font-weight: 900;"
+            )
+        else:
+            tier_lbl.setStyleSheet(
+                f"background: rgba(15,23,42,0.85); color: {t_color}; border: 1.5px solid {t_color};"
+                " border-radius: 10px; font-size: 15px; font-weight: 900;"
+            )
         lay.addWidget(tier_lbl)
 
         # Middle info + champion portraits
         mid = QVBoxLayout()
-        mid.setSpacing(6)
+        mid.setSpacing(5)
         top_row = QHBoxLayout()
+        top_row.setSpacing(6)
         title_lbl = QLabel(comp.title)
-        title_lbl.setStyleSheet("font-size: 14px; font-weight: 800; color: #F8FAFC;")
+        title_lbl.setStyleSheet(
+            "font-size: 14px; font-weight: 900; color: #FEF9C3;"
+            if is_tier_s
+            else "font-size: 14px; font-weight: 800; color: #F8FAFC;"
+        )
         top_row.addWidget(title_lbl)
+
+        if is_tier_s:
+            rank_num = tier_s_rank if tier_s_rank > 0 else _picker_tier_s_rank(comp, 1)
+            s_pill = QLabel(f"⭐ S-TIER #{rank_num}")
+            s_pill.setStyleSheet(
+                "background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 rgba(245,158,11,0.42), stop:1 rgba(251,191,36,0.24));"
+                " color: #FEF08A; border: 1px solid rgba(253,224,71,0.82); border-radius: 7px;"
+                " padding: 1px 8px; font-size: 10px; font-weight: 900; letter-spacing: 0.3px;"
+            )
+            top_row.addWidget(s_pill)
 
         if comp.is_trending:
             tr_lbl = QLabel("🔥 HOT")
@@ -275,11 +526,39 @@ class MetaCompPickerDialog(QDialog):
         ps_lbl.setStyleSheet("background: rgba(56,189,248,0.18); color: #7DD3FC; border-radius: 6px; padding: 1px 7px; font-size: 10px; font-weight: 700;")
         top_row.addWidget(ps_lbl)
 
-        stat_lbl = QLabel(f"Avg {comp.avg_place}  •  {comp.count:,} trận" if comp.count else f"{len(comp.champs)} tướng")
-        stat_lbl.setStyleSheet("color: #94A3B8; font-size: 11px; font-weight: 600;")
-        top_row.addWidget(stat_lbl)
-        top_row.addStretch()
+        top4_s, win_s, unlock_s = _picker_extract_stats_unlock(comp)
+        stat_parts: List[str] = []
+        if comp.avg_place:
+            stat_parts.append(f"Avg {comp.avg_place}")
+        if top4_s:
+            stat_parts.append(f"Top4 {top4_s}")
+        if win_s:
+            stat_parts.append(f"Win {win_s}")
+        elif comp.count:
+            stat_parts.append(f"{comp.count:,} trận")
+        if not stat_parts:
+            stat_parts.append(f"{len(comp.champs)} tướng")
+        stat_lbl = QLabel(" • ".join(stat_parts))
+        stat_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        stat_lbl.setStyleSheet(
+            "color: #FDE68A; font-size: 11px; font-weight: 700;"
+            if is_tier_s
+            else "color: #94A3B8; font-size: 11px; font-weight: 600;"
+        )
+        top_row.addWidget(stat_lbl, 1)
         mid.addLayout(top_row)
+
+        preview_txt = _picker_plan_preview(comp, self.db, is_tier_s=is_tier_s, unlock_s=unlock_s)
+        if preview_txt:
+            prev_lbl = QLabel(preview_txt)
+            prev_lbl.setWordWrap(True)
+            prev_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
+            prev_lbl.setStyleSheet(
+                "color: #FDE68A; font-size: 10px; font-weight: 700;"
+                if unlock_s
+                else "color: #BAE6FD; font-size: 10px; font-weight: 600;"
+            )
+            mid.addWidget(prev_lbl)
 
         # Portraits row
         champs_row = QHBoxLayout()
@@ -320,6 +599,9 @@ class MetaCompPickerDialog(QDialog):
     def _choose(self, comp: MetaComp) -> None:
         self.comp_selected.emit(comp)
         self.accept()
+
+
+CompPickerDialog = MetaCompPickerDialog
 
 
 # ---------------------------------------------------------------------------
